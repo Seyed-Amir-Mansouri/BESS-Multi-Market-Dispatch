@@ -20,6 +20,12 @@ from .market import IDA_START, MADRID, Market
 
 DOWNLOAD = "https://www.omie.es/en/file-download"
 RETRY_STATUS = {429, 500, 502, 503, 504}
+DECOUPLINGS = {
+    (date(2026, 3, 20), Market.IDA1): (
+        "https://www.nordpoolgroup.com/en/trading/Operational-Message-List/2026/03/"
+        "sidc-intraday-auction-ida-partial-decoupling-20260319133400/"
+    ),
+}
 
 
 @dataclass(frozen=True)
@@ -172,7 +178,7 @@ def load_auction(day: date, market: Market, raw_dir: Path, refresh: bool) -> tup
     if market is not Market.DAY_AHEAD:
         sources.append(Source("omanulaintra", day, market))
     downloads = [download(source, raw_dir, refresh) for source in sources]
-    if market is Market.DAY_AHEAD and downloads[0][0] is None:
+    if downloads[0][0] is None:
         # The public archive can replace version one with a revised clearing file.
         for version in (2, 3):
             revised = download(replace(sources[0], version=version), raw_dir, refresh)
@@ -186,6 +192,10 @@ def load_auction(day: date, market: Market, raw_dir: Path, refresh: bool) -> tup
         buy, sell, issued_at = parse_volumes(files[1], day, market) if files[1] else ({}, {}, None)
         cancelled = (parse_cancellations(files[2], day, market, has_prices=bool(prices))
                      if len(files) == 3 and files[2] else set())
+        external_notice = DECOUPLINGS.get((day, market))
+        if external_notice and not prices:
+            cancelled = set(periods)
+            downloads.append((None, {"file": None, "url": external_notice, "status": "decoupled", "sha256": None}))
         if set(prices).difference(periods) or cancelled.difference(periods):
             raise ValueError("Auction results contain periods outside the auction horizon")
     except (ValueError, ArithmeticError) as exc:
