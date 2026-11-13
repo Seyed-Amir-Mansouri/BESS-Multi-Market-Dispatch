@@ -8,7 +8,7 @@ import re
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -27,11 +27,12 @@ class Source:
     stem: str
     day: date
     market: Market
+    version: int = 1
 
     @property
     def filename(self) -> str:
         session = "" if self.market is Market.DAY_AHEAD else self.market.session
-        return f"{self.stem}_{self.day:%Y%m%d}{session}.1"
+        return f"{self.stem}_{self.day:%Y%m%d}{session}.{self.version}"
 
     @property
     def url(self) -> str:
@@ -171,6 +172,13 @@ def load_auction(day: date, market: Market, raw_dir: Path, refresh: bool) -> tup
     if market is not Market.DAY_AHEAD:
         sources.append(Source("omanulaintra", day, market))
     downloads = [download(source, raw_dir, refresh) for source in sources]
+    if market is Market.DAY_AHEAD and downloads[0][0] is None:
+        # The public archive can replace version one with a revised clearing file.
+        for version in (2, 3):
+            revised = download(replace(sources[0], version=version), raw_dir, refresh)
+            if revised[0] is not None:
+                downloads[0] = revised
+                break
     files = [payload for payload, _ in downloads]
     periods = market.eligible_periods(day)
     try:
