@@ -53,13 +53,14 @@ def monthly_ranges(start: date, end: date):
         start = next_month
 
 
-def esios_series(token: str, name: str, indicator: int, start: date, end: date, root: Path, refresh: bool):
+def esios_series(token: str, name: str, indicator: int, start: date, end: date, root: Path, refresh: bool,
+                 *, geography: int = 8741):
     start_utc = datetime.combine(start, wall_time.min, MADRID).astimezone(UTC)
     end_utc = datetime.combine(end + timedelta(days=1), wall_time.min, MADRID).astimezone(UTC)
     query = urlencode({
         "start_date": start_utc.isoformat(),
         "end_date": (end_utc - timedelta(seconds=1)).isoformat(),
-        "geo_ids": 8741,
+        "geo_ids": geography,
     })
     path = root / "raw" / "esios" / f"{indicator}_{start}_{end}.json"
     raw = fetch(f"{ESIOS_BASE}{indicator}?{query}", path, {
@@ -70,8 +71,10 @@ def esios_series(token: str, name: str, indicator: int, start: date, end: date, 
     rows = []
     for row in obj["values"]:
         stamp = datetime.fromisoformat(row["datetime_utc"])
-        if row["geo_id"] != 8741 or not start_utc <= stamp < end_utc:
-            raise ValueError(f"{path.name}: unexpected geography or delivery timestamp")
+        if row["geo_id"] != geography:
+            continue
+        if not start_utc <= stamp < end_utc:
+            raise ValueError(f"{path.name}: unexpected delivery timestamp")
         rows.append({"delivery_utc": stamp, "indicator": name, "value": row["value"]})
     return rows
 

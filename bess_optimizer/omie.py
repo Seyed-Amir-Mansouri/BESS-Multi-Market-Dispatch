@@ -4,6 +4,7 @@ import argparse
 import csv
 import hashlib
 import json
+import os
 import re
 import tempfile
 import time
@@ -21,11 +22,16 @@ from .market import IDA_START, MADRID, Market
 DOWNLOAD = "https://www.omie.es/en/file-download"
 RETRY_STATUS = {429, 500, 502, 503, 504}
 DECOUPLINGS = {
+    (date(2025, 2, 1), Market.IDA1): (
+        "https://www.nemo-committee.eu/assets/files/sidc-opscom-report-on-automatic-partial-decoupling-"
+        "with-regards-to-the-intraday-auction-(ida1)-for-delivery-date-1-february-2025.pdf"
+    ),
     (date(2026, 3, 20), Market.IDA1): (
         "https://www.nordpoolgroup.com/en/trading/Operational-Message-List/2026/03/"
         "sidc-intraday-auction-ida-partial-decoupling-20260319133400/"
     ),
 }
+VERIFIED_ESIOS_FALLBACKS = {(date(2023, 5, 28), Market.DAY_AHEAD): 600, (date(2024, 7, 24), Market.IDA3): 614}
 
 
 @dataclass(frozen=True)
@@ -170,6 +176,20 @@ def parse_volumes(data: bytes, day: date, market: Market) -> tuple[dict, dict, s
     return volumes[0], volumes[1], issued_at
 
 
+def esios_prices(token: str, indicator: int, day: date, market: Market, data_dir: Path, refresh: bool):
+    from .fundamentals import esios_series
+
+    values = esios_series(token, market.value, indicator, day, day, data_dir, refresh, geography=3)
+    by_interval = {}
+    for row in values:
+        start = row["delivery_utc"].replace(minute=0, second=0, microsecond=0)
+        by_interval.setdefault(start, set()).add(_decimal(str(row["value"])))
+    expected = market.eligible_periods(day)
+    if set(by_interval) != set(expected.values()) or any(len(prices) != 1 for prices in by_interval.values()):
+        raise ValueError("ESIOS fallback does not match the original hourly auction products")
+    return {period: next(iter(by_interval[stamp])) for period, stamp in expected.items()}
+
+
 def load_auction(day: date, market: Market, raw_dir: Path, refresh: bool) -> tuple[list[AuctionRow], list[dict]]:
     sources = [
         Source("marginalpdbc" if market is Market.DAY_AHEAD else "marginalpibc", day, market),
@@ -196,6 +216,16 @@ def load_auction(day: date, market: Market, raw_dir: Path, refresh: bool) -> tup
         if external_notice and not prices:
             cancelled = set(periods)
             downloads.append((None, {"file": None, "url": external_notice, "status": "decoupled", "sha256": None}))
+        indicator = VERIFIED_ESIOS_FALLBACKS.get((day, market))
+        token = os.environ.get("ESIOS_API_KEY")
+        if not prices and not cancelled and indicator and token:
+            data_dir = raw_dir.parent.parent
+            prices = esios_prices(token, indicator, day, market, data_dir, refresh)
+            source = data_dir / "raw" / "esios" / f"{indicator}_{day}_{day}.json"
+            downloads.append((None, {
+                "file": source.name, "url": f"https://api.esios.ree.es/indicators/{indicator}",
+                "status": "historical_price_fallback", "sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+            }))
         if set(prices).difference(periods) or cancelled.difference(periods):
             raise ValueError("Auction results contain periods outside the auction horizon")
     except (ValueError, ArithmeticError) as exc:

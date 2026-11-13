@@ -27,6 +27,7 @@ python -m venv .venv
 The fundamentals command reads `ESIOS_API_KEY` from the process environment. OMIE and MIBGAS use public archives. Repeated runs reuse cached source files. Use `--refresh` to re-download.
 
 - [OMIE archive](https://www.omie.es/en/file-access-list) and [file specifications](https://www.omie.es/sites/default/files/2025-09/formato_ficheros_inf_pub_137.pdf). The manifest records source URLs and SHA-256 hashes. UTC delivery times distinguish the two repeated local hours at the autumn clock change.
+- Two older hourly clearing files are empty in the OMIE archive. With `ESIOS_API_KEY` available, the downloader recovers their Spanish prices from ESIOS after verifying the delivery periods and, for the hourly auction reported at quarter-hour resolution, that all four prices agree.
 - [ESIOS forecast catalogue](https://www.esios.ree.es/es/previsiones-os) and [API documentation](https://api.esios.ree.es/). The backtest uses the dedicated D+1 demand, wind and photovoltaic forecast series. It assumes the scheduled publication before the day-ahead gate. The indicator response does not supply per-record forecast issue timestamps.
 - [MIBGAS archive](https://www.mibgas.es/en/file-access) and [index publication timing](https://www.mibgas.es/index.php/es/cccontent/faqs). The gas feature uses the index for the previous delivery day relative to the power delivery date, to stay behind the power auction gate. The archive contains delivery dates and does not provide point-in-time revisions.
 
