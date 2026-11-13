@@ -95,8 +95,10 @@ def quantile_offsets(error: np.ndarray) -> np.ndarray:
     return np.array([np.quantile(error[:, i], q) for i, q in enumerate(QUANTILES)])
 
 
-def fit_forecast(train: pd.DataFrame, calibration: pd.DataFrame, *, use_gas: bool, rolling: bool) -> Forecast:
+def fit_forecast(train: pd.DataFrame, calibration: pd.DataFrame, *, use_gas: bool, rolling: bool,
+                 extra_features: tuple[str, ...] = ()) -> Forecast:
     features = FEATURES + (["previous_week_mean"] if rolling else []) + (GAS_FEATURES if use_gas else [])
+    features += list(extra_features)
     train = train.dropna(subset=["price_eur_mwh"])
     calibration = calibration.dropna(subset=["price_eur_mwh"]).copy()
     models = []

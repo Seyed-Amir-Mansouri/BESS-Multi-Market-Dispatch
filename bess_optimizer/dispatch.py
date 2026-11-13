@@ -68,22 +68,7 @@ def make_solver(preferred: str = "auto"):
     raise RuntimeError(f"No usable MILP solver among {', '.join(candidates)}")
 
 
-def solve_dispatch(
-    scenarios: np.ndarray,
-    hours: np.ndarray,
-    battery: Battery,
-    costs: TradingCosts,
-    solver,
-    risk_weight: float = 0.0,
-    tail_probability: float = 0.10,
-) -> Dispatch:
-    prices = np.atleast_2d(np.asarray(scenarios, dtype=float))
-    hours = np.asarray(hours, dtype=float)
-    if (prices.ndim != 2 or prices.size == 0 or hours.shape != prices.shape[1:]
-            or not np.isfinite(prices).all() or not np.isfinite(hours).all() or (hours <= 0).any()
-            or not 0 <= risk_weight <= 1 or not 0 < tail_probability < 1):
-        raise ValueError("Invalid scenario prices, interval durations, or risk settings")
-    solver_name, backend = solver
+def battery_model(hours, battery):
     model = pyo.ConcreteModel()
     model.period = pyo.RangeSet(0, len(hours) - 1)
     model.charge = pyo.Var(model.period, domain=pyo.NonNegativeReals)
@@ -103,6 +88,33 @@ def solve_dispatch(
 
     model.inventory = pyo.Constraint(model.period, rule=inventory)
     model.soc[len(hours) - 1].fix(battery.initial_soc_mwh)
+    return model
+
+
+def load_solution(model, solver):
+    solver_name, backend = solver
+    result = backend.solve(model, load_solutions=False)
+    if result.solver.termination_condition != pyo.TerminationCondition.optimal:
+        raise RuntimeError(f"{solver_name} returned {result.solver.termination_condition}")
+    model.solutions.load_from(result)
+
+
+def solve_dispatch(
+    scenarios: np.ndarray,
+    hours: np.ndarray,
+    battery: Battery,
+    costs: TradingCosts,
+    solver,
+    risk_weight: float = 0.0,
+    tail_probability: float = 0.10,
+) -> Dispatch:
+    prices = np.atleast_2d(np.asarray(scenarios, dtype=float))
+    hours = np.asarray(hours, dtype=float)
+    if (prices.ndim != 2 or prices.size == 0 or hours.shape != prices.shape[1:]
+            or not np.isfinite(prices).all() or not np.isfinite(hours).all() or (hours <= 0).any()
+            or not 0 <= risk_weight <= 1 or not 0 < tail_probability < 1):
+        raise ValueError("Invalid scenario prices, interval durations, or risk settings")
+    model = battery_model(hours, battery)
     sell_cost = costs.export_eur_mwh + costs.wear_eur_mwh_discharged
 
     def profit(m, path):
@@ -122,9 +134,6 @@ def solve_dispatch(
         lower_tail = model.threshold - sum(model.shortfall.values()) / (tail_probability * len(prices))
         objective = (1 - risk_weight) * mean_profit + risk_weight * lower_tail
     model.objective = pyo.Objective(expr=objective, sense=pyo.maximize)
-    result = backend.solve(model, load_solutions=False)
-    if result.solver.termination_condition != pyo.TerminationCondition.optimal:
-        raise RuntimeError(f"{solver_name} returned {result.solver.termination_condition}")
-    model.solutions.load_from(result)
+    load_solution(model, solver)
     return Dispatch(*(np.array([pyo.value(variable[t]) for t in model.period])
-                      for variable in (model.charge, model.discharge, model.soc)), solver_name)
+                      for variable in (model.charge, model.discharge, model.soc)), solver[0])

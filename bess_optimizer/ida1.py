@@ -1,0 +1,309 @@
+"""Forecast and replay the first Spanish intraday auction."""
+
+import argparse
+import json
+from dataclasses import asdict, dataclass
+from datetime import datetime, time, timedelta
+from math import isfinite
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pyomo.environ as pyo
+
+from .dispatch import Battery, Dispatch, TradingCosts, battery_model, load_solution, make_solver
+from .forecast import QUANTILES, feature_frame, fit_forecast
+from .market import MADRID, Market
+from .omie import atomic_write
+
+BASELINE = "Day-ahead only"
+REPLAY = "Day-ahead + IDA1"
+PRICE_FLOOR = -9999.0
+PRICE_CEILING = 9999.0
+SPREAD_FEATURES = ("da_price", "da_daily_mean", "da_vs_daily_mean", "ida_spread_lag_1d", "ida_spread_lag_7d")
+
+
+@dataclass(frozen=True)
+class AuctionAssumptions:
+    fee_eur_mwh: float = 0.10
+    quote_buffer_eur_mwh: float = 5.0
+    opposing_volume_share: float = 0.01
+    marginal_fill: float = 0.50
+    final_import_fee_eur_mwh: float = 0.04070
+
+    def __post_init__(self):
+        if not all(isfinite(value) and value >= 0 for value in (
+            self.fee_eur_mwh, self.quote_buffer_eur_mwh, self.final_import_fee_eur_mwh,
+        )):
+            raise ValueError("Auction fees and quote buffer must be finite and nonnegative")
+        if not 0 <= self.opposing_volume_share <= 1 or not 0 <= self.marginal_fill <= 1:
+            raise ValueError("Auction fill assumptions must be between zero and one")
+
+
+def gate_for_delivery(delivery_date):
+    return datetime.combine(delivery_date - timedelta(days=1), time(15), MADRID)
+
+
+def spread_frame(auctions, esios, gas):
+    da = feature_frame(auctions, esios, gas).rename(columns={"price_eur_mwh": "da_price", "status": "da_status"})
+    ida = auctions.loc[auctions["market"].eq(Market.IDA1), [
+        "delivery_utc", "price_eur_mwh", "status", "volume_report_issued_at", "cleared_buy_mw", "cleared_sell_mw",
+    ]].rename(columns={"price_eur_mwh": "ida_price", "status": "ida_status", "volume_report_issued_at": "ida_issued_at",
+                       "cleared_buy_mw": "ida_buy_volume", "cleared_sell_mw": "ida_sell_volume"})
+    ida["delivery_utc"] = pd.to_datetime(ida["delivery_utc"], utc=True)
+    frame = da.merge(ida, on="delivery_utc", how="left", validate="one_to_one")
+    frame["gate"] = pd.to_datetime(frame["date"].map(lambda day: gate_for_delivery(day.date())), utc=True)
+    issued = pd.to_datetime(frame["volume_report_issued_at"], utc=True)
+    frame["da_known"] = issued.notna() & issued.lt(frame["gate"]) & frame["da_status"].eq("cleared")
+    frame["da_daily_mean"] = frame.groupby("date")["da_price"].transform("mean")
+    frame["da_vs_daily_mean"] = frame["da_price"] - frame["da_daily_mean"]
+    frame["price_eur_mwh"] = frame["ida_price"] - frame["da_price"]
+    prior = frame.loc[frame["ida_status"].eq("cleared"), ["date", "quarter", "price_eur_mwh", "ida_issued_at"]].copy()
+    prior["ida_issued_at"] = pd.to_datetime(prior["ida_issued_at"], utc=True)
+    prior = prior.groupby(["date", "quarter"]).agg({"price_eur_mwh": "mean", "ida_issued_at": "max"})
+    for days in (1, 7):
+        keys = pd.MultiIndex.from_arrays([frame["date"] - pd.Timedelta(days=days), frame["quarter"]])
+        earlier = prior.reindex(keys).reset_index(drop=True)
+        frame[f"ida_spread_lag_{days}d"] = earlier["price_eur_mwh"].where(earlier["ida_issued_at"].lt(frame["gate"]))
+    return frame
+
+
+def physical_cost(model, costs, final_import_fee):
+    return sum((costs.import_eur_mwh + final_import_fee) * model.charge[t]
+               + (costs.export_eur_mwh + costs.wear_eur_mwh_discharged) * model.discharge[t]
+               for t in model.period)
+
+
+def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver):
+    """Choose incremental positions using the forecast, with feasible power and SOC under any fills."""
+    hours = np.asarray(hours, dtype=float)
+    base_net = baseline.exported_mwh - baseline.imported_mwh
+    model = battery_model(hours, battery)
+    model.buy = pyo.Var(model.period, domain=pyo.NonNegativeReals, bounds=lambda m, t: (0, battery.import_mw * hours[t]))
+    model.sell = pyo.Var(model.period, domain=pyo.NonNegativeReals, bounds=lambda m, t: (0, battery.export_mw * hours[t]))
+    model.position = pyo.Constraint(
+        model.period, rule=lambda m, t: m.discharge[t] - m.charge[t] == base_net[t] + m.sell[t] - m.buy[t]
+    )
+    model.soc_low = pyo.Var(model.period, bounds=(0, battery.usable_mwh))
+    model.soc_high = pyo.Var(model.period, bounds=(0, battery.usable_mwh))
+
+    # Bound inventory using the worst efficiency slope. Each prefix covers
+    # any combination of rejected or partial fills, including after rounding.
+    base_change = battery.charge_efficiency * baseline.imported_mwh - baseline.exported_mwh / battery.discharge_efficiency
+
+    def worst_case(m, t, high):
+        variable = m.soc_high if high else m.soc_low
+        prior = battery.initial_soc_mwh if t == 0 else variable[t - 1]
+        if high:
+            slope = battery.charge_efficiency if base_net[t] <= 0 else 1 / battery.discharge_efficiency
+            adjustment = slope * m.buy[t]
+        else:
+            adjustment = -m.sell[t] / battery.discharge_efficiency
+        return variable[t] == prior + base_change[t] + adjustment
+
+    model.upper_soc = pyo.Constraint(model.period, rule=lambda m, t: worst_case(m, t, True))
+    model.lower_soc = pyo.Constraint(model.period, rule=lambda m, t: worst_case(m, t, False))
+    model.buy_power = pyo.Constraint(
+        model.period, rule=lambda m, t: m.buy[t] <= max(0, base_net[t] + battery.import_mw * hours[t])
+    )
+    model.sell_power = pyo.Constraint(
+        model.period, rule=lambda m, t: m.sell[t] <= max(0, battery.export_mw * hours[t] - base_net[t])
+    )
+    median = quantiles[:, 4]
+    # Penalize total volume so simultaneous opposing orders are never advantageous.
+    fee = assumptions.fee_eur_mwh + 1e-4
+    model.objective = pyo.Objective(expr=sum(
+        (median[t] - fee) * model.sell[t] - (median[t] + fee) * model.buy[t] for t in model.period
+    ) - physical_cost(model, costs, assumptions.final_import_fee_eur_mwh), sense=pyo.maximize)
+    load_solution(model, solver)
+    net = np.array([pyo.value(model.sell[t] - model.buy[t]) for t in model.period])
+    offered_mw = np.sign(net) * (np.floor(np.abs(net) / hours * 10 + 1e-7) / 10)
+    quote = median - np.sign(offered_mw) * assumptions.quote_buffer_eur_mwh
+    limit = np.clip(np.round(quote, 2), PRICE_FLOOR, PRICE_CEILING)
+    return offered_mw, np.where(offered_mw != 0, limit, np.nan)
+
+
+def clear_bids(offered_mw, limit, clearing_price, buy_volume, sell_volume, hours, assumptions):
+    sale = offered_mw > 0
+    improvement = np.where(sale, clearing_price - limit, limit - clearing_price)
+    fraction = np.where(improvement > 1e-8, 1.0,
+                        np.where(np.abs(improvement) <= 1e-8, assumptions.marginal_fill, 0.0))
+    opposing = np.where(sale, buy_volume, sell_volume)
+    volume_cap = np.nan_to_num(opposing, nan=0.0) * assumptions.opposing_volume_share
+    accepted_mw = np.minimum(np.abs(offered_mw) * fraction, np.maximum(volume_cap, 0))
+    accepted_mw = np.floor(accepted_mw * 10 + 1e-7) / 10
+    return np.sign(offered_mw) * accepted_mw * hours
+
+
+def dispatch_after_fills(schedule, hours, battery, solver):
+    """Restore terminal SOC as late as feasible using the physical schedule alone."""
+    imports, exports = np.maximum(-schedule, 0), np.maximum(schedule, 0)
+    soc = battery.initial_soc_mwh + np.cumsum(
+        imports * battery.charge_efficiency - exports / battery.discharge_efficiency
+    )
+    if (soc.min() < -1e-6 or soc.max() > battery.usable_mwh + 1e-6
+            or np.any(imports > battery.import_mw * hours + 1e-6)
+            or np.any(exports > battery.export_mw * hours + 1e-6)):
+        raise RuntimeError("Cleared schedules must stay within power and state-of-charge limits")
+    if abs(soc[-1] - battery.initial_soc_mwh) <= 1e-7:
+        return Dispatch(imports, exports, soc, solver[0])
+    adjusted = schedule.copy()
+    increase_soc = soc[-1] < battery.initial_soc_mwh
+    for t in reversed(range(len(schedule))):
+        remaining = abs(battery.initial_soc_mwh - soc[-1])
+        if remaining <= 1e-7:
+            break
+        current = imports[t] * battery.charge_efficiency - exports[t] / battery.discharge_efficiency
+        if increase_soc:
+            available = battery.import_mw * hours[t] * battery.charge_efficiency - current
+            shift = max(0, min(remaining, available, battery.usable_mwh - soc[t:].max()))
+        else:
+            available = current + battery.export_mw * hours[t] / battery.discharge_efficiency
+            shift = -max(0, min(remaining, available, soc[t:].min()))
+        updated = current + shift
+        adjusted[t] = -updated / battery.charge_efficiency if updated >= 0 else -updated * battery.discharge_efficiency
+        soc[t:] += shift
+    if abs(soc[-1] - battery.initial_soc_mwh) > 1e-7:
+        raise RuntimeError("Terminal SOC cannot be restored within physical limits")
+    return Dispatch(np.maximum(-adjusted, 0), np.maximum(adjusted, 0), soc, solver[0])
+
+
+def replay_day(rows, baseline, estimate, battery, costs, assumptions, solver):
+    hours = rows["duration_minutes"].to_numpy() / 60
+    da_net = baseline.exported_mwh - baseline.imported_mwh
+    reason = "Bids submitted"
+    if not rows["da_known"].all():
+        offered, limit = np.zeros(len(rows)), np.full(len(rows), np.nan)
+        reason = "Day-ahead publication unverified at gate"
+    else:
+        offered, limit = make_bids(baseline, hours, estimate, battery, costs, assumptions, solver)
+    ida_price = rows["ida_price"].where(rows["ida_status"].eq("cleared")).to_numpy()
+    fills = clear_bids(offered, limit, ida_price, rows["ida_buy_volume"].to_numpy(),
+                      rows["ida_sell_volume"].to_numpy(), hours, assumptions)
+    scheduled = da_net + fills
+    physical = dispatch_after_fills(scheduled, hours, battery, solver)
+    deviation = physical.exported_mwh - physical.imported_mwh - scheduled
+    deviation[np.abs(deviation) < 1e-8] = 0
+    imbalance_price = np.where(deviation >= 0, rows["imbalance_up"], rows["imbalance_down"])
+    if not np.isfinite(imbalance_price[deviation != 0]).all():
+        raise ValueError("ESIOS imbalance prices are missing for a metered deviation")
+    imbalance_eur = deviation * np.where(deviation != 0, imbalance_price, 0)
+    ida_eur = fills * np.where(fills != 0, ida_price, 0)
+    ida_fee = np.abs(fills) * assumptions.fee_eur_mwh
+    final_import_fee = np.maximum(-scheduled, 0) * assumptions.final_import_fee_eur_mwh
+    da_eur = da_net * rows["da_price"].to_numpy()
+    grid_charge = physical.imported_mwh * costs.import_eur_mwh + physical.exported_mwh * costs.export_eur_mwh
+    wear = physical.exported_mwh * costs.wear_eur_mwh_discharged
+    if rows["ida_status"].eq("cancelled").all() and reason == "Bids submitted":
+        reason = "Auction cancelled"
+    return {
+        "ida1_status": rows["ida_status"].to_numpy(), "ida1_gate_utc": rows["gate"].to_numpy(),
+        "bid_status": reason, "ida1_price_eur_mwh": ida_price, "ida1_bid_mw": offered,
+        "ida1_limit_eur_mwh": limit, "ida1_filled_mwh": fills, "scheduled_mwh": scheduled,
+        "deviation_mwh": deviation, "da_trade_eur": da_eur, "ida1_trade_eur": ida_eur,
+        "ida1_fee_eur": ida_fee, "imbalance_eur": imbalance_eur, "grid_charge_eur": grid_charge,
+        "final_import_fee_eur": final_import_fee,
+        "imported_mwh": physical.imported_mwh, "exported_mwh": physical.exported_mwh,
+        "soc_mwh": physical.soc_mwh, "wear_eur": wear,
+        "net_eur": da_eur + ida_eur - ida_fee + imbalance_eur - grid_charge - final_import_fee - wear,
+    }
+
+
+def run(args):
+    source_metadata = json.loads((args.baseline / "run.json").read_text(encoding="utf-8"))
+    if source_metadata["market"] != "Day-ahead":
+        raise ValueError("Select a day-ahead run for the baseline")
+    battery = Battery(**source_metadata["battery"])
+    costs = TradingCosts(**source_metadata["costs"])
+    assumptions = AuctionAssumptions(
+        args.fee, args.quote_buffer, args.opposing_volume_share, args.marginal_fill, args.final_import_fee,
+    )
+    solver = make_solver(args.solver)
+    esios = pd.read_csv(args.esios)
+    frame = spread_frame(pd.read_csv(args.auctions), esios, pd.read_csv(args.gas))
+    esios["delivery_utc"] = pd.to_datetime(esios["delivery_utc"], utc=True)
+    frame = frame.merge(esios[["delivery_utc", "imbalance_up", "imbalance_down"]], on="delivery_utc",
+                        how="left", validate="one_to_one")
+    train_end, calibration_end, test_start, test_end = (
+        source_metadata[key] for key in ("train_end", "calibration_end", "test_start", "test_end")
+    )
+    available = frame.loc[frame["da_known"] & frame["ida_status"].eq("cleared")]
+    train = available.loc[available["date"].le(train_end)]
+    calibration = available.loc[available["date"].gt(train_end) & available["date"].le(calibration_end)]
+    test = frame.loc[frame["date"].between(test_start, test_end)].reset_index(drop=True)
+    if train.empty or calibration.empty:
+        raise ValueError("IDA1 training and calibration both require matched auction results")
+    if test.empty or not test["ida_status"].isin(["cleared", "cancelled"]).all():
+        raise ValueError("Every test interval must have a known IDA1 outcome")
+    if not frame.loc[frame["date"].le(test_end), "duration_minutes"].eq(15).all():
+        raise ValueError("IDA1 replay requires matched quarter-hour day-ahead and intraday data")
+    forecast = fit_forecast(train, calibration, use_gas=False, rolling=False, extra_features=SPREAD_FEATURES)
+    predicted = np.full((len(test), len(QUANTILES)), np.nan)
+    ready = test.loc[test["da_known"]]
+    predicted[ready.index] = forecast.predict(ready, calibration) + ready["da_price"].to_numpy()[:, None]
+    scored = test["ida_status"].eq("cleared") & test["da_known"]
+    if not scored.any():
+        raise ValueError("No test auctions cleared with day-ahead results available at the gate")
+    error = test.loc[scored, "ida_price"].to_numpy()[:, None] - predicted[scored]
+    scores = {
+        "pinball_eur_mwh": float(np.maximum(QUANTILES * error, (QUANTILES - 1) * error).mean()),
+        "median_mae_eur_mwh": float(np.abs(error[:, 4]).mean()),
+        "q10_q90_coverage": float(((error[:, 2] >= 0) & (error[:, 6] <= 0)).mean()),
+    }
+    baseline = pd.read_csv(args.baseline / "dispatch.csv").query("strategy == 'Median forecast'").copy()
+    baseline["delivery_utc"] = pd.to_datetime(baseline["delivery_utc"], utc=True)
+    baseline = baseline.set_index("delivery_utc")
+    if not baseline.index.is_unique or set(test["delivery_utc"]) != set(baseline.index):
+        raise ValueError("Day-ahead baseline and IDA1 replay have different test periods")
+    print(f"Fitted IDA1 on {train['date'].nunique()} delivery days. Replaying {test['date'].nunique()} days.", flush=True)
+    results = []
+    for day, rows in test.groupby("date"):
+        original = baseline.loc[rows["delivery_utc"]].reset_index()
+        original["strategy"] = BASELINE
+        original["final_import_fee_eur"] = original["imported_mwh"] * assumptions.final_import_fee_eur_mwh
+        original["net_eur"] -= original["final_import_fee_eur"]
+        dispatch = Dispatch(*(original[key].to_numpy() for key in ("imported_mwh", "exported_mwh", "soc_mwh")), solver[0])
+        if not np.allclose(original["price_eur_mwh"], rows["da_price"], atol=1e-8, rtol=0):
+            raise ValueError(f"{day:%Y-%m-%d}: day-ahead prices differ from the baseline archive")
+        quantiles = predicted[rows.index]
+        try:
+            ledger = replay_day(rows, dispatch, quantiles, battery, costs, assumptions, solver)
+        except (ValueError, RuntimeError) as exc:
+            raise RuntimeError(f"{day:%Y-%m-%d}: {exc}") from exc
+        combined = original.assign(**ledger, strategy=REPLAY,
+                                   ida1_q10=quantiles[:, 2], ida1_q50=quantiles[:, 4], ida1_q90=quantiles[:, 6])
+        results.extend([original, combined])
+    output = pd.concat(results, ignore_index=True)
+    metadata = {**source_metadata, "market": "Day-ahead + IDA1", "solver": solver[0],
+                "forecast_mode": "IDA1 spread, fixed calibration",
+                "forecast_scores": {"IDA1": scores}, "ida1_assumptions": asdict(assumptions),
+                "ida1_training_days": int(train["date"].nunique()),
+                "ida1_calibration_days": int(calibration["date"].nunique())}
+    atomic_write(args.output / "dispatch.csv", output.to_csv(index=False).encode("utf-8"))
+    atomic_write(args.output / "run.json", json.dumps(metadata, indent=2).encode("utf-8"))
+    print(output.groupby("strategy")["net_eur"].sum().round(2).to_string())
+    print(f"Results saved to {args.output}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--auctions", type=Path, default=Path("data/omie_2025-10-01_2026-10-31.csv"))
+    parser.add_argument("--esios", type=Path, default=Path("data/esios_2025-09-28_2026-10-31.csv"))
+    parser.add_argument("--gas", type=Path, default=Path("data/mibgas_2025-09-28_2026-10-31.csv"))
+    parser.add_argument("--baseline", type=Path, default=Path("runs/day_ahead"))
+    parser.add_argument("--output", type=Path, default=Path("runs/ida1"))
+    parser.add_argument("--fee", type=float, default=0.10, help="Assumed fee per MWh traded in IDA1")
+    parser.add_argument("--quote-buffer", type=float, default=5.0)
+    parser.add_argument("--opposing-volume-share", type=float, default=0.01)
+    parser.add_argument("--marginal-fill", type=float, default=0.50)
+    parser.add_argument("--final-import-fee", type=float, default=0.04070,
+                        help="€/MWh on final scheduled imports in both strategies. Default uses the 2026 direct-consumer rate.")
+    parser.add_argument("--solver", default="auto", choices=("auto", "highs", "gurobi"))
+    args = parser.parse_args()
+    if args.output.resolve() == args.baseline.resolve():
+        parser.error("Use a distinct output folder for the IDA1 replay")
+    run(args)
+
+
+if __name__ == "__main__":
+    main()
