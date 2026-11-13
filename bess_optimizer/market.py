@@ -5,7 +5,7 @@ from enum import StrEnum
 from zoneinfo import ZoneInfo
 
 MADRID = ZoneInfo("Europe/Madrid")
-IDA_START = date(2024, 6, 13)
+IDA_START = date(2024, 6, 14)
 IDA_QUARTER_HOUR = date(2025, 3, 19)
 DA_QUARTER_HOUR = date(2025, 10, 1)
 

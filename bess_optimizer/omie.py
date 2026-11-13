@@ -130,12 +130,12 @@ def parse_prices(data: bytes, day: date, market: Market) -> dict[int, Decimal]:
     return result
 
 
-def parse_cancellations(data: bytes, day: date, market: Market) -> set[int]:
+def parse_cancellations(data: bytes, day: date, market: Market, *, has_prices: bool) -> set[int]:
     rows = _body(data, b"OMANULAINTRA")
-    if not rows or len(rows[0]) != 7 or int(rows[0][-1]) != int(market.session):
+    if not rows or len(rows[0]) not in {6, 7, 8}:
         raise ValueError("Invalid OMIE cancellation notice")
     periods = {_period(row, day) for row in rows[1:]}
-    return periods or set(market.eligible_periods(day))
+    return periods if has_prices and periods else set(market.eligible_periods(day))
 
 
 def parse_volumes(data: bytes, day: date, market: Market) -> tuple[dict, dict, str | None]:
@@ -176,7 +176,8 @@ def load_auction(day: date, market: Market, raw_dir: Path, refresh: bool) -> tup
     try:
         prices = parse_prices(files[0], day, market) if files[0] else {}
         buy, sell, issued_at = parse_volumes(files[1], day, market) if files[1] else ({}, {}, None)
-        cancelled = parse_cancellations(files[2], day, market) if len(files) == 3 and files[2] else set()
+        cancelled = (parse_cancellations(files[2], day, market, has_prices=bool(prices))
+                     if len(files) == 3 and files[2] else set())
         if set(prices).difference(periods) or cancelled.difference(periods):
             raise ValueError("Auction results contain periods outside the auction horizon")
     except (ValueError, ArithmeticError) as exc:
