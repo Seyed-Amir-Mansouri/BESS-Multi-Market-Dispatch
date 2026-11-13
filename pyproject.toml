@@ -16,6 +16,7 @@ gurobi = ["gurobipy>=12"]
 [project.scripts]
 bess-omie = "bess_optimizer.omie:main"
 bess-fundamentals = "bess_optimizer.fundamentals:main"
+bess-backtest = "bess_optimizer.backtest:main"
 
 [tool.setuptools.packages.find]
 include = ["bess_optimizer*"]

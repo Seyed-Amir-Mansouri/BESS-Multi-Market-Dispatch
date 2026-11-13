@@ -1,0 +1,128 @@
+"""LightGBM price quantiles and correlated price paths for the day-ahead auction."""
+
+from dataclasses import dataclass
+
+import lightgbm as lgb
+import numpy as np
+import pandas as pd
+
+from .market import MADRID
+
+QUANTILES = np.array([0.01, 0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.99])
+FUNDAMENTALS = ["demand_d1", "wind_d1", "solar_d1"]
+FEATURES = [
+    "quarter", "weekday", "year_sin", "year_cos",
+    "lag_1d", "lag_2d", "lag_7d", "lag_14d", "previous_daily_mean",
+    *FUNDAMENTALS, "net_demand",
+]
+GAS_FEATURES = ["gas_eur_mwh", "gas_change"]
+
+
+def feature_frame(auctions: pd.DataFrame, fundamentals: pd.DataFrame, gas: pd.DataFrame) -> pd.DataFrame:
+    frame = auctions.loc[auctions["market"].eq("DA")].sort_values("delivery_utc").copy()
+    frame["delivery_utc"] = pd.to_datetime(frame["delivery_utc"], utc=True)
+    local = frame["delivery_utc"].dt.tz_convert(MADRID)
+    frame["date"] = local.dt.tz_localize(None).dt.normalize()
+    frame["quarter"] = local.dt.hour * 4 + local.dt.minute // 15
+    frame["weekday"] = local.dt.dayofweek
+    phase = local.dt.dayofyear * (2 * np.pi / 365.25)
+    frame["year_sin"], frame["year_cos"] = np.sin(phase), np.cos(phase)
+    actual = frame.loc[frame["status"].eq("cleared"), ["date", "quarter", "price_eur_mwh"]]
+    wall_prices = actual.groupby(["date", "quarter"])["price_eur_mwh"].mean()
+    for days in (1, 2, 7, 14):
+        keys = pd.MultiIndex.from_arrays([frame["date"] - pd.Timedelta(days=days), frame["quarter"]])
+        frame[f"lag_{days}d"] = wall_prices.reindex(keys).to_numpy()
+    daily_mean = actual.groupby("date")["price_eur_mwh"].mean()
+    previous_day = frame["date"] - pd.Timedelta(days=1)
+    frame["previous_daily_mean"] = previous_day.map(daily_mean)
+    frame["previous_week_mean"] = previous_day.map(daily_mean.rolling(7, min_periods=1).mean())
+    frame["price_anchor"] = frame["previous_daily_mean"].fillna(frame["previous_week_mean"]).fillna(0.0)
+
+    fundamentals = fundamentals.set_index(pd.to_datetime(fundamentals["delivery_utc"], utc=True))
+    # The fixed D+1 series represents the operator's scheduled pre-auction forecast.
+    # Preserve its native hourly resolution, even on a clock-change day.
+    aligned = fundamentals[FUNDAMENTALS].reindex(frame["delivery_utc"].dt.floor("h"))
+    frame[FUNDAMENTALS] = aligned.to_numpy()
+    frame["net_demand"] = frame["demand_d1"] - frame["wind_d1"] - frame["solar_d1"]
+
+    gas = gas.set_index(pd.to_datetime(gas["gas_delivery_date"]))["gas_eur_mwh"].sort_index()
+    frame["gas_eur_mwh"] = previous_day.map(gas)
+    frame["gas_change"] = frame["gas_eur_mwh"] - (previous_day - pd.Timedelta(days=1)).map(gas)
+    return frame.reset_index(drop=True)
+
+
+@dataclass
+class Forecast:
+    models: list
+    features: list[str]
+    offsets: np.ndarray
+    residual_paths: np.ndarray
+    rolling: bool
+
+    def raw_quantiles(self, frame: pd.DataFrame) -> np.ndarray:
+        predicted = np.column_stack([model.predict(frame[self.features], num_threads=2) for model in self.models])
+        return predicted + frame["price_anchor"].to_numpy()[:, None] if self.rolling else predicted
+
+    def predict(self, test: pd.DataFrame, calibration: pd.DataFrame, window_days: int = 21) -> np.ndarray:
+        if not self.rolling:
+            return np.sort(self.raw_quantiles(test) + self.offsets, axis=1)
+        combined = pd.concat([calibration, test], ignore_index=True)
+        raw = self.raw_quantiles(combined)
+        error = combined["price_eur_mwh"].to_numpy()[:, None] - raw
+        result = np.empty((len(test), len(QUANTILES)))
+        for day, indices in test.groupby("date", sort=True).indices.items():
+            known = combined["date"].lt(day) & combined["date"].ge(day - pd.Timedelta(days=window_days))
+            historical_errors = error[known]
+            historical_errors = historical_errors[np.isfinite(historical_errors).all(axis=1)]
+            offsets = self.offsets
+            if len(historical_errors) >= 10 * 92:
+                recent = quantile_offsets(historical_errors)
+                offsets = 0.85 * recent + 0.15 * self.offsets
+            result[indices] = np.sort(raw[indices + len(calibration)] + offsets, axis=1)
+        return result
+
+    def scenarios(self, quantiles: np.ndarray, quarter: np.ndarray, count: int, seed: int) -> np.ndarray:
+        generator = np.random.default_rng(seed)
+        sampled = generator.choice(len(self.residual_paths), count, replace=True)
+        ranks = self.residual_paths[sampled][:, quarter]
+        # Resample whole daily rank paths, then impose the forecast marginal at every interval.
+        return np.column_stack([
+            np.interp(ranks[:, i], QUANTILES, quantiles[i]) for i in range(len(quarter))
+        ])
+
+
+def quantile_offsets(error: np.ndarray) -> np.ndarray:
+    return np.array([np.quantile(error[:, i], q) for i, q in enumerate(QUANTILES)])
+
+
+def fit_forecast(train: pd.DataFrame, calibration: pd.DataFrame, *, use_gas: bool, rolling: bool) -> Forecast:
+    features = FEATURES + (["previous_week_mean"] if rolling else []) + (GAS_FEATURES if use_gas else [])
+    train = train.dropna(subset=["price_eur_mwh"])
+    calibration = calibration.dropna(subset=["price_eur_mwh"]).copy()
+    models = []
+    target = train["price_eur_mwh"] - train["price_anchor"] if rolling else train["price_eur_mwh"]
+    for quantile in QUANTILES:
+        data = lgb.Dataset(train[features], label=target)
+        model = lgb.train({
+            "objective": "quantile", "alpha": quantile, "verbosity": -1,
+            "learning_rate": 0.045, "num_leaves": 31, "min_data_in_leaf": 60,
+            "num_threads": 2, "seed": 2026, "deterministic": True, "force_col_wise": True,
+        }, data, num_boost_round=220)
+        models.append(model)
+
+    forecast = Forecast(models, features, np.zeros(len(QUANTILES)), np.empty((0, 96)), rolling)
+    raw = forecast.raw_quantiles(calibration)
+    observed = calibration["price_eur_mwh"].to_numpy()
+    offsets = quantile_offsets(observed[:, None] - raw)
+    calibrated = np.sort(raw + offsets, axis=1)
+    median = calibrated[:, 4]
+    width = np.maximum(calibrated[:, 6] - calibrated[:, 2], 1.0)
+    calibration["residual"] = (observed - median) / width
+    residuals = calibration.pivot_table(index="date", columns="quarter", values="residual").reindex(columns=range(96))
+    residuals = residuals.dropna()
+    if len(residuals) < 10:
+        raise ValueError("At least ten complete calibration days are required for correlated scenarios")
+    ranks = (residuals.rank(method="average") - 0.5) / len(residuals)
+    forecast.offsets = offsets
+    forecast.residual_paths = ranks.to_numpy()
+    return forecast

@@ -1,0 +1,130 @@
+"""Day-ahead battery dispatch with a lower-tail profit objective."""
+
+from dataclasses import dataclass
+from math import isfinite
+
+import numpy as np
+import pyomo.environ as pyo
+from pyomo.common.errors import ApplicationError
+
+
+@dataclass(frozen=True)
+class Battery:
+    import_mw: float = 20.0
+    export_mw: float = 20.0
+    usable_mwh: float = 40.0
+    initial_soc_mwh: float = 20.0
+    charge_efficiency: float = 0.95
+    discharge_efficiency: float = 0.95
+
+    def __post_init__(self):
+        if (
+            not all(isfinite(value) and value > 0 for value in (self.import_mw, self.export_mw, self.usable_mwh))
+            or not 0 <= self.initial_soc_mwh <= self.usable_mwh
+            or not 0 < self.charge_efficiency <= 1
+            or not 0 < self.discharge_efficiency <= 1
+        ):
+            raise ValueError("Invalid battery limits, efficiency, or initial state of charge")
+
+
+@dataclass(frozen=True)
+class TradingCosts:
+    import_eur_mwh: float = 0.0
+    export_eur_mwh: float = 0.0
+    wear_eur_mwh_discharged: float = 5.0
+
+    def __post_init__(self):
+        if not all(isfinite(value) and value >= 0 for value in (
+            self.import_eur_mwh, self.export_eur_mwh, self.wear_eur_mwh_discharged,
+        )):
+            raise ValueError("Trading costs must be finite and nonnegative")
+
+
+@dataclass(frozen=True)
+class Dispatch:
+    imported_mwh: np.ndarray
+    exported_mwh: np.ndarray
+    soc_mwh: np.ndarray
+    solver: str
+
+    def settle(self, price_eur_mwh: np.ndarray, costs: TradingCosts) -> np.ndarray:
+        return (
+            self.exported_mwh * (price_eur_mwh - costs.export_eur_mwh - costs.wear_eur_mwh_discharged)
+            - self.imported_mwh * (price_eur_mwh + costs.import_eur_mwh)
+        )
+
+
+def make_solver(preferred: str = "auto"):
+    candidates = ("gurobi", "highs") if preferred == "auto" else (preferred,)
+    for name in candidates:
+        solver = pyo.SolverFactory("gurobi_direct" if name == "gurobi" else "highs")
+        try:
+            if solver.available(exception_flag=False):
+                solver.options["MIPGap" if name == "gurobi" else "mip_rel_gap"] = 1e-6
+                solver.options["Threads" if name == "gurobi" else "threads"] = 1
+                return name, solver
+        except (ApplicationError, ImportError):
+            continue
+    raise RuntimeError(f"No usable MILP solver among {', '.join(candidates)}")
+
+
+def solve_dispatch(
+    scenarios: np.ndarray,
+    hours: np.ndarray,
+    battery: Battery,
+    costs: TradingCosts,
+    solver,
+    risk_weight: float = 0.0,
+    tail_probability: float = 0.10,
+) -> Dispatch:
+    prices = np.atleast_2d(np.asarray(scenarios, dtype=float))
+    hours = np.asarray(hours, dtype=float)
+    if (prices.ndim != 2 or prices.size == 0 or hours.shape != prices.shape[1:]
+            or not np.isfinite(prices).all() or not np.isfinite(hours).all() or (hours <= 0).any()
+            or not 0 <= risk_weight <= 1 or not 0 < tail_probability < 1):
+        raise ValueError("Invalid scenario prices, interval durations, or risk settings")
+    solver_name, backend = solver
+    model = pyo.ConcreteModel()
+    model.period = pyo.RangeSet(0, len(hours) - 1)
+    model.charge = pyo.Var(model.period, domain=pyo.NonNegativeReals)
+    model.discharge = pyo.Var(model.period, domain=pyo.NonNegativeReals)
+    model.soc = pyo.Var(model.period, bounds=(0, battery.usable_mwh))
+    model.charging = pyo.Var(model.period, domain=pyo.Binary)
+    model.import_limit = pyo.Constraint(
+        model.period, rule=lambda m, t: m.charge[t] <= battery.import_mw * hours[t] * m.charging[t]
+    )
+    model.export_limit = pyo.Constraint(
+        model.period, rule=lambda m, t: m.discharge[t] <= battery.export_mw * hours[t] * (1 - m.charging[t])
+    )
+
+    def inventory(m, t):
+        previous = battery.initial_soc_mwh if t == 0 else m.soc[t - 1]
+        return m.soc[t] == previous + battery.charge_efficiency * m.charge[t] - m.discharge[t] / battery.discharge_efficiency
+
+    model.inventory = pyo.Constraint(model.period, rule=inventory)
+    model.soc[len(hours) - 1].fix(battery.initial_soc_mwh)
+    sell_cost = costs.export_eur_mwh + costs.wear_eur_mwh_discharged
+
+    def profit(m, path):
+        return sum((path[t] - sell_cost) * m.discharge[t] - (path[t] + costs.import_eur_mwh) * m.charge[t]
+                   for t in m.period)
+
+    mean_profit = profit(model, prices.mean(axis=0))
+    objective = mean_profit
+    if risk_weight:
+        model.scenario = pyo.RangeSet(0, len(prices) - 1)
+        model.threshold = pyo.Var(domain=pyo.Reals)
+        model.shortfall = pyo.Var(model.scenario, domain=pyo.NonNegativeReals)
+        model.tail = pyo.Constraint(
+            model.scenario,
+            rule=lambda m, s: m.shortfall[s] >= m.threshold - profit(m, prices[s]),
+        )
+        lower_tail = model.threshold - sum(model.shortfall.values()) / (tail_probability * len(prices))
+        objective = (1 - risk_weight) * mean_profit + risk_weight * lower_tail
+    model.objective = pyo.Objective(expr=objective, sense=pyo.maximize)
+    result = backend.solve(model, load_solutions=False)
+    if result.solver.termination_condition != pyo.TerminationCondition.optimal:
+        raise RuntimeError(f"{solver_name} returned {result.solver.termination_condition}")
+    model.solutions.load_from(result)
+    return Dispatch(*(np.array([pyo.value(variable[t]) for t in model.period])
+                      for variable in (model.charge, model.discharge, model.soc)), solver_name)
