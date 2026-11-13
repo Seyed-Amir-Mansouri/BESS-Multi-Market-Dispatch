@@ -10,11 +10,12 @@ requires-python = ">=3.11"
 dependencies = ["tzdata>=2025.2"]
 
 [project.optional-dependencies]
-analysis = ["numpy>=1.26", "pandas>=2.2", "lightgbm>=4.5", "pyomo>=6.9", "highspy>=1.8", "streamlit>=1.45", "plotly>=5.24"]
+analysis = ["numpy>=1.26", "pandas>=2.2", "lightgbm>=4.5", "pyomo>=6.9", "highspy>=1.8", "streamlit>=1.45", "plotly>=5.24", "openpyxl>=3.1"]
 gurobi = ["gurobipy>=12"]
 
 [project.scripts]
 bess-omie = "bess_optimizer.omie:main"
+bess-fundamentals = "bess_optimizer.fundamentals:main"
 
 [tool.setuptools.packages.find]
 include = ["bess_optimizer*"]
