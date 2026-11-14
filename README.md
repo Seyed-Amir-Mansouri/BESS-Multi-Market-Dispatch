@@ -74,6 +74,18 @@ The hindsight auction benchmark uses the realized day-ahead and auction prices, 
 
 Use `--max-terminal-error-mwh 2` to test a policy that keeps scheduled end-of-day SOC within 2 MWh of the starting target under any subset of auction fills. This reduces reliance on residual recovery. Use `--volume-share 0.005` to test half the assumed market liquidity. Save each sensitivity to a separate `--output` folder to compare it in the dashboard.
 
+## Testing morning and afternoon weather
+
+```powershell
+.\.venv\Scripts\python.exe -m bess_optimizer.weather --start 2025-10-01 --end 2026-11-12
+.\.venv\Scripts\python.exe -m bess_optimizer.weather_replay --solver highs --diagnose
+.\.venv\Scripts\python.exe -m bess_optimizer.weather_replay --solver highs --test-start 2026-08-01 --test-end 2026-11-12 --output runs/weather_august_november --diagnose
+```
+
+The Weather test tab compares the existing inputs, the same morning weather at both decisions, and the latest eligible weather at each decision. The weather features are hourly mean temperature, 100 m wind speed and sunlight across seven mainland Spain locations. The weather cutoff is 11:00 Madrid time for day-ahead and 14:55 for IDA1, both on the day before delivery. Raw forecast runs are cached by their UTC start time. The default makes a run eligible after 6 hours 45 minutes, which allows a buffer beyond scheduled ECMWF forecast dissemination. The archive does not verify historical arrival times at our endpoint. Test other release delays using `--lag-minutes` and a different output path. [Open-Meteo Single Runs](https://open-meteo.com/en/docs/single-runs-api) · [ECMWF release schedule](https://confluence.ecmwf.int/pages/viewpage.action?pageId=600793086)
+
+All variants use the same delivery dates, simulated fills, fees, wear and 2 MWh terminal SOC tolerance. The optional diagnostic supplies realized prices to one decision at a time and keeps the same bidding model. It estimates what better price information could do with that bidding model. It is distinct from the hindsight benchmark that can plan across all auctions simultaneously. August–November includes market dates used in prior research. Treat the comparison as evidence to confirm on a later untouched period.
+
 ## Continuous market recovery
 
 Download `trades_202608.zip` from the OMIE transaction archive and save it under `data/raw/continuous/`. Run `python -m bess_optimizer.continuous --solver highs`. The replay covers only delivery dates included in the archive and compares each against the corresponding auction-only result. It places short-lived limit orders for the final four quarter-hours using the known auction position, day-ahead price and physical battery headroom. Only timestamped trades in the order window, with both parties in the Spanish bidding zone and a price beyond the execution buffer, can contribute to a simulated fill. The fill cap is 1% of qualifying volume and settlement uses the order's own limit. Orders were simulated from 17:00 to 17:55 Madrid time across the four contracts, away from either gate regime. [OMIE transaction archive](https://www.omie.es/en/file-access-list?dir=Transacciones+realizadas+en+el+mercado+intradiario+continuo&parents=%2FMercado+Intradiario+Continuo%2F2.+Programas&realdir=trades)

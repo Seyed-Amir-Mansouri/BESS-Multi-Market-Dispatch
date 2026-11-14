@@ -261,12 +261,64 @@ def auction_explorer() -> None:
     st.dataframe(statuses, width="stretch")
 
 
+def weather_experiment() -> None:
+    reports = {path: json.loads(path.read_text(encoding="utf-8"))
+               for path in (ROOT / "runs").glob("*/weather.json") if path.parent.name != "weather_smoke"}
+    if not reports:
+        st.info("Run the weather comparison to see whether weather updates help the auction replay.")
+        return
+
+    def label(path):
+        report = reports[path]
+        delay = ", ".join(f"{value:g}" for value in report["weather_release_delay_minutes"])
+        return f"{report['test_start']} to {report['test_end']} · {delay} min weather release delay"
+
+    paths = sorted(reports, key=lambda path: (reports[path]["test_end"], reports[path]["test_start"], path.name),
+                   reverse=True)
+    selected = st.selectbox("Weather test period", paths, format_func=label)
+    report = reports[selected]
+    st.caption(f"The afternoon forecast was newer on {report['weather_updated_days']} of {report['test_days']} days. "
+               "The archive identifies when each model run started. Availability is estimated using a release delay.")
+    summary = pd.DataFrame.from_dict(report["summary"], orient="index")
+    summary["change_eur"] = summary["with_ida1_eur"] - summary["with_ida1_eur"].iloc[0]
+    st.dataframe(summary, width="stretch", column_config={
+        "day_ahead_only_eur": st.column_config.NumberColumn("Day-ahead profit", format="€%.2f"),
+        "with_ida1_eur": st.column_config.NumberColumn("Profit with first intraday auction", format="€%.2f"),
+        "worst_10pct_eur": st.column_config.NumberColumn("Average profit on worst 10% of days", format="€%.2f"),
+        "ida1_filled_mwh": st.column_config.NumberColumn("Simulated volume traded (MWh)", format="%.2f"),
+        "change_eur": st.column_config.NumberColumn("Profit change vs current inputs", format="€%.2f"),
+    })
+    path = selected.with_name("dispatch.csv")
+    data = read_csv(path, path.stat().st_mtime_ns)
+    daily = data.groupby(["strategy", "date"], sort=True, as_index=False)["net_eur"].sum()
+    daily["Cumulative profit"] = daily.groupby("strategy")["net_eur"].cumsum()
+    chart(px.line(daily, x="date", y="Cumulative profit", color="strategy"), y="Cumulative profit (€)")
+    scores = pd.DataFrame([{"Inputs": strategy, "Auction": market, **metrics}
+                           for strategy, markets in report["forecast_scores"].items()
+                           for market, metrics in markets.items()])
+    st.subheader("Price forecast error")
+    st.dataframe(scores[["Inputs", "Auction", "median_mae_eur_mwh", "q10_q90_coverage"]],
+                 width="stretch", hide_index=True, column_config={
+                     "median_mae_eur_mwh": st.column_config.NumberColumn("Average price error (€/MWh)", format="%.2f"),
+                     "q10_q90_coverage": st.column_config.NumberColumn("80% forecast range coverage", format="percent"),
+                 })
+    if report["price_diagnostic"]:
+        st.subheader("What if we knew one auction price in advance?")
+        st.caption("This diagnostic changes the price input for one auction and keeps the same rules for simulated bids.")
+        diagnostic = pd.DataFrame.from_dict(report["price_diagnostic"], orient="index")
+        extra = diagnostic["with_ida1_eur"] - summary["with_ida1_eur"].iloc[0]
+        st.dataframe(extra.rename("Extra profit (€)").to_frame(), width="stretch", column_config={
+            "Extra profit (€)": st.column_config.NumberColumn(format="€%.2f"),
+        })
+    st.caption("Weather source: ECMWF IFS forecasts archived by Open-Meteo.")
+
+
 def main() -> None:
     st.set_page_config(page_title="BESS Optimizer | Spain", page_icon="⚡", layout="wide")
     st.title("BESS Optimizer")
     st.caption("Mainland Spain · Auction data and battery dispatch")
-    results_tab, dispatch_tab, markets_tab, balancing_tab, settings_tab = st.tabs(
-        ["Performance", "Dispatch", "Auction explorer", "Balancing", "Run details"]
+    results_tab, dispatch_tab, markets_tab, balancing_tab, weather_tab, settings_tab = st.tabs(
+        ["Performance", "Dispatch", "Auction explorer", "Balancing", "Weather test", "Run details"]
     )
     options = sorted((ROOT / "runs").glob("*/run.json"))
     if not options:
@@ -330,6 +382,8 @@ def main() -> None:
         auction_explorer()
     with balancing_tab:
         balancing_screen()
+    with weather_tab:
+        weather_experiment()
 
 
 main()
