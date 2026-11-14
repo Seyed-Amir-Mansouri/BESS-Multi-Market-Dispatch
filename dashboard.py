@@ -8,13 +8,14 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
+from bess_optimizer.ida1 import BASELINE, RECOVERY, REPLAY
 from bess_optimizer.market import MADRID
 
 ROOT = Path(__file__).resolve().parent
 COLORS = {
     "Perfect foresight": "#94a3b8", "Previous week": "#bd7b38", "Median forecast": "#6278b0",
     "Stochastic": "#167d70", "Stochastic + gas": "#6652bf",
-    "Day-ahead only": "#6278b0", "Day-ahead + IDA1": "#167d70",
+    BASELINE: "#6278b0", REPLAY: "#bd7b38", RECOVERY: "#167d70",
 }
 MARKETS = ["DA", "IDA1", "IDA2", "IDA3"]
 
@@ -52,7 +53,7 @@ def chart(figure, *, y: str, height: int = 350, x: str = "") -> None:
 def performance(data: pd.DataFrame, strategy: str, intraday: bool) -> None:
     daily = data.groupby(["date", "strategy"], sort=True, as_index=False)["net_eur"].sum()
     chosen = daily.loc[daily["strategy"].eq(strategy), "net_eur"]
-    reference_name = "Day-ahead only" if intraday else "Perfect foresight"
+    reference_name = BASELINE if intraday else "Perfect foresight"
     reference = daily.loc[daily["strategy"].eq(reference_name), "net_eur"]
     reference_total = reference.sum()
     total = chosen.sum()
@@ -60,7 +61,8 @@ def performance(data: pd.DataFrame, strategy: str, intraday: bool) -> None:
     metrics[0].metric("Net trading P&L", money(total))
     metrics[1].metric(reference_name, money(reference_total))
     if intraday:
-        metrics[2].metric("Change vs day-ahead only", money(total - reference_total))
+        metrics[2].metric("Change vs day-ahead only", money(total - reference_total),
+                          f"{(total - reference_total) / reference_total:+.2%}" if reference_total > 0 else None)
     else:
         metrics[2].metric("Oracle capture", f"{total / reference_total:.1%}" if reference_total > 0 else "—")
     metrics[3].metric("Daily P&L CVaR · worst 10%", money(tail_mean(chosen)))
@@ -75,10 +77,10 @@ def performance(data: pd.DataFrame, strategy: str, intraday: bool) -> None:
     ).join(data.groupby("strategy")["exported_mwh"].sum()))
     if intraday:
         summary["change_eur"] = summary["net_eur"] - reference_total
+        summary["imbalance_eur"] = data.groupby("strategy")["imbalance_eur"].sum()
         comparison = daily.pivot(index="date", columns="strategy", values="net_eur")
-        change = comparison["Day-ahead + IDA1"] - comparison["Day-ahead only"]
-        st.caption(f"IDA1 improved {int(change.gt(0.01).sum())} days and reduced P&L on "
-                   f"{int(change.lt(-0.01).sum())} days. Worst daily change {money(change.min())}.")
+        policy = next(name for name in (strategy, RECOVERY, REPLAY) if name != BASELINE and name in comparison)
+        change = comparison[policy] - comparison[BASELINE]
     else:
         summary["oracle_capture"] = summary["net_eur"] / reference_total if reference_total > 0 else None
     st.dataframe(summary, width="stretch", column_config={
@@ -88,9 +90,12 @@ def performance(data: pd.DataFrame, strategy: str, intraday: bool) -> None:
         "exported_mwh": st.column_config.NumberColumn("Discharged MWh", format="%.1f"),
         "oracle_capture": st.column_config.NumberColumn("Oracle capture", format="percent"),
         "change_eur": st.column_config.NumberColumn("Change vs day-ahead only", format="€%.0f"),
+        "imbalance_eur": st.column_config.NumberColumn("Imbalance cash flow", format="€%.0f"),
     })
     if intraday:
-        st.subheader("Daily effect of IDA1")
+        st.subheader(f"Daily effect · {policy}")
+        st.caption(f"Profit rose on {int(change.gt(0.01).sum())} days and fell on "
+                   f"{int(change.lt(-0.01).sum())} days. Worst daily change {money(change.min())}.")
         changes = change.rename("change_eur").reset_index()
         changes["outcome"] = changes["change_eur"].ge(0).map({True: "Gain", False: "Loss"})
         figure = px.bar(changes, x="date", y="change_eur", color="outcome",
@@ -105,7 +110,7 @@ def dispatch_day(data: pd.DataFrame, strategy: str, metadata: dict) -> None:
     rows = rows.loc[rows["date"].eq(day)].sort_values("delivery_utc")
     rows["time"] = local_times(rows)
     q10, q50, q90 = ("gas_q10", "gas_q50", "gas_q90") if strategy.endswith("+ gas") else ("q10", "q50", "q90")
-    intraday = strategy == "Day-ahead + IDA1"
+    intraday = strategy in (REPLAY, RECOVERY)
     actual = "price_eur_mwh"
     if intraday:
         q10, q50, q90 = "ida1_q10", "ida1_q50", "ida1_q90"
@@ -192,15 +197,18 @@ def main() -> None:
     else:
         with st.sidebar:
             labels = {"day_ahead": "Day-ahead · Fixed calibration", "day_ahead_rolling": "Day-ahead · Rolling calibration",
-                      "ida1": "Day-ahead + IDA1"}
-            preferred = next((i for i, path in enumerate(options) if path.parent.name == "ida1"), 0)
+                      "ida1": REPLAY, "day_ahead_november": "Day-ahead · November holdout",
+                      "ida1_recovery_november": "IDA1 recovery costs · November holdout",
+                      "ida1_recovery_development": "IDA1 recovery costs · August–October development"}
+            indices = {path.parent.name: i for i, path in enumerate(options)}
+            preferred = indices.get("ida1_recovery_november", indices.get("ida1", 0))
             selected = st.selectbox("Backtest", options, index=preferred, key="backtest",
                                     format_func=lambda path: labels.get(path.parent.name, path.parent.name))
         metadata = json.loads(selected.read_text(encoding="utf-8"))
         intraday = "ida1_assumptions" in metadata
-        strategies = (["Day-ahead + IDA1", "Day-ahead only"] if intraday else
+        strategies = ([*metadata.get("ida1_bid_policies", [REPLAY]), BASELINE] if intraday else
                       ["Median forecast", "Stochastic", "Stochastic + gas", "Previous week", "Perfect foresight"])
-        strategy = st.sidebar.selectbox("Strategy", strategies, key=f"strategy_{metadata['market']}")
+        strategy = st.sidebar.selectbox("Strategy", strategies, key=f"strategy_{selected.parent.name}")
         dispatch_path = selected.parent / "dispatch.csv"
         data = read_csv(dispatch_path, dispatch_path.stat().st_mtime_ns)
         with results_tab:
@@ -226,9 +234,8 @@ def main() -> None:
                 "q10_q90_coverage": st.column_config.NumberColumn("80% interval coverage", format="percent"),
             })
             st.subheader("Battery and costs")
-            fields = ("battery", "costs", "solver", "forecast_mode", "ida1_assumptions") if intraday else (
-                "battery", "costs", "solver", "scenarios", "risk_weight", "forecast_mode",
-            )
+            fields = ("battery", "costs", "solver", "forecast_mode")
+            fields += ("ida1_assumptions", "ida1_recovery_model") if intraday else ("scenarios", "risk_weight")
             st.json({key: metadata[key] for key in fields if key in metadata})
             st.caption("State of charge returns to the initial level at the end of each delivery day.")
     with markets_tab:
