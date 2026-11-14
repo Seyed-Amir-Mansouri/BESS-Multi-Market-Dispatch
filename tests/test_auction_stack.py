@@ -43,7 +43,7 @@ class MarketExecutionTest(unittest.TestCase):
         hours = np.full(4, 0.25)
         battery, solver = Battery(), make_solver("highs")
         assumptions = AuctionAssumptions(final_import_fee_eur_mwh=0)
-        costs = TradingCosts()
+        costs = TradingCosts(2, 3, 5, import_tax_eur_mwh=4, export_tax_eur_mwh=6)
         later = [(prices[::-1], np.zeros(4), np.zeros(4)) for _ in range(3)]
         value, net = solve_auction_plan(prices, later, battery, costs, assumptions, solver, inventory_tolerance=2)
         day_ahead = solve_dispatch(prices, hours, battery, costs, solver)

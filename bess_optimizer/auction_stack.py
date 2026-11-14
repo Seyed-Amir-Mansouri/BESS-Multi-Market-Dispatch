@@ -2,7 +2,7 @@
 
 import argparse
 import json
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, time, timedelta
 from pathlib import Path
 
@@ -18,6 +18,7 @@ from .ida1 import (
 )
 from .market import MADRID, Market
 from .omie import atomic_write
+from .settlement import energy_settlement
 from .weather import WEATHER_COLUMNS, weather_features
 
 AUCTIONS = (Market.IDA1, Market.IDA2, Market.IDA3)
@@ -176,20 +177,15 @@ def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, 
 def settle(rows, da, schedule, cash, battery, costs, assumptions, solver, first_period):
     hours = np.full(len(schedule), 0.25)
     physical = dispatch_after_fills(schedule, hours, battery, solver, first_period)
-    flow = physical.exported_mwh - physical.imported_mwh
-    deviation = flow - schedule
-    deviation[np.abs(deviation) < 1e-8] = 0
-    price = np.where(deviation > 0, rows["imbalance_up"], rows["imbalance_down"])
-    if not np.isfinite(price[deviation != 0]).all():
-        raise ValueError("Missing ESIOS price for the simulated residual imbalance")
-    imbalance = deviation * np.where(deviation != 0, price, 0)
-    fee = np.maximum(-schedule, 0) * assumptions.final_import_fee_eur_mwh
-    grid = physical.imported_mwh * costs.import_eur_mwh + physical.exported_mwh * costs.export_eur_mwh
+    settlement = energy_settlement(physical.imported_mwh, physical.exported_mwh, schedule,
+                                   rows["imbalance_up"], rows["imbalance_down"], costs,
+                                   assumptions.final_import_fee_eur_mwh)
     wear = physical.exported_mwh * costs.wear_eur_mwh_discharged
     da_cash = da * rows["price_eur_mwh"].to_numpy()
-    return {"net_eur": da_cash + cash + imbalance - fee - grid - wear, "scheduled_mwh": schedule.copy(),
-            "soc_mwh": physical.soc_mwh, "deviation_mwh": deviation, "imbalance_eur": imbalance,
-            "wear_eur": wear, "grid_charge_eur": grid, "final_import_fee_eur": fee, "da_trade_eur": da_cash,
+    net = (da_cash + cash + settlement["imbalance_eur"] - settlement["final_import_fee_eur"]
+           - settlement["grid_charge_eur"] - settlement["energy_tax_eur"] - wear)
+    return {**settlement, "net_eur": net, "scheduled_mwh": schedule.copy(),
+            "soc_mwh": physical.soc_mwh, "wear_eur": wear, "da_trade_eur": da_cash,
             "exported_mwh": physical.exported_mwh, "imported_mwh": physical.imported_mwh}
 
 
@@ -250,9 +246,9 @@ def solve_auction_plan(da_prices, coefficients, battery, costs, assumptions, sol
         model.interim_inventory = pyo.Block(range(first, len(AUCTIONS)), rule=stage_inventory)
     transaction_cost = assumptions.fee_eur_mwh + price_margin_eur_mwh
     model.objective = pyo.Objective(expr=sum(
-        da_prices[t] * da_net[t] - costs.import_eur_mwh * model.charge[t]
+        da_prices[t] * da_net[t] - costs.marginal_import_eur_mwh * model.charge[t]
         - assumptions.final_import_fee_eur_mwh * model.charge[t]
-        - (costs.export_eur_mwh + costs.wear_eur_mwh_discharged) * model.discharge[t]
+        - costs.marginal_export_eur_mwh * model.discharge[t]
         + sum(coefficients[s][0][t] * (model.sell[s, t] - model.buy[s, t])
               - transaction_cost * (model.sell[s, t] + model.buy[s, t]) for s in model.stage)
         for t in model.period
@@ -315,8 +311,7 @@ def run(args):
     results = []
     oracle_eur = 0.0
     auction_oracle_eur = 0.0
-    oracle_costs = TradingCosts(costs.import_eur_mwh + assumptions.final_import_fee_eur_mwh,
-                               costs.export_eur_mwh, costs.wear_eur_mwh_discharged)
+    oracle_costs = replace(costs, import_eur_mwh=costs.import_eur_mwh + assumptions.final_import_fee_eur_mwh)
     for day, original in baseline.sort_values("delivery_utc").groupby("date"):
         rows = original.join(archive, on="delivery_utc", validate="one_to_one").reset_index(drop=True)
         timeline = pd.DatetimeIndex(rows["delivery_utc"])

@@ -48,8 +48,13 @@ def run(args):
     ).equals(expected):
         raise ValueError("Both day-ahead strategies must cover every test date")
 
-    battery, costs = Battery(), TradingCosts(wear_eur_mwh_discharged=study["wear_eur_mwh"])
-    assumptions = AuctionAssumptions(final_import_fee_eur_mwh=study["import_fee_eur_mwh"])
+    battery = Battery(**study.get("battery", {}))
+    costs = TradingCosts(**study.get("costs", {
+        "wear_eur_mwh_discharged": study.get("wear_eur_mwh", TradingCosts.wear_eur_mwh_discharged),
+    }))
+    assumptions = AuctionAssumptions(**study.get("auction_assumptions", {
+        "final_import_fee_eur_mwh": study.get("import_fee_eur_mwh", AuctionAssumptions.final_import_fee_eur_mwh),
+    }))
     solver = make_solver(args.solver)
     stages = {}
     for auction in AUCTIONS:

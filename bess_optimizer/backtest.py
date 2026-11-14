@@ -11,6 +11,7 @@ import pandas as pd
 from .dispatch import Battery, TradingCosts, make_solver, solve_dispatch
 from .forecast import FEATURES, QUANTILES, feature_frame, fit_forecast
 from .omie import atomic_write
+from .settlement import metered_charges
 
 STRATEGIES = ("Perfect foresight", "Previous week", "Median forecast", "Stochastic", "Stochastic + gas")
 
@@ -44,6 +45,7 @@ def evaluate(frame, forecasts, predicted, battery, costs, solver, risk_weight, s
                 "imported_mwh": decision.imported_mwh, "exported_mwh": decision.exported_mwh,
                 "soc_mwh": decision.soc_mwh, "net_eur": net,
                 "wear_eur": decision.exported_mwh * costs.wear_eur_mwh_discharged,
+                **metered_charges(decision.imported_mwh, decision.exported_mwh, costs),
             }))
     return pd.concat(output, ignore_index=True)
 
@@ -72,7 +74,8 @@ def run(args):
             raise ValueError(f"Missing ESIOS forecast inputs in {label} data")
     battery = Battery(import_mw=args.import_mw, export_mw=args.export_mw, usable_mwh=args.usable_mwh,
                       initial_soc_mwh=args.usable_mwh / 2)
-    costs = TradingCosts(args.import_cost, args.export_cost, args.wear_cost)
+    costs = TradingCosts(args.import_cost, args.export_cost, args.wear_cost,
+                         import_tax_eur_mwh=args.import_tax, export_tax_eur_mwh=args.export_tax)
     solver = make_solver(args.solver)
     forecasts = tuple(
         fit_forecast(train, calibration, use_gas=use_gas, rolling=args.forecast_mode == "rolling")
@@ -116,6 +119,8 @@ def main():
     parser.add_argument("--usable-mwh", type=float, default=40)
     parser.add_argument("--import-cost", type=float, default=0)
     parser.add_argument("--export-cost", type=float, default=0)
+    parser.add_argument("--import-tax", type=float, default=0, help="Applicable EUR per metered MWh imported")
+    parser.add_argument("--export-tax", type=float, default=0, help="Applicable EUR per metered MWh exported")
     parser.add_argument("--wear-cost", type=float, default=5)
     parser.add_argument("--risk-weight", type=float, default=0.10)
     parser.add_argument("--scenarios", type=int, default=32)

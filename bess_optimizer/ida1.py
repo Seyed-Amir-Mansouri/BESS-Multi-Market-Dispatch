@@ -14,6 +14,7 @@ from .dispatch import Battery, Dispatch, TradingCosts, battery_model, load_solut
 from .forecast import QUANTILES, feature_frame, fit_forecast
 from .market import Market
 from .omie import atomic_write
+from .settlement import energy_settlement
 
 BASELINE = "Day-ahead only"
 REPLAY = "Day-ahead + IDA1"
@@ -70,8 +71,8 @@ def spread_frame(auctions, esios, gas, market=Market.IDA1, *, as_of=None):
 
 
 def physical_cost(model, costs, final_import_fee):
-    return sum((costs.import_eur_mwh + final_import_fee) * model.charge[t]
-               + (costs.export_eur_mwh + costs.wear_eur_mwh_discharged) * model.discharge[t]
+    return sum((costs.marginal_import_eur_mwh + final_import_fee) * model.charge[t]
+               + costs.marginal_export_eur_mwh * model.discharge[t]
                for t in model.period)
 
 
@@ -119,9 +120,8 @@ def estimate_bid_economics(da_prices, quantiles, price_paths, volume, recovery_p
     caps = np.floor(volume * assumptions.opposing_volume_share * 10 + 1e-7) / 10
     # Value a late correction using known DA prices and adverse historical imbalance premiums.
     late_price = float(np.abs(da_prices[-4:]).mean())
-    deficit = (late_price + recovery_premiums[0] + costs.import_eur_mwh) / battery.charge_efficiency
-    surplus = (late_price + recovery_premiums[1] + costs.export_eur_mwh
-               + costs.wear_eur_mwh_discharged) * battery.discharge_efficiency
+    deficit = (late_price + recovery_premiums[0] + costs.marginal_import_eur_mwh) / battery.charge_efficiency
+    surplus = (late_price + recovery_premiums[1] + costs.marginal_export_eur_mwh) * battery.discharge_efficiency
     return BidEconomics(caps[:, 0], caps[:, 1], buys.mean(axis=0), sells.mean(axis=0),
                         (-buys * (price_paths + assumptions.fee_eur_mwh)).mean(axis=0),
                         (sells * (price_paths - assumptions.fee_eur_mwh)).mean(axis=0),
@@ -304,30 +304,26 @@ def replay_day(rows, baseline, estimate, battery, costs, assumptions, solver, ec
                       rows["ida_sell_volume"].to_numpy(), hours, assumptions)
     scheduled = da_net + fills
     physical = dispatch_after_fills(scheduled, hours, battery, solver)
-    deviation = physical.exported_mwh - physical.imported_mwh - scheduled
-    deviation[np.abs(deviation) < 1e-8] = 0
-    imbalance_price = np.where(deviation >= 0, rows["imbalance_up"], rows["imbalance_down"])
-    if not np.isfinite(imbalance_price[deviation != 0]).all():
-        raise ValueError("ESIOS imbalance prices are missing for a metered deviation")
-    imbalance_eur = deviation * np.where(deviation != 0, imbalance_price, 0)
+    settlement = energy_settlement(physical.imported_mwh, physical.exported_mwh, scheduled,
+                                   rows["imbalance_up"], rows["imbalance_down"], costs,
+                                   assumptions.final_import_fee_eur_mwh)
     ida_eur = fills * np.where(fills != 0, ida_price, 0)
     ida_fee = np.abs(fills) * assumptions.fee_eur_mwh
-    final_import_fee = np.maximum(-scheduled, 0) * assumptions.final_import_fee_eur_mwh
     da_eur = da_net * rows["da_price"].to_numpy()
-    grid_charge = physical.imported_mwh * costs.import_eur_mwh + physical.exported_mwh * costs.export_eur_mwh
     wear = physical.exported_mwh * costs.wear_eur_mwh_discharged
     if rows["ida_status"].eq("cancelled").all() and rows["da_known"].all():
         reason = "Auction cancelled"
+    net = (da_eur + ida_eur - ida_fee + settlement["imbalance_eur"] - settlement["final_import_fee_eur"]
+           - settlement["grid_charge_eur"] - settlement["energy_tax_eur"] - wear)
     return {
+        **settlement,
         "ida1_status": rows["ida_status"].to_numpy(), "ida1_gate_utc": rows["gate"].to_numpy(),
         "bid_status": reason, "ida1_price_eur_mwh": ida_price, "ida1_bid_mw": offered,
         "ida1_limit_eur_mwh": limit, "ida1_filled_mwh": fills, "scheduled_mwh": scheduled,
-        "deviation_mwh": deviation, "da_trade_eur": da_eur, "ida1_trade_eur": ida_eur,
-        "ida1_fee_eur": ida_fee, "imbalance_eur": imbalance_eur, "grid_charge_eur": grid_charge,
-        "final_import_fee_eur": final_import_fee,
+        "da_trade_eur": da_eur, "ida1_trade_eur": ida_eur, "ida1_fee_eur": ida_fee,
         "imported_mwh": physical.imported_mwh, "exported_mwh": physical.exported_mwh,
         "soc_mwh": physical.soc_mwh, "wear_eur": wear,
-        "net_eur": da_eur + ida_eur - ida_fee + imbalance_eur - grid_charge - final_import_fee - wear,
+        "net_eur": net,
     }
 
 

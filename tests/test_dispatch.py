@@ -34,6 +34,17 @@ class DispatchTest(unittest.TestCase):
         self.assertGreater(risk_neutral.exported_mwh.sum(), 1)
         np.testing.assert_allclose(defensive.exported_mwh, 0, atol=1e-8)
 
+    def test_marginal_import_and_export_taxes_change_the_dispatch(self):
+        prices = np.array([20., 40.])
+        hours = np.ones(2)
+        battery = Battery(charge_efficiency=1, discharge_efficiency=1)
+        untaxed = solve_dispatch(prices, hours, battery, TradingCosts(), self.solver)
+        self.assertAlmostEqual(untaxed.exported_mwh.sum(), 20)
+        for charges in ({"import_tax_eur_mwh": 16.}, {"export_tax_eur_mwh": 16.}):
+            with self.subTest(charges=charges):
+                taxed = solve_dispatch(prices, hours, battery, TradingCosts(**charges), self.solver)
+                np.testing.assert_allclose(taxed.exported_mwh, 0, atol=1e-8)
+
     def test_hindsight_dispatch_respects_energy_budget(self):
         battery = Battery()
         costs = TradingCosts()

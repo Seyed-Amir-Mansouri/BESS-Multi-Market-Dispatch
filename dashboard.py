@@ -118,17 +118,18 @@ def performance(data: pd.DataFrame, strategy: str, intraday: bool, stack=None, b
             all_auctions = daily.loc[daily["strategy"].eq(STACK_LABELS[-1]), "net_eur"].sum()
             st.caption(f"All-auction hindsight benchmark {money(auction_oracle)} · "
                        f"Replay earned {all_auctions / auction_oracle:.1%} of that benchmark.")
-        markets = [key for key in ("ida1", "ida2", "ida3", "continuous") if f"{key}_trade_eur" in data]
-        if markets:
-            st.subheader("Trading and settlement breakdown")
-            columns = ["da_trade_eur", *(f"{key}_trade_eur" for key in markets),
-                       *(f"{key}_fee_eur" for key in markets), "imbalance_eur", "grid_charge_eur",
-                       "final_import_fee_eur", "wear_eur"]
-            totals = data.groupby("strategy")[columns].sum().T
-            totals.index = totals.index.str.removesuffix("_eur").str.replace("_", " ").str.title()
-            st.dataframe(totals, width="stretch", column_config={
-                strategy_name: st.column_config.NumberColumn(format="€%.0f") for strategy_name in totals
-            })
+    markets = ("ida1", "ida2", "ida3", "continuous")
+    breakdown = ["da_trade_eur", *(f"{key}_trade_eur" for key in markets),
+                 *(f"{key}_fee_eur" for key in markets), "imbalance_eur", "grid_charge_eur",
+                 "energy_tax_eur", "final_import_fee_eur", "wear_eur"]
+    columns = [key for key in breakdown if key in data and data[key].notna().any()]
+    if columns:
+        st.subheader("Trading and settlement breakdown" if intraday else "Operating costs")
+        totals = data.groupby("strategy")[columns].sum(min_count=1).T
+        totals.index = totals.index.str.removesuffix("_eur").str.replace("_", " ").str.title()
+        st.dataframe(totals, width="stretch", column_config={
+            strategy_name: st.column_config.NumberColumn(format="€%.2f") for strategy_name in totals
+        })
     st.download_button("Download dispatch and P&L", data.to_csv(index=False), "auction_dispatch.csv", "text/csv")
 
 

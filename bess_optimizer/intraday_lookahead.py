@@ -70,8 +70,8 @@ def score_orders(schedule, timeline, candidates, current, following, battery, co
             recovery_rate = np.abs(day_ahead) + np.where(deviation > 0, premium[1], premium[0])
             recovery = np.dot(np.abs(deviation), recovery_rate)
             scheduled_fee = np.maximum(-planned, 0).sum() * assumptions.final_import_fee_eur_mwh
-            physical_cost = (physical.imported_mwh.sum() * costs.import_eur_mwh
-                             + physical.exported_mwh.sum() * (costs.export_eur_mwh + costs.wear_eur_mwh_discharged))
+            physical_cost = (physical.imported_mwh.sum() * costs.marginal_import_eur_mwh
+                             + physical.exported_mwh.sum() * costs.marginal_export_eur_mwh)
             path_profit[s] += next_cash[s] - recovery - scheduled_fee - physical_cost
         # With six paths the worst 10% lies within the weakest path.
         scores.append((1 - risk_weight) * path_profit.mean() + risk_weight * path_profit.min())

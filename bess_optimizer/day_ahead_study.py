@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import lightgbm as lgb
@@ -14,6 +15,7 @@ from .forecast import FEATURES, FUNDAMENTALS, feature_frame, fit_forecast
 from .ida1 import AuctionAssumptions
 from .market import Market
 from .omie import atomic_write
+from .settlement import metered_charges
 
 BASELINE = "Current forecast"
 REFERENCE = "Perfect foresight"
@@ -56,7 +58,8 @@ def prices_for_window(day, development_end, comparison_end):
     return WINDOWS[1] if day <= comparison_end else WINDOWS[2]
 
 
-def replay(test, forecasts, settings, battery, costs, solver):
+def replay(test, forecasts, settings, battery, costs, solver, *, final_import_fee_eur_mwh):
+    all_costs = replace(costs, import_eur_mwh=costs.import_eur_mwh + final_import_fee_eur_mwh)
     ledger = []
     attribution = []
     for day, rows in test.groupby("date", sort=True):
@@ -68,17 +71,19 @@ def replay(test, forecasts, settings, battery, costs, solver):
         profits = {}
         for strategy, prices in forecasts.items():
             predicted = prices[rows.index]
-            dispatch = solve_dispatch(predicted, hours, battery, costs, solver)
-            net = dispatch.settle(actual, costs)
+            dispatch = solve_dispatch(predicted, hours, battery, all_costs, solver)
+            net = dispatch.settle(actual, all_costs)
             profits[strategy] = float(net.sum())
             if strategy == BASELINE:
                 limit = float(dispatch.exported_mwh.sum())
-                matched = solve_dispatch(actual, hours, battery, costs, solver, max_discharge_mwh=limit)
-                matched_profit = float(matched.settle(actual, costs).sum())
+                matched = solve_dispatch(actual, hours, battery, all_costs, solver, max_discharge_mwh=limit)
+                matched_profit = float(matched.settle(actual, all_costs).sum())
             intervals = rows[["date", "delivery_utc", "duration_minutes", "price_eur_mwh"]].copy()
             ledger.append(intervals.assign(
                 window=window, strategy=strategy, forecast_eur_mwh=predicted, net_eur=net,
                 imported_mwh=dispatch.imported_mwh, exported_mwh=dispatch.exported_mwh, soc_mwh=dispatch.soc_mwh,
+                final_import_fee_eur=dispatch.imported_mwh * final_import_fee_eur_mwh,
+                **metered_charges(dispatch.imported_mwh, dispatch.exported_mwh, costs),
             ))
         attribution.append({"date": day, "window": window, "current_eur": profits[BASELINE],
                             "perfect_eur": profits[REFERENCE], "same_volume_eur": matched_profit,
@@ -131,7 +136,7 @@ def assess(summary):
     return max(eligible, key=lambda name: development[name]["profit_eur"]) if eligible else BASELINE
 
 
-def check_ida1(inputs, dispatch, settings, chosen, battery, assumptions, solver):
+def check_ida1(inputs, dispatch, settings, chosen, battery, costs, assumptions, solver):
     auctions, esios, gas = inputs
     auctions = auctions.assign(delivery_utc=pd.to_datetime(auctions["delivery_utc"], utc=True, format="mixed"))
     esios = esios.assign(delivery_utc=pd.to_datetime(esios["delivery_utc"], utc=True, format="mixed"))
@@ -147,7 +152,6 @@ def check_ida1(inputs, dispatch, settings, chosen, battery, assumptions, solver)
         if not np.isfinite(rows[["imbalance_up", "imbalance_down"]].to_numpy()).all():
             raise ValueError("The IDA1 check needs complete imbalance prices for the comparison period")
         da = (rows["exported_mwh"] - rows["imported_mwh"]).to_numpy()
-        costs = TradingCosts()
         fills, cash, _, _ = bid_at_gate(Market.IDA1, stages[day], pd.DatetimeIndex(rows["delivery_utc"]), da,
                                        battery, costs, assumptions, solver, 0.10, None, 2.0)
         result = settle(rows, da, da + fills, cash, battery, costs, assumptions, solver, 0)
@@ -155,7 +159,7 @@ def check_ida1(inputs, dispatch, settings, chosen, battery, assumptions, solver)
     return summarize(daily_metrics(pd.concat(ledger, ignore_index=True), battery))[WINDOWS[1]]
 
 
-def run(args):
+def run(args, *, asset=None):
     keys = ("train_end", "calibration_end", "test_start", "development_end", "comparison_end", "test_end")
     settings = {key: pd.Timestamp(getattr(args, key)) for key in keys}
     train_end, calibration_end, test_start, dev_end, comparison_end, end = settings.values()
@@ -176,18 +180,27 @@ def run(args):
     shape = predict_shapes(train, test, baseline, features)
     candidates = {BASELINE: baseline, BLEND: (baseline + shape) / 2, SHAPE: shape,
                   REFERENCE: test["price_eur_mwh"].to_numpy()}
-    battery, assumptions, solver = Battery(), AuctionAssumptions(), make_solver(args.solver)
-    costs = TradingCosts(import_eur_mwh=assumptions.final_import_fee_eur_mwh)
-    data, attribution = replay(test, candidates, settings, battery, costs, solver)
+    asset = {} if asset is None else asset
+    battery = Battery(**asset.get("battery", {}))
+    costs = TradingCosts(**asset.get("costs", {
+        "wear_eur_mwh_discharged": asset.get("wear_eur_mwh", TradingCosts.wear_eur_mwh_discharged),
+    }))
+    assumptions = AuctionAssumptions(**asset.get("auction_assumptions", {
+        "final_import_fee_eur_mwh": asset.get("import_fee_eur_mwh", AuctionAssumptions.final_import_fee_eur_mwh),
+    }))
+    solver = make_solver(args.solver)
+    data, attribution = replay(test, candidates, settings, battery, costs, solver,
+                               final_import_fee_eur_mwh=assumptions.final_import_fee_eur_mwh)
     daily = daily_metrics(data, battery)
     summary = summarize(daily)
     chosen = assess(summary)
     report = {**{key: value.date().isoformat() for key, value in settings.items()},
-              "selection": chosen, "summary": summary, "import_fee_eur_mwh": costs.import_eur_mwh,
+              "selection": chosen, "summary": summary, "import_fee_eur_mwh": assumptions.final_import_fee_eur_mwh,
+              "battery": asdict(battery), "costs": asdict(costs), "auction_assumptions": asdict(assumptions),
               "wear_eur_mwh": costs.wear_eur_mwh_discharged, "solver": solver[0]}
     if args.check_ida1:
         print("Checking the selected day-ahead forecast with the existing IDA1 policy", flush=True)
-        report["ida1_check"] = check_ida1(inputs, data, settings, chosen, battery, assumptions, solver)
+        report["ida1_check"] = check_ida1(inputs, data, settings, chosen, battery, costs, assumptions, solver)
         print(pd.DataFrame.from_dict(report["ida1_check"], orient="index").round(3).to_string())
     for name, table in (("dispatch.csv", data), ("daily.csv", daily), ("attribution.csv", attribution)):
         atomic_write(args.output / name, table.to_csv(index=False).encode("utf-8"))
@@ -208,8 +221,13 @@ def main():
                          "development-end": "2026-10-31", "comparison-end": "2026-11-12", "test-end": "2026-11-15"}.items():
         parser.add_argument(f"--{key}", default=default)
     parser.add_argument("--solver", default="auto", choices=("auto", "highs", "gurobi"))
+    parser.add_argument("--asset-config", type=Path, help="JSON with battery, costs and auction_assumptions settings")
     parser.add_argument("--check-ida1", action="store_true", help="Compare both schedules using the unchanged IDA1 policy")
-    run(parser.parse_args())
+    args = parser.parse_args()
+    asset = json.loads(args.asset_config.read_text(encoding="utf-8")) if args.asset_config else None
+    if args.asset_config and (not isinstance(asset, dict) or set(asset) - {"battery", "costs", "auction_assumptions"}):
+        parser.error("Asset config must be a JSON object with battery, costs or auction_assumptions fields")
+    run(args, asset=asset)
 
 
 if __name__ == "__main__":

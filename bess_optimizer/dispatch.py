@@ -32,12 +32,23 @@ class TradingCosts:
     import_eur_mwh: float = 0.0
     export_eur_mwh: float = 0.0
     wear_eur_mwh_discharged: float = 5.0
+    import_tax_eur_mwh: float = 0.0
+    export_tax_eur_mwh: float = 0.0
 
     def __post_init__(self):
         if not all(isfinite(value) and value >= 0 for value in (
             self.import_eur_mwh, self.export_eur_mwh, self.wear_eur_mwh_discharged,
+            self.import_tax_eur_mwh, self.export_tax_eur_mwh,
         )):
             raise ValueError("Trading costs must be finite and nonnegative")
+
+    @property
+    def marginal_import_eur_mwh(self):
+        return self.import_eur_mwh + self.import_tax_eur_mwh
+
+    @property
+    def marginal_export_eur_mwh(self):
+        return self.export_eur_mwh + self.export_tax_eur_mwh + self.wear_eur_mwh_discharged
 
 
 @dataclass(frozen=True)
@@ -49,8 +60,8 @@ class Dispatch:
 
     def settle(self, price_eur_mwh: np.ndarray, costs: TradingCosts) -> np.ndarray:
         return (
-            self.exported_mwh * (price_eur_mwh - costs.export_eur_mwh - costs.wear_eur_mwh_discharged)
-            - self.imported_mwh * (price_eur_mwh + costs.import_eur_mwh)
+            self.exported_mwh * (price_eur_mwh - costs.marginal_export_eur_mwh)
+            - self.imported_mwh * (price_eur_mwh + costs.marginal_import_eur_mwh)
         )
 
 
@@ -121,10 +132,10 @@ def solve_dispatch(
         if not isfinite(max_discharge_mwh) or max_discharge_mwh < 0:
             raise ValueError("Maximum discharge energy must be finite and nonnegative")
         model.discharge_budget = pyo.Constraint(expr=sum(model.discharge.values()) <= max_discharge_mwh)
-    sell_cost = costs.export_eur_mwh + costs.wear_eur_mwh_discharged
+    buy_cost, sell_cost = costs.marginal_import_eur_mwh, costs.marginal_export_eur_mwh
 
     def profit(m, path):
-        return sum((path[t] - sell_cost) * m.discharge[t] - (path[t] + costs.import_eur_mwh) * m.charge[t]
+        return sum((path[t] - sell_cost) * m.discharge[t] - (path[t] + buy_cost) * m.charge[t]
                    for t in m.period)
 
     mean_profit = profit(model, prices.mean(axis=0))

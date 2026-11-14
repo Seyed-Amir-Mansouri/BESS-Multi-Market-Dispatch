@@ -68,7 +68,7 @@ def run(args):
     output = args.output / f"{args.start}_{days[-1]}"
     paths = {key: getattr(args, key) for key in ("auctions", "esios", "gas", "solver")}
     day_ahead_study.run(argparse.Namespace(**paths, **{key: previous[key] for key in DATE_SETTINGS},
-                                          test_end=days[-1], output=output / "day_ahead", check_ida1=False))
+                                          test_end=days[-1], output=output / "day_ahead", check_ida1=False), asset=previous)
     updated = json.loads((output / "day_ahead" / "study.json").read_text(encoding="utf-8"))
     if updated["selection"] != previous["selection"]:
         raise ValueError("Refreshed older data changed the selected forecast. Review the archive before comparing new days.")

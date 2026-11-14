@@ -36,7 +36,9 @@ The fundamentals command reads `ESIOS_API_KEY` from the process environment. OMI
 
 The holdout is August through October 2026. The model fits on October 2025 through May 2026 and uses June and July 2026 for calibration. The rolling variant then recalibrates using earlier cleared delivery dates. Scenario paths resample daily calibration residual ranks and apply the forecast quantiles.
 
-The reference asset has 20 MW import and export, 40 MWh usable capacity, 95% efficiency each way, and the same 20 MWh state of charge at both ends of each delivery day. The day-ahead benchmark assumes price-taking execution and includes €5 per discharged MWh of indicative wear. Import and export charges can be supplied with `--import-cost` and `--export-cost`. The default rates are zero.
+The reference asset has 20 MW import and export, 40 MWh usable capacity, 95% efficiency each way, and the same 20 MWh state of charge at both ends of each delivery day. The day-ahead benchmark assumes price-taking execution and includes €5 per discharged MWh of indicative wear. Use `--import-cost` and `--export-cost` for grid charges and `--import-tax` and `--export-tax` for applicable flat per-MWh energy taxes in the basic day-ahead run. Each defaults to zero. The auction replay inherits these rates and reports energy tax separately from grid charges, market fees and wear.
+
+For the forecast comparison, pass a local JSON file to `python -m bess_optimizer.day_ahead_study --asset-config`. It can contain `battery`, `costs` and `auction_assumptions` objects. The `costs` fields are `import_eur_mwh`, `export_eur_mwh`, `wear_eur_mwh_discharged`, `import_tax_eur_mwh` and `export_tax_eur_mwh`. The following auction comparison and fresh-date replay use the same saved assumptions. Supply verified rates for the specific connection and delivery period and keep taxes out of the separate grid rates to avoid double counting. Fixed charges, demand charges and taxes requiring a percentage or other billing basis need separate modeling before quoting an asset's net profit.
 
 HiGHS runs the current backtest. Install the `gurobi` extra and supply a valid license to use Gurobi. The default solver selection checks Gurobi and falls back to HiGHS when unavailable.
 
@@ -161,4 +163,16 @@ Normalize the operator’s order history and trade settlement for one asset into
   --stage 'Day-ahead + IDA1 + IDA2 + IDA3' --orders data/operator_orders.csv --output runs/execution_audit
 ```
 
-The audit compares fill and trade cash only when the submitted volume, direction, limit, auction and delivery interval match. It reports missing and different orders separately. The trade audit covers auction cash and trade fees. Metered operation, grid charges, tax, and imbalance settlement require their own reconciliation.
+The audit compares fill and trade cash only when the submitted volume, direction, limit, auction and delivery interval match. It reports missing and different orders separately.
+
+### Verify metered charges against a settlement statement
+
+For one asset and settlement revision, normalize the final schedule, meter readings and statement to one row per quarter-hour. Include `delivery_utc,scheduled_mwh,imported_mwh,exported_mwh,deviation_mwh,imbalance_eur,grid_charge_eur,energy_tax_eur,final_import_fee_eur`. Use offset-aware timestamps, nonnegative meter volumes, and positive signed schedule for net export. `deviation_mwh` is the deviation used by the operator, positive for overdelivery. Use positive cash for imbalance credits and positive values for charges. Enter zero when a confirmed charge was absent. Include only per-energy charges with the same billing scope as the asset configuration and keep fixed charges, balancing payments and unrelated portfolio allocations outside these fields. Enter only taxes borne by the asset on this basis.
+
+```powershell
+.\.venv\Scripts\python.exe -m bess_optimizer.reconcile_settlement `
+  --statement data/operator_settlements.csv --prices data/fresh/esios_combined.csv `
+  --settings runs/auction_stack_november/run.json --output runs/settlement_audit
+```
+
+Use the imbalance prices from the same settlement revision and saved settings with the applicable rates. The comparison applies the optimizer's settlement calculation to the actual meter and schedule, flags cash differences by charge type, and reports the deviation volume difference separately. The summary shows signed differences, total absolute errors and gaps in the input period. A discrepancy can reflect a different billing basis, a portfolio adjustment or a rate mismatch. Confirm the cause against the original statement.
