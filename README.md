@@ -86,6 +86,18 @@ The Weather test tab compares the existing inputs, the same morning weather at b
 
 All variants use the same delivery dates, simulated fills, fees, wear and 2 MWh terminal SOC tolerance. The optional diagnostic supplies realized prices to one decision at a time and keeps the same bidding model. It estimates what better price information could do with that bidding model. It is distinct from the hindsight benchmark that can plan across all auctions simultaneously. August–November includes market dates used in prior research. Treat the comparison as evidence to confirm on a later untouched period.
 
+## Day-ahead price shape study
+
+Download November 1–15 with `bess_optimizer.omie` and `bess_optimizer.fundamentals` (use `--output data/fresh` for the fundamentals). Combine those files with the original exports through October 31 using `bess_optimizer.extend_data --output data/fresh/day_ahead_study`. Then run:
+
+```powershell
+.\.venv\Scripts\python.exe -m bess_optimizer.day_ahead_study --solver highs --check-ida1
+```
+
+The study compares the current LightGBM median price forecast with a model trained on the price of each quarter-hour relative to its day's median. The new model uses the shape of demand, renewable output and earlier prices already in the input archive. It preserves the current forecast's daily median, so the comparison isolates how prices differ within the day. The development comparison chooses between replacing the full daily shape and blending half of it into the current forecast. A candidate must increase profit without lowering the average on the worst 10% of development days to qualify. August–October is development, November 1–12 is a previously inspected comparison, and November 13–15 is the first new delivery window for this change. Three new delivery dates are insufficient to judge downside risk or approve a change to the default forecast.
+
+The Day-ahead study tab shows the results and allows inspection of the dates with the biggest missed profit. The first hindsight comparison applies the same maximum daily discharged energy as the current schedule. The improvement over the current schedule measures the value of better scheduling within that limit. The remaining gain comes from lifting the limit. The optional IDA1 check applies the same bid policy to both day-ahead schedules on dates with complete imbalance prices. Forecast ranges and correlated scenarios in the default trading model are unchanged.
+
 ## Continuous market recovery
 
 Download `trades_202608.zip` from the OMIE transaction archive and save it under `data/raw/continuous/`. Run `python -m bess_optimizer.continuous --solver highs`. The replay covers only delivery dates included in the archive and compares each against the corresponding auction-only result. It places short-lived limit orders for the final four quarter-hours using the known auction position, day-ahead price and physical battery headroom. Only timestamped trades in the order window, with both parties in the Spanish bidding zone and a price beyond the execution buffer, can contribute to a simulated fill. The fill cap is 1% of qualifying volume and settlement uses the order's own limit. Orders were simulated from 17:00 to 17:55 Madrid time across the four contracts, away from either gate regime. [OMIE transaction archive](https://www.omie.es/en/file-access-list?dir=Transacciones+realizadas+en+el+mercado+intradiario+continuo&parents=%2FMercado+Intradiario+Continuo%2F2.+Programas&realdir=trades)

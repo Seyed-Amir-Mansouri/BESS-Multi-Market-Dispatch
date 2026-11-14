@@ -10,6 +10,7 @@ import streamlit as st
 
 from bess_optimizer.auction_stack import STACK_LABELS
 from bess_optimizer.continuous import CONTINUOUS
+from bess_optimizer.day_ahead_study import BASELINE as DAY_AHEAD_CURRENT, REFERENCE as DAY_AHEAD_PERFECT
 from bess_optimizer.ida1 import BASELINE, RECOVERY, REPLAY
 from bess_optimizer.market import MADRID
 
@@ -319,12 +320,64 @@ def weather_experiment() -> None:
     st.caption("Weather source: ECMWF IFS forecasts archived by Open-Meteo.")
 
 
+def day_ahead_study() -> None:
+    path = ROOT / "runs" / "day_ahead_study" / "study.json"
+    if not path.exists():
+        st.info("Run the day-ahead study to compare the current forecast with a forecast of within-day price changes.")
+        return
+    report = json.loads(path.read_text(encoding="utf-8"))
+    windows = report["summary"]
+    window = st.selectbox("Test period", list(windows), index=len(windows) - 1, key="day_ahead_study_window")
+    summary = pd.DataFrame.from_dict(windows[window], orient="index")
+    chosen = report["selection"]
+    days = int(summary.loc[chosen, "days"])
+    st.caption(f"{days} delivery days · Same battery, wear and import costs for every strategy. "
+               f"Model selected on the development period: {chosen}.")
+    st.dataframe(summary.drop(columns="days"), width="stretch", column_config={
+        "profit_eur": st.column_config.NumberColumn("Net profit", format="€%.2f"),
+        "gain_eur": st.column_config.NumberColumn("Change vs current", format="€%.2f"),
+        "worst_10pct_eur": st.column_config.NumberColumn("Average on worst 10% of days", format="€%.2f"),
+        "capture": st.column_config.NumberColumn("Share of perfect foresight", format="percent"),
+        "price_error_eur_mwh": st.column_config.NumberColumn("Average price error (€/MWh)", format="%.2f"),
+    })
+    attribution = pd.read_csv(path.with_name("attribution.csv"))
+    dates = attribution.loc[attribution["window"].eq(window)].copy()
+    dates["gap_eur"] = dates["perfect_eur"] - dates["current_eur"]
+    st.subheader("Where the current model missed profit")
+    total = dates[["timing_gap_eur", "extra_volume_gap_eur"]].sum()
+    stats = st.columns(2)
+    stats[0].metric("Better timing with the same energy limit", money(total["timing_gap_eur"]))
+    stats[1].metric("More energy traded at good prices", money(total["extra_volume_gap_eur"]))
+    highest = dates.sort_values("gap_eur", ascending=False)
+    day = st.selectbox("Delivery date", highest["date"], key="day_ahead_study_date")
+    dispatch_path = path.with_name("dispatch.csv")
+    dispatch = read_csv(dispatch_path, dispatch_path.stat().st_mtime_ns)
+    rows = dispatch.loc[dispatch["date"].eq(day)].copy()
+    rows["time"] = local_times(rows)
+    rows["net_mw"] = (rows["exported_mwh"] - rows["imported_mwh"]) * 60 / rows["duration_minutes"]
+    selected = rows.loc[rows["strategy"].isin({DAY_AHEAD_CURRENT, DAY_AHEAD_PERFECT, chosen})]
+    selection = px.line(selected, x="time", y="forecast_eur_mwh", color="strategy")
+    selection.update_xaxes(type="category", nticks=12)
+    chart(selection, y="Price used to plan (€/MWh)", height=290)
+    schedule = px.line(selected, x="time", y="net_mw", color="strategy", line_shape="hv")
+    schedule.update_xaxes(type="category", nticks=12)
+    chart(schedule, y="Discharge (+) or charge (−) in MW", height=290, x="Madrid local time")
+    if report.get("ida1_check"):
+        st.subheader("November check with the first intraday auction")
+        intraday = pd.DataFrame.from_dict(report["ida1_check"], orient="index")
+        st.dataframe(intraday[["profit_eur", "gain_eur", "worst_10pct_eur"]], width="stretch", column_config={
+            "profit_eur": st.column_config.NumberColumn("Net profit", format="€%.2f"),
+            "gain_eur": st.column_config.NumberColumn("Change vs current", format="€%.2f"),
+            "worst_10pct_eur": st.column_config.NumberColumn("Average on worst 10% of days", format="€%.2f"),
+        })
+
+
 def main() -> None:
     st.set_page_config(page_title="BESS Optimizer | Spain", page_icon="⚡", layout="wide")
     st.title("BESS Optimizer")
     st.caption("Mainland Spain · Auction data and battery dispatch")
-    results_tab, dispatch_tab, markets_tab, balancing_tab, weather_tab, settings_tab = st.tabs(
-        ["Performance", "Dispatch", "Auction explorer", "Balancing", "Weather test", "Run details"]
+    results_tab, dispatch_tab, markets_tab, balancing_tab, weather_tab, study_tab, settings_tab = st.tabs(
+        ["Performance", "Dispatch", "Auction explorer", "Balancing", "Weather test", "Day-ahead study", "Run details"]
     )
     options = sorted((ROOT / "runs").glob("*/run.json"))
     if not options:
@@ -390,6 +443,8 @@ def main() -> None:
         balancing_screen()
     with weather_tab:
         weather_experiment()
+    with study_tab:
+        day_ahead_study()
 
 
 main()
