@@ -82,6 +82,8 @@ class Forecast:
         return result
 
     def scenarios(self, quantiles: np.ndarray, quarter: np.ndarray, count: int, seed: int) -> np.ndarray:
+        if not len(self.residual_paths):
+            raise ValueError("Correlated scenarios require complete calibration paths")
         generator = np.random.default_rng(seed)
         sampled = generator.choice(len(self.residual_paths), count, replace=True)
         ranks = self.residual_paths[sampled][:, quarter]
@@ -96,11 +98,13 @@ def quantile_offsets(error: np.ndarray) -> np.ndarray:
 
 
 def fit_forecast(train: pd.DataFrame, calibration: pd.DataFrame, *, use_gas: bool, rolling: bool,
-                 extra_features: tuple[str, ...] = ()) -> Forecast:
+                 extra_features: tuple[str, ...] = (), scenario_quarters=range(96), min_complete_days: int = 10) -> Forecast:
     features = FEATURES + (["previous_week_mean"] if rolling else []) + (GAS_FEATURES if use_gas else [])
     features += list(extra_features)
     train = train.dropna(subset=["price_eur_mwh"])
     calibration = calibration.dropna(subset=["price_eur_mwh"]).copy()
+    if train.empty or calibration.empty:
+        raise ValueError("Training and calibration both require observed targets")
     models = []
     target = train["price_eur_mwh"] - train["price_anchor"] if rolling else train["price_eur_mwh"]
     for quantile in QUANTILES:
@@ -119,12 +123,14 @@ def fit_forecast(train: pd.DataFrame, calibration: pd.DataFrame, *, use_gas: boo
     calibrated = np.sort(raw + offsets, axis=1)
     median = calibrated[:, 4]
     width = np.maximum(calibrated[:, 6] - calibrated[:, 2], 1.0)
-    calibration["residual"] = (observed - median) / width
-    residuals = calibration.pivot_table(index="date", columns="quarter", values="residual").reindex(columns=range(96))
-    residuals = residuals.dropna()
-    if len(residuals) < 10:
-        raise ValueError("At least ten complete calibration days are required for correlated scenarios")
-    ranks = (residuals.rank(method="average") - 0.5) / len(residuals)
     forecast.offsets = offsets
+    if min_complete_days == 0:
+        return forecast
+    calibration["residual"] = (observed - median) / width
+    residuals = calibration.pivot_table(index="date", columns="quarter", values="residual")
+    residuals = residuals.reindex(columns=scenario_quarters).dropna()
+    if len(residuals) < min_complete_days:
+        raise ValueError("At least ten complete calibration days are required for correlated scenarios")
+    ranks = ((residuals.rank(method="average") - 0.5) / len(residuals)).reindex(columns=range(96), fill_value=0.5)
     forecast.residual_paths = ranks.to_numpy()
     return forecast

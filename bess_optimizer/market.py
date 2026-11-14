@@ -36,3 +36,10 @@ class Market(StrEnum):
             for i, stamp in enumerate(self.periods(day), start=1)
             if self is not Market.IDA3 or stamp.astimezone(MADRID).hour >= 12
         }
+
+    def intraday_gate(self, day: date) -> datetime:
+        if self is Market.IDA3:
+            return datetime.combine(day, time(10), MADRID)
+        if self in (Market.IDA1, Market.IDA2):
+            return datetime.combine(day - timedelta(days=1), time(15 if self is Market.IDA1 else 22), MADRID)
+        raise ValueError("An intraday auction is required")

@@ -3,7 +3,6 @@
 import argparse
 import json
 from dataclasses import asdict, dataclass
-from datetime import datetime, time, timedelta
 from math import isfinite
 from pathlib import Path
 
@@ -13,7 +12,7 @@ import pyomo.environ as pyo
 
 from .dispatch import Battery, Dispatch, TradingCosts, battery_model, load_solution, make_solver
 from .forecast import QUANTILES, feature_frame, fit_forecast
-from .market import MADRID, Market
+from .market import Market
 from .omie import atomic_write
 
 BASELINE = "Day-ahead only"
@@ -42,18 +41,18 @@ class AuctionAssumptions:
 
 
 def gate_for_delivery(delivery_date):
-    return datetime.combine(delivery_date - timedelta(days=1), time(15), MADRID)
+    return Market.IDA1.intraday_gate(delivery_date)
 
 
-def spread_frame(auctions, esios, gas):
+def spread_frame(auctions, esios, gas, market=Market.IDA1):
     da = feature_frame(auctions, esios, gas).rename(columns={"price_eur_mwh": "da_price", "status": "da_status"})
-    ida = auctions.loc[auctions["market"].eq(Market.IDA1), [
+    ida = auctions.loc[auctions["market"].eq(market), [
         "delivery_utc", "price_eur_mwh", "status", "volume_report_issued_at", "cleared_buy_mw", "cleared_sell_mw",
     ]].rename(columns={"price_eur_mwh": "ida_price", "status": "ida_status", "volume_report_issued_at": "ida_issued_at",
                        "cleared_buy_mw": "ida_buy_volume", "cleared_sell_mw": "ida_sell_volume"})
     ida["delivery_utc"] = pd.to_datetime(ida["delivery_utc"], utc=True)
     frame = da.merge(ida, on="delivery_utc", how="left", validate="one_to_one")
-    frame["gate"] = pd.to_datetime(frame["date"].map(lambda day: gate_for_delivery(day.date())), utc=True)
+    frame["gate"] = pd.to_datetime(frame["date"].map(lambda day: market.intraday_gate(day.date())), utc=True)
     issued = pd.to_datetime(frame["volume_report_issued_at"], utc=True)
     frame["da_known"] = issued.notna() & issued.lt(frame["gate"]) & frame["da_status"].eq("cleared")
     frame["da_daily_mean"] = frame.groupby("date")["da_price"].transform("mean")
@@ -85,6 +84,7 @@ class BidEconomics:
     sell_value: np.ndarray
     buy_paths: np.ndarray
     sell_paths: np.ndarray
+    price_paths: np.ndarray
     deficit_eur_per_soc_mwh: float
     surplus_eur_per_soc_mwh: float
 
@@ -112,10 +112,10 @@ def estimate_bid_economics(da_prices, quantiles, price_paths, volume, recovery_p
     return BidEconomics(caps[:, 0], caps[:, 1], buys.mean(axis=0), sells.mean(axis=0),
                         (-buys * (price_paths + assumptions.fee_eur_mwh)).mean(axis=0),
                         (sells * (price_paths - assumptions.fee_eur_mwh)).mean(axis=0),
-                        buys, sells, deficit, surplus)
+                        buys, sells, price_paths, deficit, surplus)
 
 
-def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, economics=None):
+def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, economics=None, risk_weight=0.0):
     """Choose incremental positions using the forecast, with feasible power and SOC under any fills."""
     hours = np.asarray(hours, dtype=float)
     base_net = baseline.exported_mwh - baseline.imported_mwh
@@ -193,9 +193,24 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
             model.add_component("deficit_cost" if direction == 1 else "surplus_cost",
                                 pyo.Constraint(model.path, rule=recovery_bound))
         recovery_cost = sum(model.recovery_cost.values()) / len(model.path)
-    model.objective = pyo.Objective(expr=sum(
+    expected_cash = sum(
         (sell_value[t] - 1e-4) * model.sell[t] + (buy_value[t] - 1e-4) * model.buy[t] for t in model.period
-    ) - physical_cost(model, costs, assumptions.final_import_fee_eur_mwh) - recovery_cost, sense=pyo.maximize)
+    ) - recovery_cost
+    if economics is not None and risk_weight:
+        model.tail_threshold = pyo.Var(domain=pyo.Reals)
+        model.tail_shortfall = pyo.Var(model.path, domain=pyo.NonNegativeReals)
+
+        def path_shortfall(m, s):
+            price = economics.price_paths[s]
+            cash = sum(economics.sell_paths[s, t] * (price[t] - assumptions.fee_eur_mwh) * m.sell[t]
+                       - economics.buy_paths[s, t] * (price[t] + assumptions.fee_eur_mwh) * m.buy[t] for t in m.period)
+            return m.tail_shortfall[s] >= m.tail_threshold - cash + m.recovery_cost[s]
+
+        model.tail = pyo.Constraint(model.path, rule=path_shortfall)
+        cvar = model.tail_threshold - sum(model.tail_shortfall.values()) / (0.10 * len(model.path))
+        expected_cash = (1 - risk_weight) * expected_cash + risk_weight * cvar
+    model.objective = pyo.Objective(expr=expected_cash - physical_cost(model, costs, assumptions.final_import_fee_eur_mwh),
+                                    sense=pyo.maximize)
     load_solution(model, solver)
     net = np.array([pyo.value(model.sell[t] - model.buy[t]) for t in model.period])
     offered_mw = np.sign(net) * (np.floor(np.abs(net) / hours * 10 + 1e-7) / 10)
@@ -214,8 +229,7 @@ def clear_bids(offered_mw, limit, clearing_price, buy_volume, sell_volume, hours
     return np.sign(offered_mw) * accepted_mw * hours
 
 
-def dispatch_after_fills(schedule, hours, battery, solver):
-    """Restore terminal SOC as late as feasible using the physical schedule alone."""
+def scheduled_dispatch(schedule, hours, battery, solver):
     imports, exports = np.maximum(-schedule, 0), np.maximum(schedule, 0)
     soc = battery.initial_soc_mwh + np.cumsum(
         imports * battery.charge_efficiency - exports / battery.discharge_efficiency
@@ -224,11 +238,18 @@ def dispatch_after_fills(schedule, hours, battery, solver):
             or np.any(imports > battery.import_mw * hours + 1e-6)
             or np.any(exports > battery.export_mw * hours + 1e-6)):
         raise RuntimeError("Cleared schedules must stay within power and state-of-charge limits")
+    return Dispatch(imports, exports, soc, solver[0])
+
+
+def dispatch_after_fills(schedule, hours, battery, solver, first_period=0):
+    """Restore terminal SOC as late as feasible using the physical schedule alone."""
+    planned = scheduled_dispatch(schedule, hours, battery, solver)
+    imports, exports, soc = planned.imported_mwh, planned.exported_mwh, planned.soc_mwh
     if abs(soc[-1] - battery.initial_soc_mwh) <= 1e-7:
-        return Dispatch(imports, exports, soc, solver[0])
+        return planned
     adjusted = schedule.copy()
     increase_soc = soc[-1] < battery.initial_soc_mwh
-    for t in reversed(range(len(schedule))):
+    for t in reversed(range(first_period, len(schedule))):
         remaining = abs(battery.initial_soc_mwh - soc[-1])
         if remaining <= 1e-7:
             break
