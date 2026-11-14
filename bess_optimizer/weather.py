@@ -83,10 +83,18 @@ def download(start, end, cache, output, lag_minutes, workers):
     for day, group in selected.items():
         delivery_hours = pd.date_range(Market.DAY_AHEAD.periods(day)[0],
                                        Market.DAY_AHEAD.periods(day)[-1], freq="h")
+        morning_run = group[Market.DAY_AHEAD]
         for market, run in group.items():
             part = forecasts[run].reindex(delivery_hours)
-            if not np.isfinite(part.to_numpy()).all():
-                raise ValueError(f"Incomplete weather hours for {day} {market}")
+            if not delivery_hours.isin(forecasts[run].index).all():
+                raise ValueError(f"Missing weather hours for {day} {market}")
+            if part.isna().any().any():
+                morning = forecasts[morning_run].reindex(delivery_hours)
+                if market == Market.IDA1 and not morning.isna().any().any():
+                    print(f"Incomplete {day} IDA1 archive run. Reusing the eligible morning forecast.", flush=True)
+                    run, part = morning_run, morning
+                else:
+                    print(f"Missing weather values for {day} {market}. Leaving those inputs blank.", flush=True)
             output_days.append(part.assign(
                 delivery_hour_utc=delivery_hours, market=market.value, run_utc=run,
                 eligible_utc=run + timedelta(minutes=lag_minutes), cutoff_utc=decision_time(market, day),
@@ -107,8 +115,8 @@ def weather_features(frame, archive, market):
     if (aligned["run_utc"].isna() | release_delay.lt(pd.Timedelta(minutes=390))
             | aligned["eligible_utc"].ge(aligned["cutoff_utc"])).any():
         raise ValueError(f"Weather forecast was not available before the {market} cutoff")
-    if not np.isfinite(aligned[list(WEATHER_COLUMNS)].to_numpy()).all():
-        raise ValueError(f"Missing weather features for {market}")
+    if np.isinf(aligned[list(WEATHER_COLUMNS)].to_numpy()).any():
+        raise ValueError(f"Invalid weather features for {market}")
     return frame.assign(**{column: aligned[column].to_numpy() for column in WEATHER_COLUMNS})
 
 

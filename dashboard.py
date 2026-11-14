@@ -263,7 +263,7 @@ def auction_explorer() -> None:
 
 def weather_experiment() -> None:
     reports = {path: json.loads(path.read_text(encoding="utf-8"))
-               for path in (ROOT / "runs").glob("*/weather.json") if path.parent.name != "weather_smoke"}
+               for path in (ROOT / "runs").glob("*/weather.json")}
     if not reports:
         st.info("Run the weather comparison to see whether weather updates help the auction replay.")
         return
@@ -271,14 +271,20 @@ def weather_experiment() -> None:
     def label(path):
         report = reports[path]
         delay = ", ".join(f"{value:g}" for value in report["weather_release_delay_minutes"])
-        return f"{report['test_start']} to {report['test_end']} · {delay} min weather release delay"
+        return (f"{report['test_start']} to {report['test_end']} · {delay} min weather delay · "
+                f"trained through {report['train_end']}")
 
-    paths = sorted(reports, key=lambda path: (reports[path]["test_end"], reports[path]["test_start"], path.name),
-                   reverse=True)
+    paths = sorted(reports, key=lambda path: (reports[path]["test_end"], reports[path]["test_days"],
+                                            bool(reports[path]["price_diagnostic"])), reverse=True)
     selected = st.selectbox("Weather test period", paths, format_func=label)
     report = reports[selected]
     st.caption(f"The afternoon forecast was newer on {report['weather_updated_days']} of {report['test_days']} days. "
                "The archive identifies when each model run started. Availability is estimated using a release delay.")
+    st.caption(f"Training ended {report['train_end']}. Forecast ranges were adjusted using data through "
+               f"{report['calibration_end']}.")
+    if any(report.get("weather_missing_hours", {}).values()):
+        missing = sum(report["weather_missing_hours"].values())
+        st.caption(f"The weather archive had missing inputs for {missing} auction hours in this test.")
     summary = pd.DataFrame.from_dict(report["summary"], orient="index")
     summary["change_eur"] = summary["with_ida1_eur"] - summary["with_ida1_eur"].iloc[0]
     st.dataframe(summary, width="stretch", column_config={

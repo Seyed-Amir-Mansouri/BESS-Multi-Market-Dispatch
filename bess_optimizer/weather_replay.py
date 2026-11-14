@@ -85,6 +85,19 @@ def summarize(data):
     return summary
 
 
+def report_weather_coverage(weather, start, end):
+    date = weather["delivery_hour_utc"].dt.tz_convert("Europe/Madrid").dt.date
+    rows = weather.loc[date.between(pd.Timestamp(start).date(), pd.Timestamp(end).date())].assign(date=date)
+    runs = rows.groupby(["date", "market"])["run_utc"].first().unstack()
+    delay = (rows["eligible_utc"] - rows["run_utc"]).dt.total_seconds().div(60).unique()
+    return {
+        "weather_updated_days": int(runs["IDA1"].gt(runs["DA"]).sum()),
+        "weather_release_delay_minutes": sorted(float(minutes) for minutes in delay),
+        "weather_missing_hours": {str(market): int(group[list(WEATHER_COLUMNS)].isna().any(axis=1).sum())
+                                  for market, group in rows.groupby("market")},
+    }
+
+
 def run(args):
     for key in ("train_end", "calibration_end", "test_start", "test_end"):
         date = pd.Timestamp(getattr(args, key))
@@ -135,16 +148,10 @@ def run(args):
             print(f"{label}: €{result['net_eur'].sum():,.2f}", flush=True)
     data = pd.concat(ledgers, ignore_index=True)
     summary = summarize(data)
-    weather_days = weather.loc[weather["delivery_hour_utc"].dt.tz_convert("Europe/Madrid").dt.strftime("%Y-%m-%d")
-                               .between(args.test_start, args.test_end)].copy()
-    weather_days["date"] = weather_days["delivery_hour_utc"].dt.tz_convert("Europe/Madrid").dt.date
-    runs = weather_days.groupby(["date", "market"])["run_utc"].first().unstack()
-    delay = (weather_days["eligible_utc"] - weather_days["run_utc"]).dt.total_seconds().div(60).unique()
     report = {**settings, "market": "Weather experiment", "solver": solver[0], "battery": asdict(battery),
               "costs": asdict(costs), "auction_assumptions": asdict(assumptions),
               "strategies": list(STRATEGIES), "forecast_scores": scores, "summary": summary,
-              "weather_updated_days": int(runs["IDA1"].gt(runs["DA"]).sum()), "test_days": day_count,
-              "weather_release_delay_minutes": sorted(float(minutes) for minutes in delay),
+              **report_weather_coverage(weather, args.test_start, args.test_end), "test_days": day_count,
               "price_diagnostic": diagnostic}
     atomic_write(args.output / "dispatch.csv", data.to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "weather.json", json.dumps(report, indent=2).encode("utf-8"))
