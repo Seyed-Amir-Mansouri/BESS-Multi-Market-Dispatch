@@ -3,10 +3,11 @@ from datetime import date
 
 import numpy as np
 
+from bess_optimizer.auction_stack import solve_auction_plan
 from bess_optimizer.balancing import reserve_headroom
 from bess_optimizer.continuous import execute_order
-from bess_optimizer.dispatch import Battery, make_solver
-from bess_optimizer.ida1 import dispatch_after_fills
+from bess_optimizer.dispatch import Battery, TradingCosts, make_solver, solve_dispatch
+from bess_optimizer.ida1 import AuctionAssumptions, dispatch_after_fills, scheduled_dispatch
 from bess_optimizer.market import Market
 
 
@@ -36,3 +37,16 @@ class MarketExecutionTest(unittest.TestCase):
         up, down = reserve_headroom(np.array([0., 10., 0.]), np.array([0., 20., 40.]), battery, .25)
         np.testing.assert_allclose(up, [0., 10., 20.])
         np.testing.assert_allclose(down, [20., 30., 0.])
+
+    def test_coordinated_plan_reverts_to_day_ahead_without_later_liquidity(self):
+        prices = np.array([10., 100., -30., 200.])
+        hours = np.full(4, 0.25)
+        battery, solver = Battery(), make_solver("highs")
+        assumptions = AuctionAssumptions(final_import_fee_eur_mwh=0)
+        costs = TradingCosts()
+        later = [(prices[::-1], np.zeros(4), np.zeros(4)) for _ in range(3)]
+        value, net = solve_auction_plan(prices, later, battery, costs, assumptions, solver, inventory_tolerance=2)
+        day_ahead = solve_dispatch(prices, hours, battery, costs, solver)
+        physical = scheduled_dispatch(net, hours, battery, solver)
+        self.assertAlmostEqual(value, day_ahead.settle(prices, costs).sum())
+        self.assertAlmostEqual(physical.soc_mwh[-1], battery.initial_soc_mwh)

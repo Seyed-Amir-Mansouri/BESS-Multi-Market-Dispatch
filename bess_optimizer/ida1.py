@@ -87,6 +87,8 @@ class BidEconomics:
     price_paths: np.ndarray
     deficit_eur_per_soc_mwh: float
     surplus_eur_per_soc_mwh: float
+    buy_limit: np.ndarray
+    sell_limit: np.ndarray
 
 
 def bid_limits(median, side, assumptions):
@@ -98,10 +100,20 @@ def price_fill_fraction(improvement, marginal_fill):
     return np.where(improvement > 1e-8, 1.0, np.where(np.abs(improvement) <= 1e-8, marginal_fill, 0.0))
 
 
-def estimate_bid_economics(da_prices, quantiles, price_paths, volume, recovery_premiums, battery, costs, assumptions):
+def estimate_bid_economics(da_prices, quantiles, price_paths, volume, recovery_premiums, battery, costs, assumptions,
+                           *, acceptance_quantile=None):
     median = quantiles[:, 4]
-    buys = price_fill_fraction(bid_limits(median, -1, assumptions) - price_paths, assumptions.marginal_fill)
-    sells = price_fill_fraction(price_paths - bid_limits(median, 1, assumptions), assumptions.marginal_fill)
+    if acceptance_quantile is None:
+        buy_limit, sell_limit = bid_limits(median, -1, assumptions), bid_limits(median, 1, assumptions)
+    else:
+        buy_index = np.flatnonzero(np.isclose(QUANTILES, acceptance_quantile))
+        sell_index = np.flatnonzero(np.isclose(QUANTILES, 1 - acceptance_quantile))
+        if len(buy_index) != 1 or len(sell_index) != 1:
+            raise ValueError("The desired acceptance level requires matching price quantiles")
+        buy_limit = np.clip(np.round(quantiles[:, buy_index[0]], 2), PRICE_FLOOR, PRICE_CEILING)
+        sell_limit = np.clip(np.round(quantiles[:, sell_index[0]], 2), PRICE_FLOOR, PRICE_CEILING)
+    buys = price_fill_fraction(buy_limit - price_paths, assumptions.marginal_fill)
+    sells = price_fill_fraction(price_paths - sell_limit, assumptions.marginal_fill)
     # Cap orders using historical liquidity, before simulating price acceptance.
     caps = np.floor(volume * assumptions.opposing_volume_share * 10 + 1e-7) / 10
     # Value a late correction using known DA prices and adverse historical imbalance premiums.
@@ -112,7 +124,7 @@ def estimate_bid_economics(da_prices, quantiles, price_paths, volume, recovery_p
     return BidEconomics(caps[:, 0], caps[:, 1], buys.mean(axis=0), sells.mean(axis=0),
                         (-buys * (price_paths + assumptions.fee_eur_mwh)).mean(axis=0),
                         (sells * (price_paths - assumptions.fee_eur_mwh)).mean(axis=0),
-                        buys, sells, price_paths, deficit, surplus)
+                        buys, sells, price_paths, deficit, surplus, buy_limit, sell_limit)
 
 
 def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, economics=None, risk_weight=0.0,
@@ -220,7 +232,8 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
     load_solution(model, solver)
     net = np.array([pyo.value(model.sell[t] - model.buy[t]) for t in model.period])
     offered_mw = np.sign(net) * (np.floor(np.abs(net) / hours * 10 + 1e-7) / 10)
-    limit = bid_limits(median, np.sign(offered_mw), assumptions)
+    limit = (bid_limits(median, np.sign(offered_mw), assumptions) if economics is None
+             else np.where(offered_mw > 0, economics.sell_limit, economics.buy_limit))
     return offered_mw, np.where(offered_mw != 0, limit, np.nan)
 
 

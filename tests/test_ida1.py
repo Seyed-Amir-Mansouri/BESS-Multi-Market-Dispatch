@@ -15,6 +15,24 @@ class IntradayReplayTest(unittest.TestCase):
     def setUpClass(cls):
         cls.solver = make_solver("highs")
 
+    def test_quantile_price_limits_apply_to_the_bids_and_fill_model(self):
+        battery = Battery()
+        costs = TradingCosts(wear_eur_mwh_discharged=0)
+        assumptions = AuctionAssumptions()
+        hours = np.ones(2)
+        baseline = solve_dispatch(np.zeros(2), hours, battery, costs, self.solver)
+        quantiles = np.array([[-80, -70, -60, -50, -40, -30, -20, -10, 0],
+                              [10, 20, 30, 40, 50, 60, 70, 80, 90]])
+        paths = np.array([[-40., 50.], [-20., 30.]])
+        economics = estimate_bid_economics(np.zeros(2), quantiles, paths, np.full((2, 2), 100.),
+                                           [0., 0.], battery, costs, assumptions, acceptance_quantile=.75)
+        np.testing.assert_allclose(economics.buy_fill, [.5, 1.])
+        np.testing.assert_allclose(economics.sell_fill, [1., .5])
+        offered, limits = make_bids(baseline, hours, quantiles, battery, costs, assumptions, self.solver, economics)
+        self.assertLess(offered[0], 0)
+        self.assertGreater(offered[1], 0)
+        np.testing.assert_allclose(limits, [-30., 40.])
+
     def test_gate_is_previous_local_day_even_on_clock_change(self):
         self.assertEqual(gate_for_delivery(date(2026, 10, 25)).isoformat(), "2026-10-24T15:00:00+02:00")
         self.assertEqual(gate_for_delivery(date(2026, 10, 26)).isoformat(), "2026-10-25T15:00:00+01:00")

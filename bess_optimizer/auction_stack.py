@@ -88,7 +88,7 @@ def fit_auction(auctions, esios, gas, market, archive, settings, *, weather=None
 
 
 def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, solver, risk_weight, prior_issue,
-                max_terminal_error_mwh=None):
+                max_terminal_error_mwh=None, *, acceptance_quantile=None):
     rows, estimate, inputs = stage
     positions = timeline.get_indexer(rows.index)
     if (positions < 0).any():
@@ -113,7 +113,8 @@ def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, 
         full_volume[positions] = volume
         current = scheduled_dispatch(schedule, hours, battery, solver)
         economics = estimate_bid_economics(rows["da_price"].to_numpy(), full_estimate, full_paths,
-                                          full_volume, premium, battery, costs, assumptions)
+                                          full_volume, premium, battery, costs, assumptions,
+                                          acceptance_quantile=acceptance_quantile)
         offered, limits = make_bids(current, hours, full_estimate, battery, costs, assumptions, solver,
                                     economics, risk_weight, max_terminal_error_mwh)
         reason = "Bids submitted" if np.any(offered) else "No bids selected"
@@ -157,11 +158,11 @@ def settle(rows, da, schedule, cash, battery, costs, assumptions, solver, first_
             "exported_mwh": physical.exported_mwh, "imported_mwh": physical.imported_mwh}
 
 
-def auction_oracle(da_prices, timeline, stages, day, battery, costs, assumptions, solver):
+def auction_oracle(da_prices, timeline, stages, day, battery, costs, assumptions, solver, *,
+                   inventory_tolerance=None, fixed_day_ahead=None):
     """Hindsight benchmark with each auction's liquidity cap and zero imbalance."""
-    model = battery_model(np.full(len(timeline), 0.25), battery)
     coefficients = []
-    for number, market in enumerate(AUCTIONS):
+    for market in AUCTIONS:
         rows = stages[market][day][0].reindex(timeline)
         observed = rows["ida_status"].eq("cleared")
         prices = rows["ida_price"].where(observed, 0).to_numpy()
@@ -170,7 +171,15 @@ def auction_oracle(da_prices, timeline, stages, day, battery, costs, assumptions
         buy_caps = np.floor(np.minimum(buy * assumptions.opposing_volume_share, battery.import_mw) * 10 + 1e-7) / 40
         sell_caps = np.floor(np.minimum(sell * assumptions.opposing_volume_share, battery.export_mw) * 10 + 1e-7) / 40
         coefficients.append((prices, buy_caps, sell_caps))
+    return solve_auction_plan(da_prices, coefficients, battery, costs, assumptions, solver,
+                              inventory_tolerance=inventory_tolerance, fixed_day_ahead=fixed_day_ahead)[0]
 
+
+def solve_auction_plan(da_prices, coefficients, battery, costs, assumptions, solver, *, inventory_tolerance=None,
+                       fixed_day_ahead=None, prospective_volume_mwh=None, price_margin_eur_mwh=0.0):
+    """Optimize a common physical schedule and its changes across auction price curves."""
+    hours = np.full(len(da_prices), 0.25)
+    model = battery_model(hours, battery)
     model.stage = pyo.RangeSet(0, len(coefficients) - 1)
     model.buy = pyo.Var(model.stage, model.period, bounds=lambda m, s, t: (0, coefficients[s][1][t]))
     model.sell = pyo.Var(model.stage, model.period, bounds=lambda m, s, t: (0, coefficients[s][2][t]))
@@ -184,20 +193,41 @@ def auction_oracle(da_prices, timeline, stages, day, battery, costs, assumptions
         return pyo.inequality(-battery.import_mw * 0.25, position, battery.export_mw * 0.25)
 
     model.interim_power = pyo.Constraint([0, 1], model.period, rule=interim_power)
+    if prospective_volume_mwh is not None:
+        model.volume_budget = pyo.Constraint(model.stage, rule=lambda m, s: sum(
+            m.buy[s, t] + m.sell[s, t] for t in m.period
+        ) <= prospective_volume_mwh)
+    if fixed_day_ahead is not None:
+        model.fixed_day_ahead = pyo.Constraint(model.period, rule=lambda m, t: da_net[t] == fixed_day_ahead[t])
+    if inventory_tolerance is not None:
+        def stage_inventory(block, step):
+            block.transfer_attributes_from(battery_model(hours, battery))
+            if step:
+                end = block.soc[len(da_prices) - 1]
+                end.unfix()
+                end.setlb(max(0, battery.initial_soc_mwh - inventory_tolerance))
+                end.setub(min(battery.usable_mwh, battery.initial_soc_mwh + inventory_tolerance))
+            block.position = pyo.Constraint(block.period, rule=lambda b, t: b.discharge[t] - b.charge[t] ==
+                                            da_net[t] + sum(model.sell[k, t] - model.buy[k, t] for k in range(step)))
+
+        # The fixed starting schedule was already checked by the day-ahead replay.
+        first = 1 if fixed_day_ahead is not None else 0
+        model.interim_inventory = pyo.Block(range(first, len(AUCTIONS)), rule=stage_inventory)
+    transaction_cost = assumptions.fee_eur_mwh + price_margin_eur_mwh
     model.objective = pyo.Objective(expr=sum(
         da_prices[t] * da_net[t] - costs.import_eur_mwh * model.charge[t]
         - assumptions.final_import_fee_eur_mwh * model.charge[t]
         - (costs.export_eur_mwh + costs.wear_eur_mwh_discharged) * model.discharge[t]
         + sum(coefficients[s][0][t] * (model.sell[s, t] - model.buy[s, t])
-              - assumptions.fee_eur_mwh * (model.sell[s, t] + model.buy[s, t]) for s in model.stage)
+              - transaction_cost * (model.sell[s, t] + model.buy[s, t]) for s in model.stage)
         for t in model.period
     ), sense=pyo.maximize)
     load_solution(model, solver)
-    return pyo.value(model.objective)
+    return pyo.value(model.objective), np.array([pyo.value(da_net[t]) for t in model.period])
 
 
 def replay_auction_day(rows, stages, day, battery, costs, assumptions, solver, risk_weight,
-                       max_terminal_error_mwh=None):
+                       max_terminal_error_mwh=None, *, acceptance_quantile=None):
     """Settle each stage of a delivery day from the same starting day-ahead schedule."""
     timeline = pd.DatetimeIndex(rows["delivery_utc"])
     if (not timeline.equals(pd.DatetimeIndex(Market.DAY_AHEAD.periods(day.date())))
@@ -214,7 +244,7 @@ def replay_auction_day(rows, stages, day, battery, costs, assumptions, solver, r
         stage = stages[market][day]
         fills, trade, new_entries, issue = bid_at_gate(
             market, stage, timeline, schedule, battery, costs, assumptions, solver, risk_weight, issue,
-            max_terminal_error_mwh,
+            max_terminal_error_mwh, acceptance_quantile=acceptance_quantile,
         )
         schedule += fills
         cash += trade
