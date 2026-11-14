@@ -196,6 +196,35 @@ def auction_oracle(da_prices, timeline, stages, day, battery, costs, assumptions
     return pyo.value(model.objective)
 
 
+def replay_auction_day(rows, stages, day, battery, costs, assumptions, solver, risk_weight,
+                       max_terminal_error_mwh=None):
+    """Settle each stage of a delivery day from the same starting day-ahead schedule."""
+    timeline = pd.DatetimeIndex(rows["delivery_utc"])
+    if (not timeline.equals(pd.DatetimeIndex(Market.DAY_AHEAD.periods(day.date())))
+            or not rows["duration_minutes"].eq(15).all()):
+        raise ValueError(f"{day:%Y-%m-%d}: incomplete quarter-hour timeline")
+    if not np.allclose(rows["price_eur_mwh"], stages[Market.IDA1][day][0]["da_price"], atol=1e-8, rtol=0):
+        raise ValueError(f"{day:%Y-%m-%d}: day-ahead prices differ from the baseline archive")
+
+    da = rows["exported_mwh"].to_numpy() - rows["imported_mwh"].to_numpy()
+    schedule, cash = da.copy(), np.zeros(len(da))
+    first_period, issue, ledger = 0, None, {}
+    yield rows.assign(**settle(rows, da, schedule, cash, battery, costs, assumptions, solver, 0), strategy=BASELINE)
+    for market, label in zip(AUCTIONS, STACK_LABELS, strict=True):
+        stage = stages[market][day]
+        fills, trade, new_entries, issue = bid_at_gate(
+            market, stage, timeline, schedule, battery, costs, assumptions, solver, risk_weight, issue,
+            max_terminal_error_mwh,
+        )
+        schedule += fills
+        cash += trade
+        ledger.update(new_entries)
+        if np.any(fills):
+            first_period = int(timeline.get_indexer(stage[0].index)[0])
+        physical = settle(rows, da, schedule, cash, battery, costs, assumptions, solver, first_period)
+        yield rows.assign(**ledger, **physical, strategy=label)
+
+
 def run(args):
     settings = json.loads((args.baseline / "run.json").read_text(encoding="utf-8"))
     if settings["market"] != "Day-ahead":
@@ -225,33 +254,13 @@ def run(args):
                                costs.export_eur_mwh, costs.wear_eur_mwh_discharged)
     for day, original in baseline.sort_values("delivery_utc").groupby("date"):
         rows = original.join(archive, on="delivery_utc", validate="one_to_one").reset_index(drop=True)
-        da = rows["exported_mwh"].to_numpy() - rows["imported_mwh"].to_numpy()
-        schedule, cash = da.copy(), np.zeros(len(da))
         timeline = pd.DatetimeIndex(rows["delivery_utc"])
-        expected = Market.DAY_AHEAD.periods(day.date())
-        if not timeline.equals(pd.DatetimeIndex(expected)):
-            raise ValueError(f"{day:%Y-%m-%d}: incomplete baseline timeline")
         prices = rows["price_eur_mwh"].to_numpy()
-        if not np.allclose(prices, stages[Market.IDA1][day][0]["da_price"], atol=1e-8, rtol=0):
-            raise ValueError(f"{day:%Y-%m-%d}: day-ahead prices differ from the baseline archive")
         hours = rows["duration_minutes"].to_numpy() / 60
+        results.extend(replay_auction_day(rows, stages, day, battery, costs, assumptions, solver, args.risk_weight,
+                                          args.max_terminal_error_mwh))
         oracle_eur += float(solve_dispatch(prices, hours, battery, oracle_costs, solver).settle(prices, oracle_costs).sum())
         auction_oracle_eur += auction_oracle(prices, timeline, stages, day, battery, costs, assumptions, solver)
-        first_period, issue, ledger = 0, None, {}
-        results.append(rows.assign(**settle(rows, da, schedule, cash, battery, costs, assumptions, solver, 0), strategy=BASELINE))
-        for market, label in zip(AUCTIONS, STACK_LABELS, strict=True):
-            stage = stages[market][day]
-            fills, trade, new_entries, issue = bid_at_gate(
-                market, stage, timeline, schedule, battery, costs, assumptions, solver, args.risk_weight, issue,
-                args.max_terminal_error_mwh,
-            )
-            schedule += fills
-            cash += trade
-            ledger.update(new_entries)
-            if np.any(fills):
-                first_period = int(timeline.get_indexer(stage[0].index)[0])
-            physical = settle(rows, da, schedule, cash, battery, costs, assumptions, solver, first_period)
-            results.append(rows.assign(**ledger, **physical, strategy=label))
     output = pd.concat(results, ignore_index=True)
     metadata = {**settings, "market": "Sequential auction replay", "solver": solver[0],
                 "forecast_mode": "Intraday spreads, fixed calibration", "forecast_scores": scores,

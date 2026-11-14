@@ -114,7 +114,11 @@ def summarize(daily):
             profit = float(income.sum())
             policies[strategy] = {"profit_eur": profit, "gain_eur": profit - float(base),
                                   "worst_10pct_eur": float(tail), "capture": profit / float(reference) if reference > 0 else None,
-                                  "price_error_eur_mwh": float(rows["price_error"].mean()), "days": len(income)}
+                                  "days": len(income)}
+            if "price_error" in rows:
+                policies[strategy]["price_error_eur_mwh"] = float(rows["price_error"].mean())
+            if "imbalance_mwh" in rows:
+                policies[strategy]["imbalance_mwh"] = float(rows["imbalance_mwh"].sum())
         summaries[window] = policies
     return summaries
 
