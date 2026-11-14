@@ -372,6 +372,45 @@ def day_ahead_study() -> None:
         })
 
 
+def stack_study() -> None:
+    paths = list((ROOT / "runs").glob("*/stack_study.json"))
+    if not paths:
+        return
+    st.subheader("Day-ahead forecast across all auctions")
+    reports = {path: json.loads(path.read_text(encoding="utf-8")) for path in paths}
+    paths = sorted(reports, key=lambda path: (reports[path]["test_end"], reports[path]["test_start"]), reverse=True)
+    selected = st.selectbox("Full replay dates", paths,
+                            format_func=lambda path: f"{reports[path]['test_start']} to {reports[path]['test_end']}")
+    report = reports[selected]
+    stages = report["summary"]
+    stage = st.selectbox("Auctions included", list(stages), index=len(stages) - 1)
+    windows = stages[stage]
+    window = st.selectbox("Comparison period", list(windows), index=len(windows) - 1) if len(windows) > 1 else next(iter(windows))
+    summary = pd.DataFrame.from_dict(windows[window], orient="index")
+    tolerance = report["max_terminal_error_mwh"]
+    st.caption(f"{window} · {int(summary.iloc[0]['days'])} days · Both policies use the same bidding rules, fees, and "
+               f"{tolerance:g} MWh end-of-day charge tolerance. The forecast changes the starting day-ahead schedule.")
+    if stage == STACK_LABELS[-1]:
+        st.caption("Perfect foresight knows all clearing prices and market volumes in advance. It can coordinate all four "
+                   "auctions and has simpler inventory constraints.")
+    columns = ["profit_eur", "gain_eur", "worst_10pct_eur", "capture", "imbalance_mwh"]
+    st.dataframe(summary[columns].dropna(axis=1, how="all"), width="stretch", column_config={
+        "profit_eur": st.column_config.NumberColumn("Net profit", format="€%.2f"),
+        "gain_eur": st.column_config.NumberColumn("Change vs current forecast", format="€%.2f"),
+        "worst_10pct_eur": st.column_config.NumberColumn("Average on worst 10% of days", format="€%.2f"),
+        "capture": st.column_config.NumberColumn("Share of perfect foresight", format="percent"),
+        "imbalance_mwh": st.column_config.NumberColumn("Total imbalance (MWh)", format="%.2f"),
+    })
+    daily = pd.read_csv(selected.with_name("daily.csv"))
+    daily = daily.loc[daily["stage"].eq(stage) & daily["window"].eq(window)]
+    paired = daily.pivot(index="date", columns="strategy", values="net_eur")
+    change = (paired[report["selection"]] - paired[DAY_AHEAD_CURRENT]).rename("change_eur").reset_index()
+    change["outcome"] = change["change_eur"].ge(0).map({True: "Gain", False: "Loss"})
+    figure = px.bar(change, x="date", y="change_eur", color="outcome",
+                    color_discrete_map={"Gain": "#167d70", "Loss": "#a4454d"})
+    chart(figure, y="Daily change vs current forecast (€)", height=280)
+
+
 def main() -> None:
     st.set_page_config(page_title="BESS Optimizer | Spain", page_icon="⚡", layout="wide")
     st.title("BESS Optimizer")
@@ -444,6 +483,7 @@ def main() -> None:
     with weather_tab:
         weather_experiment()
     with study_tab:
+        stack_study()
         day_ahead_study()
 
 
