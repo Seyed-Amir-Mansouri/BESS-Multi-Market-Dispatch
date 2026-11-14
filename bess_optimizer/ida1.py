@@ -18,6 +18,7 @@ from .omie import atomic_write
 
 BASELINE = "Day-ahead only"
 REPLAY = "Day-ahead + IDA1"
+RECOVERY = "Day-ahead + IDA1 (recovery costs)"
 PRICE_FLOOR = -9999.0
 PRICE_CEILING = 9999.0
 SPREAD_FEATURES = ("da_price", "da_daily_mean", "da_vs_daily_mean", "ida_spread_lag_1d", "ida_spread_lag_7d")
@@ -74,15 +75,64 @@ def physical_cost(model, costs, final_import_fee):
                for t in model.period)
 
 
-def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver):
+@dataclass(frozen=True)
+class BidEconomics:
+    buy_cap: np.ndarray
+    sell_cap: np.ndarray
+    buy_fill: np.ndarray
+    sell_fill: np.ndarray
+    buy_value: np.ndarray
+    sell_value: np.ndarray
+    buy_paths: np.ndarray
+    sell_paths: np.ndarray
+    deficit_eur_per_soc_mwh: float
+    surplus_eur_per_soc_mwh: float
+
+
+def bid_limits(median, side, assumptions):
+    quote = median - side * assumptions.quote_buffer_eur_mwh
+    return np.clip(np.round(quote, 2), PRICE_FLOOR, PRICE_CEILING)
+
+
+def price_fill_fraction(improvement, marginal_fill):
+    return np.where(improvement > 1e-8, 1.0, np.where(np.abs(improvement) <= 1e-8, marginal_fill, 0.0))
+
+
+def estimate_bid_economics(da_prices, quantiles, price_paths, volume, recovery_premiums, battery, costs, assumptions):
+    median = quantiles[:, 4]
+    buys = price_fill_fraction(bid_limits(median, -1, assumptions) - price_paths, assumptions.marginal_fill)
+    sells = price_fill_fraction(price_paths - bid_limits(median, 1, assumptions), assumptions.marginal_fill)
+    # Cap orders using historical liquidity, before simulating price acceptance.
+    caps = np.floor(volume * assumptions.opposing_volume_share * 10 + 1e-7) / 10
+    # Value a late correction using known DA prices and adverse historical imbalance premiums.
+    late_price = float(np.abs(da_prices[-4:]).mean())
+    deficit = (late_price + recovery_premiums[0] + costs.import_eur_mwh) / battery.charge_efficiency
+    surplus = (late_price + recovery_premiums[1] + costs.export_eur_mwh
+               + costs.wear_eur_mwh_discharged) * battery.discharge_efficiency
+    return BidEconomics(caps[:, 0], caps[:, 1], buys.mean(axis=0), sells.mean(axis=0),
+                        (-buys * (price_paths + assumptions.fee_eur_mwh)).mean(axis=0),
+                        (sells * (price_paths - assumptions.fee_eur_mwh)).mean(axis=0),
+                        buys, sells, deficit, surplus)
+
+
+def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, economics=None):
     """Choose incremental positions using the forecast, with feasible power and SOC under any fills."""
     hours = np.asarray(hours, dtype=float)
     base_net = baseline.exported_mwh - baseline.imported_mwh
     model = battery_model(hours, battery)
     model.buy = pyo.Var(model.period, domain=pyo.NonNegativeReals, bounds=lambda m, t: (0, battery.import_mw * hours[t]))
     model.sell = pyo.Var(model.period, domain=pyo.NonNegativeReals, bounds=lambda m, t: (0, battery.export_mw * hours[t]))
+    if economics is not None:
+        model.soc[len(hours) - 1].unfix()
+        for t in model.period:
+            model.buy[t].setub(min(model.buy[t].ub, economics.buy_cap[t] * hours[t]))
+            model.sell[t].setub(min(model.sell[t].ub, economics.sell_cap[t] * hours[t]))
+    buy_fill = np.ones(len(hours)) if economics is None else economics.buy_fill
+    sell_fill = np.ones(len(hours)) if economics is None else economics.sell_fill
     model.position = pyo.Constraint(
-        model.period, rule=lambda m, t: m.discharge[t] - m.charge[t] == base_net[t] + m.sell[t] - m.buy[t]
+        model.period, rule=lambda m, t: m.discharge[t] - m.charge[t] == (
+            base_net[t] + sell_fill[t] * m.sell[t] - buy_fill[t] * m.buy[t]
+        )
     )
     model.soc_low = pyo.Var(model.period, bounds=(0, battery.usable_mwh))
     model.soc_high = pyo.Var(model.period, bounds=(0, battery.usable_mwh))
@@ -110,24 +160,53 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver):
         model.period, rule=lambda m, t: m.sell[t] <= max(0, battery.export_mw * hours[t] - base_net[t])
     )
     median = quantiles[:, 4]
-    # Penalize total volume so simultaneous opposing orders are never advantageous.
-    fee = assumptions.fee_eur_mwh + 1e-4
+    if economics is None:
+        buy_value = -median - assumptions.fee_eur_mwh
+        sell_value = median - assumptions.fee_eur_mwh
+        recovery_cost = 0
+    else:
+        buy_value, sell_value = economics.buy_value, economics.sell_value
+        # Conditional execution prices can make two opposite offers look profitable.
+        # The replay submits at most one order per period, so enforce that in sizing.
+        model.buy_side = pyo.Var(model.period, domain=pyo.Binary)
+        model.bid_buy_only = pyo.Constraint(model.period, rule=lambda m, t: m.buy[t] <= m.buy[t].ub * m.buy_side[t])
+        model.bid_sell_only = pyo.Constraint(model.period, rule=lambda m, t: m.sell[t] <= m.sell[t].ub * (1 - m.buy_side[t]))
+        model.path = pyo.RangeSet(0, len(economics.buy_paths) - 1)
+        model.recovery_cost = pyo.Var(model.path, domain=pyo.NonNegativeReals)
+        end_soc = model.soc[len(hours) - 1]
+        # A change in net imports changes SOC by one of these two slopes.
+        # Bound each scenario's terminal error around the expected-fill schedule.
+        min_slope, max_slope = battery.charge_efficiency, 1 / battery.discharge_efficiency
+        for direction, rate in ((1, economics.deficit_eur_per_soc_mwh),
+                                (-1, economics.surplus_eur_per_soc_mwh)):
+            def recovery_bound(m, s, direction=direction, rate=rate):
+                buy_delta = direction * (buy_fill - economics.buy_paths[s])
+                sell_delta = direction * (economics.sell_paths[s] - sell_fill)
+                buy_slope = np.where(buy_delta >= 0, max_slope, min_slope)
+                sell_slope = np.where(sell_delta >= 0, max_slope, min_slope)
+                imbalance = direction * (battery.initial_soc_mwh - end_soc) + sum(
+                    buy_slope[t] * buy_delta[t] * m.buy[t] + sell_slope[t] * sell_delta[t] * m.sell[t]
+                    for t in m.period
+                )
+                return m.recovery_cost[s] >= rate * imbalance
+
+            model.add_component("deficit_cost" if direction == 1 else "surplus_cost",
+                                pyo.Constraint(model.path, rule=recovery_bound))
+        recovery_cost = sum(model.recovery_cost.values()) / len(model.path)
     model.objective = pyo.Objective(expr=sum(
-        (median[t] - fee) * model.sell[t] - (median[t] + fee) * model.buy[t] for t in model.period
-    ) - physical_cost(model, costs, assumptions.final_import_fee_eur_mwh), sense=pyo.maximize)
+        (sell_value[t] - 1e-4) * model.sell[t] + (buy_value[t] - 1e-4) * model.buy[t] for t in model.period
+    ) - physical_cost(model, costs, assumptions.final_import_fee_eur_mwh) - recovery_cost, sense=pyo.maximize)
     load_solution(model, solver)
     net = np.array([pyo.value(model.sell[t] - model.buy[t]) for t in model.period])
     offered_mw = np.sign(net) * (np.floor(np.abs(net) / hours * 10 + 1e-7) / 10)
-    quote = median - np.sign(offered_mw) * assumptions.quote_buffer_eur_mwh
-    limit = np.clip(np.round(quote, 2), PRICE_FLOOR, PRICE_CEILING)
+    limit = bid_limits(median, np.sign(offered_mw), assumptions)
     return offered_mw, np.where(offered_mw != 0, limit, np.nan)
 
 
 def clear_bids(offered_mw, limit, clearing_price, buy_volume, sell_volume, hours, assumptions):
     sale = offered_mw > 0
     improvement = np.where(sale, clearing_price - limit, limit - clearing_price)
-    fraction = np.where(improvement > 1e-8, 1.0,
-                        np.where(np.abs(improvement) <= 1e-8, assumptions.marginal_fill, 0.0))
+    fraction = price_fill_fraction(improvement, assumptions.marginal_fill)
     opposing = np.where(sale, buy_volume, sell_volume)
     volume_cap = np.nan_to_num(opposing, nan=0.0) * assumptions.opposing_volume_share
     accepted_mw = np.minimum(np.abs(offered_mw) * fraction, np.maximum(volume_cap, 0))
@@ -168,7 +247,7 @@ def dispatch_after_fills(schedule, hours, battery, solver):
     return Dispatch(np.maximum(-adjusted, 0), np.maximum(adjusted, 0), soc, solver[0])
 
 
-def replay_day(rows, baseline, estimate, battery, costs, assumptions, solver):
+def replay_day(rows, baseline, estimate, battery, costs, assumptions, solver, economics=None):
     hours = rows["duration_minutes"].to_numpy() / 60
     da_net = baseline.exported_mwh - baseline.imported_mwh
     reason = "Bids submitted"
@@ -176,7 +255,9 @@ def replay_day(rows, baseline, estimate, battery, costs, assumptions, solver):
         offered, limit = np.zeros(len(rows)), np.full(len(rows), np.nan)
         reason = "Day-ahead publication unverified at gate"
     else:
-        offered, limit = make_bids(baseline, hours, estimate, battery, costs, assumptions, solver)
+        offered, limit = make_bids(baseline, hours, estimate, battery, costs, assumptions, solver, economics)
+        if not np.any(offered):
+            reason = "No bids selected"
     ida_price = rows["ida_price"].where(rows["ida_status"].eq("cleared")).to_numpy()
     fills = clear_bids(offered, limit, ida_price, rows["ida_buy_volume"].to_numpy(),
                       rows["ida_sell_volume"].to_numpy(), hours, assumptions)
@@ -194,7 +275,7 @@ def replay_day(rows, baseline, estimate, battery, costs, assumptions, solver):
     da_eur = da_net * rows["da_price"].to_numpy()
     grid_charge = physical.imported_mwh * costs.import_eur_mwh + physical.exported_mwh * costs.export_eur_mwh
     wear = physical.exported_mwh * costs.wear_eur_mwh_discharged
-    if rows["ida_status"].eq("cancelled").all() and reason == "Bids submitted":
+    if rows["ida_status"].eq("cancelled").all() and rows["da_known"].all():
         reason = "Auction cancelled"
     return {
         "ida1_status": rows["ida_status"].to_numpy(), "ida1_gate_utc": rows["gate"].to_numpy(),
@@ -207,6 +288,25 @@ def replay_day(rows, baseline, estimate, battery, costs, assumptions, solver):
         "soc_mwh": physical.soc_mwh, "wear_eur": wear,
         "net_eur": da_eur + ida_eur - ida_fee + imbalance_eur - grid_charge - final_import_fee - wear,
     }
+
+
+def recovery_inputs(frame, day, gate, quarters):
+    recent = frame.loc[frame["date"].between(day - pd.Timedelta(days=31), day - pd.Timedelta(days=1))]
+    liquidity = recent.loc[recent["ida_status"].eq("cleared")
+                           & pd.to_datetime(recent["ida_issued_at"], utc=True).lt(gate)]
+    # A sale depends on market purchases and a buy depends on market sales.
+    volume = (liquidity.groupby("quarter")[["ida_sell_volume", "ida_buy_volume"]]
+              .median().reindex(quarters).fillna(0).clip(lower=0).to_numpy())
+    # The ESIOS archive is delivery-stamped. Exclude the gate day and the
+    # preceding day as a buffer for publication and revisions.
+    settled = recent.loc[recent["date"].le(day - pd.Timedelta(days=3)) & recent["quarter"].ge(92)]
+    adverse = pd.DataFrame({
+        "deficit": settled["imbalance_down"] - settled["da_price"],
+        "surplus": settled["da_price"] - settled["imbalance_up"],
+    }).replace([np.inf, -np.inf], np.nan).dropna()
+    if len(adverse) < 40:
+        raise ValueError("Recovery pricing needs at least ten days of late-interval imbalance history")
+    return volume, adverse.quantile(0.75).clip(lower=0).to_numpy()
 
 
 def run(args):
@@ -266,19 +366,37 @@ def run(args):
         if not np.allclose(original["price_eur_mwh"], rows["da_price"], atol=1e-8, rtol=0):
             raise ValueError(f"{day:%Y-%m-%d}: day-ahead prices differ from the baseline archive")
         quantiles = predicted[rows.index]
+        policies = [(REPLAY, None)]
         try:
-            ledger = replay_day(rows, dispatch, quantiles, battery, costs, assumptions, solver)
+            if args.compare_recovery:
+                economics = None
+                if rows["da_known"].all():
+                    quarters = rows["quarter"].to_numpy()
+                    volume, premiums = recovery_inputs(frame, day, rows["gate"].iloc[0], quarters)
+                    paths = forecast.scenarios(quantiles, quarters, source_metadata["scenarios"], int(day.strftime("%Y%m%d")))
+                    economics = estimate_bid_economics(
+                        rows["da_price"].to_numpy(), quantiles, paths, volume, premiums, battery, costs, assumptions,
+                    )
+                policies.append((RECOVERY, economics))
+            results.append(original)
+            for strategy, economics in policies:
+                ledger = replay_day(rows, dispatch, quantiles, battery, costs, assumptions, solver, economics)
+                results.append(original.assign(**ledger, strategy=strategy, ida1_q10=quantiles[:, 2],
+                                               ida1_q50=quantiles[:, 4], ida1_q90=quantiles[:, 6]))
         except (ValueError, RuntimeError) as exc:
             raise RuntimeError(f"{day:%Y-%m-%d}: {exc}") from exc
-        combined = original.assign(**ledger, strategy=REPLAY,
-                                   ida1_q10=quantiles[:, 2], ida1_q50=quantiles[:, 4], ida1_q90=quantiles[:, 6])
-        results.extend([original, combined])
     output = pd.concat(results, ignore_index=True)
     metadata = {**source_metadata, "market": "Day-ahead + IDA1", "solver": solver[0],
                 "forecast_mode": "IDA1 spread, fixed calibration",
                 "forecast_scores": {"IDA1": scores}, "ida1_assumptions": asdict(assumptions),
                 "ida1_training_days": int(train["date"].nunique()),
                 "ida1_calibration_days": int(calibration["date"].nunique())}
+    if args.compare_recovery:
+        metadata["ida1_bid_policies"] = [RECOVERY, REPLAY]
+        metadata["ida1_recovery_model"] = {
+            "price_scenarios": source_metadata["scenarios"], "volume_history_days": 31,
+            "settlement_delivery_lag_days": 3, "adverse_premium_quantile": 0.75,
+        }
     atomic_write(args.output / "dispatch.csv", output.to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "run.json", json.dumps(metadata, indent=2).encode("utf-8"))
     print(output.groupby("strategy")["net_eur"].sum().round(2).to_string())
@@ -292,6 +410,8 @@ def main():
     parser.add_argument("--gas", type=Path, default=Path("data/mibgas_2025-09-28_2026-10-31.csv"))
     parser.add_argument("--baseline", type=Path, default=Path("runs/day_ahead"))
     parser.add_argument("--output", type=Path, default=Path("runs/ida1"))
+    parser.add_argument("--compare-recovery", action="store_true",
+                        help="Also test bids that price terminal inventory corrections and uncertain fills")
     parser.add_argument("--fee", type=float, default=0.10, help="Assumed fee per MWh traded in IDA1")
     parser.add_argument("--quote-buffer", type=float, default=5.0)
     parser.add_argument("--opposing-volume-share", type=float, default=0.01)

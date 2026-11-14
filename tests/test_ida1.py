@@ -6,7 +6,7 @@ import numpy as np
 
 from bess_optimizer.dispatch import Battery, TradingCosts, make_solver, solve_dispatch
 from bess_optimizer.ida1 import (
-    AuctionAssumptions, clear_bids, dispatch_after_fills, gate_for_delivery, make_bids,
+    AuctionAssumptions, clear_bids, dispatch_after_fills, estimate_bid_economics, gate_for_delivery, make_bids,
 )
 
 
@@ -50,3 +50,24 @@ class IntradayReplayTest(unittest.TestCase):
             self.assertTrue(np.all(physical.soc_mwh <= battery.usable_mwh + 1e-7))
             self.assertTrue(np.all(physical.imported_mwh <= battery.import_mw * hours + 1e-7))
             self.assertTrue(np.all(physical.exported_mwh <= battery.export_mw * hours + 1e-7))
+
+    def test_recovery_prices_imbalanced_fills_even_when_average_inventory_is_balanced(self):
+        battery = Battery(import_mw=1, export_mw=1, usable_mwh=2, initial_soc_mwh=1,
+                          charge_efficiency=1, discharge_efficiency=1)
+        costs = TradingCosts(wear_eur_mwh_discharged=0)
+        assumptions = AuctionAssumptions(quote_buffer_eur_mwh=0)
+        hours = np.ones(2)
+        baseline = solve_dispatch(np.zeros(2), hours, battery, costs, self.solver)
+        quantiles = np.tile(np.array([-20., 100.])[:, None], (1, 9))
+        # The cheap buy clears on the first path and the high sale on the second.
+        paths = np.array([[-30., 90.], [-10., 110.]])
+        volumes = np.full((2, 2), 100.)
+
+        def bids(premiums):
+            economics = estimate_bid_economics(np.zeros(2), quantiles, paths, volumes, premiums,
+                                               battery, costs, assumptions)
+            offered, _ = make_bids(baseline, hours, quantiles, battery, costs, assumptions, self.solver, economics)
+            return offered
+
+        np.testing.assert_allclose(bids([0., 0.]), [-1., 1.])
+        np.testing.assert_allclose(bids([120., 120.]), [0., 0.])
