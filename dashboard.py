@@ -8,6 +8,8 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
+from bess_optimizer.auction_stack import STACK_LABELS
+from bess_optimizer.continuous import CONTINUOUS
 from bess_optimizer.ida1 import BASELINE, RECOVERY, REPLAY
 from bess_optimizer.market import MADRID
 
@@ -16,6 +18,7 @@ COLORS = {
     "Perfect foresight": "#94a3b8", "Previous week": "#bd7b38", "Median forecast": "#6278b0",
     "Stochastic": "#167d70", "Stochastic + gas": "#6652bf",
     BASELINE: "#6278b0", REPLAY: "#bd7b38", RECOVERY: "#167d70",
+    STACK_LABELS[1]: "#6652bf", STACK_LABELS[2]: "#167d70", CONTINUOUS: "#315e43",
 }
 MARKETS = ["DA", "IDA1", "IDA2", "IDA3"]
 
@@ -50,7 +53,7 @@ def chart(figure, *, y: str, height: int = 350, x: str = "") -> None:
     st.plotly_chart(figure, width="stretch", config={"displaylogo": False})
 
 
-def performance(data: pd.DataFrame, strategy: str, intraday: bool) -> None:
+def performance(data: pd.DataFrame, strategy: str, intraday: bool, stack=None, benchmarks=None) -> None:
     daily = data.groupby(["date", "strategy"], sort=True, as_index=False)["net_eur"].sum()
     chosen = daily.loc[daily["strategy"].eq(strategy), "net_eur"]
     reference_name = BASELINE if intraday else "Perfect foresight"
@@ -79,7 +82,8 @@ def performance(data: pd.DataFrame, strategy: str, intraday: bool) -> None:
         summary["change_eur"] = summary["net_eur"] - reference_total
         summary["imbalance_eur"] = data.groupby("strategy")["imbalance_eur"].sum()
         comparison = daily.pivot(index="date", columns="strategy", values="net_eur")
-        policy = next(name for name in (strategy, RECOVERY, REPLAY) if name != BASELINE and name in comparison)
+        policy = next(name for name in (strategy, *(stack or [RECOVERY, REPLAY]))
+                      if name != BASELINE and name in comparison)
         change = comparison[policy] - comparison[BASELINE]
     else:
         summary["oracle_capture"] = summary["net_eur"] / reference_total if reference_total > 0 else None
@@ -101,6 +105,28 @@ def performance(data: pd.DataFrame, strategy: str, intraday: bool) -> None:
         figure = px.bar(changes, x="date", y="change_eur", color="outcome",
                         color_discrete_map={"Gain": "#167d70", "Loss": "#a4454d"})
         chart(figure, y="Change vs day-ahead only (€)", height=280)
+    if stack:
+        day_ahead_oracle = benchmarks.get("day_ahead_oracle_eur")
+        auction_oracle = benchmarks.get("auction_oracle_eur")
+        if day_ahead_oracle and day_ahead_oracle > 0:
+            st.caption(f"Day-ahead perfect foresight {money(day_ahead_oracle)} · "
+                       f"Day-ahead policy captured {reference_total / day_ahead_oracle:.1%} · "
+                       "Benchmarked with the same import charges and wear.")
+        if auction_oracle and auction_oracle > 0:
+            all_auctions = daily.loc[daily["strategy"].eq(STACK_LABELS[-1]), "net_eur"].sum()
+            st.caption(f"All-auction hindsight benchmark {money(auction_oracle)} · "
+                       f"Replay earned {all_auctions / auction_oracle:.1%} of that benchmark.")
+        markets = [key for key in ("ida1", "ida2", "ida3", "continuous") if f"{key}_trade_eur" in data]
+        if markets:
+            st.subheader("Trading and settlement breakdown")
+            columns = ["da_trade_eur", *(f"{key}_trade_eur" for key in markets),
+                       *(f"{key}_fee_eur" for key in markets), "imbalance_eur", "grid_charge_eur",
+                       "final_import_fee_eur", "wear_eur"]
+            totals = data.groupby("strategy")[columns].sum().T
+            totals.index = totals.index.str.removesuffix("_eur").str.replace("_", " ").str.title()
+            st.dataframe(totals, width="stretch", column_config={
+                strategy_name: st.column_config.NumberColumn(format="€%.0f") for strategy_name in totals
+            })
     st.download_button("Download dispatch and P&L", data.to_csv(index=False), "auction_dispatch.csv", "text/csv")
 
 
@@ -111,6 +137,8 @@ def dispatch_day(data: pd.DataFrame, strategy: str, metadata: dict) -> None:
     rows["time"] = local_times(rows)
     q10, q50, q90 = ("gas_q10", "gas_q50", "gas_q90") if strategy.endswith("+ gas") else ("q10", "q50", "q90")
     intraday = strategy in (REPLAY, RECOVERY)
+    stack = metadata.get("auction_stack")
+    intraday = intraday and not stack
     actual = "price_eur_mwh"
     if intraday:
         q10, q50, q90 = "ida1_q10", "ida1_q50", "ida1_q90"
@@ -156,6 +184,55 @@ def dispatch_day(data: pd.DataFrame, strategy: str, metadata: dict) -> None:
             "final_import_fee_eur": "Scheduled import fee (€)", "imbalance_eur": "Imbalance cash flow (€)",
             "net_eur": "Net P&L (€)",
         })
+    if stack and strategy != BASELINE:
+        available = [key for key in ("ida1", "ida2", "ida3", "continuous")
+                     if f"{key}_bid_mw" in rows and rows[f"{key}_bid_mw"].notna().any()]
+        if available:
+            market = st.selectbox("Trading stage", available, format_func=str.upper)
+            status = f"{market}_status"
+            if status in rows:
+                st.caption(f"{market.upper()} · {rows[status].iloc[0]}")
+            columns = ["time", *(f"{market}_{key}" for key in
+                                 ("price_eur_mwh", "bid_mw", "limit_eur_mwh", "filled_mwh", "trade_eur", "fee_eur")
+                                 if f"{market}_{key}" in rows), "deviation_mwh", "imbalance_eur", "net_eur"]
+            st.dataframe(rows[columns], hide_index=True, width="stretch")
+
+
+def balancing_screen() -> None:
+    path = ROOT / "runs" / "balancing_november" / "screen.json"
+    if not path.exists():
+        st.info("Run the ESIOS balancing forecast to see public market prices and physical reserve headroom.")
+        return
+    report = json.loads(path.read_text(encoding="utf-8"))
+    st.caption(f"{report['test_start']} to {report['test_end']} · Public system-level data and 15-minute physical reserve headroom")
+    st.caption("Awards and revenues depend on the asset’s qualification, bids and actual activations.")
+    indicators = list(report["series"])
+    name = st.selectbox("Series", indicators, format_func=lambda value: value.replace("_", " ").upper())
+    interval_path = path.with_name("intervals.csv")
+    data = read_csv(interval_path, interval_path.stat().st_mtime_ns)
+    scores = pd.DataFrame.from_dict(report["forecast_scores"], orient="index")
+    st.dataframe(scores, width="stretch", column_config={
+        "observations": st.column_config.NumberColumn("Observed intervals", format="%d"),
+        "expected_intervals": st.column_config.NumberColumn("Total intervals", format="%d"),
+        "median_mae": st.column_config.NumberColumn("Median forecast MAE", format="%.2f"),
+        "pinball": st.column_config.NumberColumn("Mean pinball loss", format="%.2f"),
+        "q10_q90_coverage": st.column_config.NumberColumn("80% forecast interval coverage", format="percent"),
+    })
+    if name.endswith("_price"):
+        unit = "€/MW per interval" if "_reserve_" in name else "€/MWh"
+    else:
+        unit = "MWh" if name.endswith("_mwh") else "MW"
+    figure = go.Figure([
+        go.Scatter(x=data["delivery_utc"], y=data[f"{name}_q10"], line=dict(width=0),
+                   showlegend=False, hoverinfo="skip"),
+        go.Scatter(x=data["delivery_utc"], y=data[f"{name}_q90"], line=dict(width=0), fill="tonexty",
+                   fillcolor="rgba(22,125,112,0.18)", name="10th–90th percentile"),
+    ])
+    for column, legend in ((f"{name}_q50", "Median forecast"), (name, "Published value")):
+        figure.add_scatter(x=data["delivery_utc"], y=data[column], mode="lines", name=legend)
+    chart(figure, y=unit)
+    chart(px.line(data.rename(columns={"reserve_up_mw": "Upward", "reserve_down_mw": "Downward"}),
+                  x="delivery_utc", y=["Upward", "Downward"]), y="Available power (MW)")
 
 
 def auction_explorer() -> None:
@@ -188,8 +265,8 @@ def main() -> None:
     st.set_page_config(page_title="BESS Optimizer | Spain", page_icon="⚡", layout="wide")
     st.title("BESS Optimizer")
     st.caption("Mainland Spain · Auction data and battery dispatch")
-    results_tab, dispatch_tab, markets_tab, settings_tab = st.tabs(
-        ["Performance", "Dispatch", "Auction explorer", "Run details"]
+    results_tab, dispatch_tab, markets_tab, balancing_tab, settings_tab = st.tabs(
+        ["Performance", "Dispatch", "Auction explorer", "Balancing", "Run details"]
     )
     options = sorted((ROOT / "runs").glob("*/run.json"))
     if not options:
@@ -199,14 +276,19 @@ def main() -> None:
             labels = {"day_ahead": "Day-ahead · Fixed calibration", "day_ahead_rolling": "Day-ahead · Rolling calibration",
                       "ida1": REPLAY, "day_ahead_november": "Day-ahead · November holdout",
                       "ida1_recovery_november": "IDA1 recovery costs · November holdout",
-                      "ida1_recovery_development": "IDA1 recovery costs · August–October development"}
+                      "ida1_recovery_development": "IDA1 recovery costs · August–October development",
+                      "auction_stack_november": "All auctions · November comparison",
+                      "auction_stack_development": "All auctions · August–October development",
+                      "continuous_august": "Continuous recovery · August transaction replay"}
             indices = {path.parent.name: i for i, path in enumerate(options)}
-            preferred = indices.get("ida1_recovery_november", indices.get("ida1", 0))
+            preferred = next((indices[key] for key in ("auction_stack_november", "ida1_recovery_november", "ida1")
+                              if key in indices), 0)
             selected = st.selectbox("Backtest", options, index=preferred, key="backtest",
                                     format_func=lambda path: labels.get(path.parent.name, path.parent.name))
         metadata = json.loads(selected.read_text(encoding="utf-8"))
-        intraday = "ida1_assumptions" in metadata
-        strategies = ([*metadata.get("ida1_bid_policies", [REPLAY]), BASELINE] if intraday else
+        stack = metadata.get("auction_stack", {}).get("strategies")
+        intraday = stack is not None or "ida1_assumptions" in metadata
+        strategies = (stack or [*metadata.get("ida1_bid_policies", [REPLAY]), BASELINE]) if intraday else (
                       ["Median forecast", "Stochastic", "Stochastic + gas", "Previous week", "Perfect foresight"])
         strategy = st.sidebar.selectbox("Strategy", strategies, key=f"strategy_{selected.parent.name}")
         dispatch_path = selected.parent / "dispatch.csv"
@@ -214,13 +296,15 @@ def main() -> None:
         with results_tab:
             st.caption(f"{metadata['market']} · {metadata['test_start']} to {metadata['test_end']} · "
                        f"{metadata['battery']['export_mw']:g} MW / {metadata['battery']['usable_mwh']:g} MWh")
-            if intraday:
+            if stack:
+                st.caption("Simulated fills. P&L includes modeled wear, fees and residual imbalance settlement.")
+            elif intraday:
                 st.caption("Simulated IDA1 fills. P&L includes modeled wear, trading fees and imbalance settlement. "
                            "Asset-specific taxes and charges require validation.")
             else:
                 st.caption("Price-taker replay. P&L includes modeled wear and configured fees. "
                            "Asset-specific taxes and settlement charges still need validation.")
-            performance(data, strategy, intraday)
+            performance(data, strategy, intraday, stack, metadata.get("auction_stack"))
         with dispatch_tab:
             dispatch_day(data, strategy, metadata)
         with settings_tab:
@@ -235,11 +319,14 @@ def main() -> None:
             })
             st.subheader("Battery and costs")
             fields = ("battery", "costs", "solver", "forecast_mode")
-            fields += ("ida1_assumptions", "ida1_recovery_model") if intraday else ("scenarios", "risk_weight")
+            fields += (("auction_stack", "continuous_recovery") if stack else
+                       ("ida1_assumptions", "ida1_recovery_model") if intraday else ("scenarios", "risk_weight"))
             st.json({key: metadata[key] for key in fields if key in metadata})
             st.caption("State of charge returns to the initial level at the end of each delivery day.")
     with markets_tab:
         auction_explorer()
+    with balancing_tab:
+        balancing_screen()
 
 
 main()

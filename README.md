@@ -1,6 +1,6 @@
 # BESS Optimizer
 
-Local research platform for standalone battery dispatch in mainland Spain. Replay the day-ahead market and the first intraday auction, and explore the historical results for all three intraday auctions.
+Local research platform for standalone battery dispatch in mainland Spain. Replay day-ahead and three intraday auctions, test continuous recovery against historical transactions, and inspect aFRR and mFRR forecasts.
 
 ## Open the dashboard
 
@@ -59,3 +59,28 @@ $inputs = @('--auctions', 'data/fresh/omie_combined.csv', '--esios', 'data/fresh
 .\.venv\Scripts\python.exe -m bess_optimizer.backtest @inputs --test-start 2026-11-01 --test-end 2026-11-12 --output runs/day_ahead_november --solver highs
 .\.venv\Scripts\python.exe -m bess_optimizer.ida1 @inputs --compare-recovery --baseline runs/day_ahead_november --output runs/ida1_recovery_november --solver highs
 ```
+
+## Sequential auction replay
+
+Run `python -m bess_optimizer.auction_stack --solver highs` after preparing the November day-ahead baseline. For the development period, add `--baseline runs/day_ahead --output runs/auction_stack_development`. The report shows the contribution of each auction and the average profit in the worst 10% of delivery days. Each session sizes bids from correlated price paths and applies a configurable CVaR weight to the lower tail of modeled auction cash flow after inventory correction costs. IDA2 uses the 22:00 gate on the prior day. IDA3 uses the 10:00 gate and accepts only noon-to-midnight delivery. A later decision uses earlier prices or simulated fills only when their publication can be verified before that decision. [CNMC auction rules](https://www.boe.es/buscar/doc.php?id=BOE-A-2026-17570)
+
+The hindsight auction benchmark uses the realized day-ahead and auction prices, per-interval liquidity caps, position power limits, fees and wear. It can plan across all markets in advance and must finish with the starting SOC and zero imbalance. The benchmark relaxes bid increments and sequential inventory constraints, so it measures the gap to an idealized auction schedule. The day-ahead hindsight benchmark uses the same physical costs and final import fee as the replay.
+
+## Continuous market recovery
+
+Download `trades_202608.zip` from the OMIE transaction archive and save it under `data/raw/continuous/`. Run `python -m bess_optimizer.continuous --solver highs`. The replay covers only delivery dates included in the archive and compares each against the corresponding auction-only result. It places short-lived limit orders for the final four quarter-hours using the known auction position, day-ahead price and physical battery headroom. Only timestamped trades in the order window, with both parties in the Spanish bidding zone and a price beyond the execution buffer, can contribute to a simulated fill. The fill cap is 1% of qualifying volume and settlement uses the order's own limit. Orders were simulated from 17:00 to 17:55 Madrid time across the four contracts, away from either gate regime. [OMIE transaction archive](https://www.omie.es/en/file-access-list?dir=Transacciones+realizadas+en+el+mercado+intradiario+continuo&parents=%2FMercado+Intradiario+Continuo%2F2.+Programas&realdir=trades)
+
+Transaction prints establish that a trade occurred and show its time and price. They do not establish order-book queue position, bid–ask depth or whether a new order would have executed. Compare the sensitivity to `--limit-buffer`, `--slippage` and `--share` before relying on a continuous recovery policy. Residual inventory is modeled with ESIOS imbalance settlement even when a continuous order fails. The model needs an approved way to manage residual energy before use in live dispatch. [OMIE market description](https://www.omie.es/es/mercado-de-electricidad)
+
+## Balancing forecasts and physical reserve
+
+```powershell
+.\.venv\Scripts\python.exe -m bess_optimizer.balancing download --start 2025-10-01 --end 2026-11-12
+.\.venv\Scripts\python.exe -m bess_optimizer.balancing forecast
+```
+
+The Balancing tab shows calibrated price and activation quantiles, observed coverage, and the battery's physical up/down headroom for an isolated 15-minute activation. This is a screening calculation using public system-level indicators. Asset-level awards, reserve delivery across consecutive intervals, control performance and settlement reconciliation require qualification and unit records. mFRR prices refer to scheduled activation. The dashboard excludes balancing profits from the auction replay. [Red Eléctrica qualification process](https://www.ree.es/es/clientes/generador/participacion-en-servicios-de-balance/como-participar-en-los-servicios-de-balance)
+
+## Commercial validation
+
+Before live use, map the connection and metering arrangement to the applicable charges, taxes and exemptions. Obtain actual market and balance-responsible-party settlement files and verify modeled fills, import/export fees and cash flows. Configure wear from the battery's warranty or measured degradation and test against longer, untouched periods that include high volatility and outages. The reference €5/MWh wear cost is a throughput approximation. LSMC remains outside this version pending evidence that it improves an independent replay. [Spanish network toll methodology](https://www.boe.es/buscar/doc.php?id=BOE-A-2020-1066) · [Flexible access and storage exemptions](https://www.boe.es/buscar/doc.php?id=BOE-A-2026-17571)
