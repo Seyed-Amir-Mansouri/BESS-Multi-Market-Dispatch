@@ -18,13 +18,14 @@ from .ida1 import (
 )
 from .market import MADRID, Market
 from .omie import atomic_write
+from .weather import WEATHER_COLUMNS, weather_features
 
 AUCTIONS = (Market.IDA1, Market.IDA2, Market.IDA3)
 STACK_LABELS = tuple("Day-ahead + " + " + ".join(AUCTIONS[:i]) for i in range(1, 4))
 DEFAULT_INPUT = Path("data/fresh")
 
 
-def fit_auction(auctions, esios, gas, market, archive, settings):
+def fit_auction(auctions, esios, gas, market, archive, settings, *, weather=None, update_weather=True):
     frame = spread_frame(auctions, esios, gas, market).join(archive, on="delivery_utc", validate="one_to_one")
     eligible = frame["quarter"].ge(48 if market == Market.IDA3 else 0)
     frame = frame.loc[eligible].reset_index(drop=True)
@@ -34,6 +35,11 @@ def fit_auction(auctions, esios, gas, market, archive, settings):
     da_issue = pd.to_datetime(frame["volume_report_issued_at"], utc=True, format="mixed")
     frame["da_known"] &= da_issue.ge(da_gate)
     extra = list(SPREAD_FEATURES)
+    if weather is not None:
+        if market != Market.IDA1:
+            raise ValueError("Archived weather features are currently configured for IDA1 only")
+        frame = weather_features(frame, weather, Market.IDA1 if update_weather else Market.DAY_AHEAD)
+        extra.extend(WEATHER_COLUMNS)
     for earlier in AUCTIONS[:AUCTIONS.index(market)]:
         price = auctions.loc[auctions["market"].eq(earlier)].set_index("delivery_utc")
         snapshot = price.reindex(frame["delivery_utc"])
