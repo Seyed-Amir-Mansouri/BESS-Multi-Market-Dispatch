@@ -44,7 +44,7 @@ def gate_for_delivery(delivery_date):
     return Market.IDA1.intraday_gate(delivery_date)
 
 
-def spread_frame(auctions, esios, gas, market=Market.IDA1):
+def spread_frame(auctions, esios, gas, market=Market.IDA1, *, as_of=None):
     da = feature_frame(auctions, esios, gas).rename(columns={"price_eur_mwh": "da_price", "status": "da_status"})
     ida = auctions.loc[auctions["market"].eq(market), [
         "delivery_utc", "price_eur_mwh", "status", "volume_report_issued_at", "cleared_buy_mw", "cleared_sell_mw",
@@ -52,7 +52,8 @@ def spread_frame(auctions, esios, gas, market=Market.IDA1):
                        "cleared_buy_mw": "ida_buy_volume", "cleared_sell_mw": "ida_sell_volume"})
     ida["delivery_utc"] = pd.to_datetime(ida["delivery_utc"], utc=True)
     frame = da.merge(ida, on="delivery_utc", how="left", validate="one_to_one")
-    frame["gate"] = pd.to_datetime(frame["date"].map(lambda day: market.intraday_gate(day.date())), utc=True)
+    decision = market if as_of is None else as_of
+    frame["gate"] = pd.to_datetime(frame["date"].map(lambda day: decision.intraday_gate(day.date())), utc=True)
     issued = pd.to_datetime(frame["volume_report_issued_at"], utc=True)
     frame["da_known"] = issued.notna() & issued.lt(frame["gate"]) & frame["da_status"].eq("cleared")
     frame["da_daily_mean"] = frame.groupby("date")["da_price"].transform("mean")

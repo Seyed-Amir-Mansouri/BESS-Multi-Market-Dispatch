@@ -3,6 +3,7 @@
 import argparse
 import json
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 import lightgbm as lgb
@@ -10,16 +11,19 @@ import numpy as np
 import pandas as pd
 
 from .auction_stack import AUCTIONS, STACK_LABELS, fit_auction, replay_auction_day, solve_auction_plan
+from .auction_curves import executable_volume_caps
 from .day_ahead_study import BASELINE as BASELINE_LABEL, REFERENCE, summarize
 from .dispatch import Battery, TradingCosts, make_solver
 from .forecast import FUNDAMENTALS, feature_frame
 from .ida1 import AuctionAssumptions, BASELINE as DAY_AHEAD_STAGE, scheduled_dispatch
+from .intraday_lookahead import MIN_EXPECTED_GAIN_EUR, PLANNING_PATHS, forecast_pairs, select_orders
 from .market import Market
 from .omie import atomic_write
 
 FORWARD_FEATURES = ("quarter", "weekday", "year_sin", "year_cos", *FUNDAMENTALS, "net_demand")
 COORDINATED = "Plan for later auctions"
 QUANTILE_QUOTES = "Limits from the forecast range"
+RECOURSE = "Plan bids for the next auction"
 
 
 def forward_inputs(auctions, esios, gas, settings, battery, assumptions):
@@ -87,13 +91,20 @@ def run(args):
     if stressed_liquidity:
         assumptions = replace(assumptions, opposing_volume_share=args.volume_share)
     solver = make_solver(args.solver)
-    stages = {market: fit_auction(*inputs, market, archive, settings)[0] for market in AUCTIONS}
+    if args.test == "recourse":
+        stages, pairs = forecast_pairs(*inputs, archive, settings)
+    else:
+        stages = {market: fit_auction(*inputs, market, archive, settings)[0] for market in AUCTIONS}
+    if args.test == "curve":
+        stages, price_band = executable_volume_caps(stages, args.curve_data, assumptions.opposing_volume_share)
+    stress = stressed_liquidity or args.test == "curve"
     volume, margin = 2.0, 10.0
     base_tolerance = metadata["max_terminal_error_mwh"]
-    tolerance = args.terminal_error if args.test == "inventory" else base_tolerance
+    tolerance = args.terminal_error if args.test in ("inventory", "curve") else base_tolerance
     quote_quantile = 0.75 if args.test == "quotes" else None
     forecasts = forward_inputs(*inputs, settings, battery, assumptions) if args.test == "lookahead" else None
-    label = {"lookahead": COORDINATED, "quotes": QUANTILE_QUOTES,
+    label = {"lookahead": COORDINATED, "quotes": QUANTILE_QUOTES, "recourse": RECOURSE,
+             "curve": f"{tolerance:g} MWh charge tolerance",
              "inventory": f"{tolerance:g} MWh charge tolerance"}[args.test]
 
     daily = []
@@ -102,7 +113,7 @@ def run(args):
                       "imported_mwh", "exported_mwh"]].reset_index(drop=True)
         current_net = originals.at[day, "profit"]
         current_imbalance = originals.at[day, "imbalance"]
-        if stressed_liquidity:
+        if stress:
             *_, current = replay_auction_day(rows, stages, day, battery, costs, assumptions, solver,
                                              metadata["risk_weight"], base_tolerance)
             current_net, current_imbalance = current["net_eur"].sum(), current["deviation_mwh"].abs().sum()
@@ -121,12 +132,18 @@ def run(args):
             if not np.isclose(dispatch.soc_mwh[-1], battery.initial_soc_mwh, rtol=0, atol=1e-6):
                 raise ValueError(f"{day:%Y-%m-%d}: day-ahead plan does not restore starting charge")
             rows = rows.assign(imported_mwh=dispatch.imported_mwh, exported_mwh=dispatch.exported_mwh)
+        order_policy = None
+        if args.test == "recourse":
+            order_policy = partial(select_orders, day=day, pairs=pairs, battery=battery, costs=costs,
+                                   assumptions=assumptions, solver=solver, risk_weight=metadata["risk_weight"],
+                                   terminal_tolerance=tolerance)
         da, _, _, final = replay_auction_day(rows, stages, day, battery, costs, assumptions, solver,
-                                            metadata["risk_weight"], tolerance, acceptance_quantile=quote_quantile)
+                                            metadata["risk_weight"], tolerance, acceptance_quantile=quote_quantile,
+                                            order_policy=order_policy)
         window = group["window"].iat[0]
         cases = [(BASELINE_LABEL, current_net, group["net_eur"].sum(), current_imbalance),
                  (label, final["net_eur"].sum(), da["net_eur"].sum(), final["deviation_mwh"].abs().sum())]
-        if not stressed_liquidity:
+        if not stress:
             cases.append((REFERENCE, benchmark.at[day, "all_auctions_eur"], benchmark.at[day, "day_ahead_eur"], 0.0))
         daily.extend({"date": day, "window": window, "strategy": name, "net_eur": net,
                       "day_ahead_eur": standalone, "imbalance_mwh": imbalance}
@@ -145,8 +162,12 @@ def run(args):
         report.update(planned_max_volume_mwh_per_auction=volume, planning_margin_eur_mwh=margin)
     elif args.test == "quotes":
         report["acceptance_quantile"] = quote_quantile
-    else:
+    elif args.test in ("inventory", "curve"):
         report["max_terminal_error_mwh"] = tolerance
+        if args.test == "curve":
+            report["price_band_eur_mwh"] = price_band
+    else:
+        report.update(planning_paths=PLANNING_PATHS, minimum_expected_gain_eur=MIN_EXPECTED_GAIN_EUR)
     atomic_write(args.output / "daily.csv", results.to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "coordination.json", json.dumps(report, indent=2).encode("utf-8"))
     for window, entries in summary.items():
@@ -163,7 +184,8 @@ def main():
     parser.add_argument("--start")
     parser.add_argument("--end")
     parser.add_argument("--solver", default="auto", choices=("auto", "highs", "gurobi"))
-    parser.add_argument("--test", choices=("lookahead", "quotes", "inventory"), default="lookahead")
+    parser.add_argument("--test", choices=("lookahead", "quotes", "inventory", "recourse", "curve"), default="lookahead")
+    parser.add_argument("--curve-data", type=Path, default=Path("data/fresh/auction_curves.csv"))
     parser.add_argument("--terminal-error", type=float, default=4.0, help="MWh from the target for the inventory test")
     parser.add_argument("--volume-share", type=float, help="Apply a different liquidity assumption to both policies")
     args = parser.parse_args()

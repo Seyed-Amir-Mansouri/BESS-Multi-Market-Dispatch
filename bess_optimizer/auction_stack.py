@@ -25,8 +25,12 @@ STACK_LABELS = tuple("Day-ahead + " + " + ".join(AUCTIONS[:i]) for i in range(1,
 DEFAULT_INPUT = Path("data/fresh")
 
 
-def fit_auction(auctions, esios, gas, market, archive, settings, *, weather=None, update_weather=True):
-    frame = spread_frame(auctions, esios, gas, market).join(archive, on="delivery_utc", validate="one_to_one")
+def prepare_auction_forecast(auctions, esios, gas, market, archive, settings, *, weather=None,
+                             update_weather=True, as_of=None):
+    decision = market if as_of is None else as_of
+    if AUCTIONS.index(decision) > AUCTIONS.index(market):
+        raise ValueError("An auction cannot be forecast after its gate")
+    frame = spread_frame(auctions, esios, gas, market, as_of=decision).join(archive, on="delivery_utc", validate="one_to_one")
     eligible = frame["quarter"].ge(48 if market == Market.IDA3 else 0)
     frame = frame.loc[eligible].reset_index(drop=True)
     da_gate = pd.to_datetime(frame["date"].map(
@@ -40,7 +44,7 @@ def fit_auction(auctions, esios, gas, market, archive, settings, *, weather=None
             raise ValueError("Archived weather features are currently configured for IDA1 only")
         frame = weather_features(frame, weather, Market.IDA1 if update_weather else Market.DAY_AHEAD)
         extra.extend(WEATHER_COLUMNS)
-    for earlier in AUCTIONS[:AUCTIONS.index(market)]:
+    for earlier in AUCTIONS[:AUCTIONS.index(decision)]:
         price = auctions.loc[auctions["market"].eq(earlier)].set_index("delivery_utc")
         snapshot = price.reindex(frame["delivery_utc"])
         issue = pd.to_datetime(snapshot["volume_report_issued_at"], utc=True, format="mixed").reset_index(drop=True)
@@ -72,6 +76,11 @@ def fit_auction(auctions, esios, gas, market, archive, settings, *, weather=None
         "q10_q90_coverage": float(((error[:, 2] >= 0) & (error[:, 6] <= 0)).mean()),
         "training_days": int(train["date"].nunique()), "calibration_days": int(calibration["date"].nunique()),
     }
+    return frame, test, quantiles, model, metrics
+
+
+def make_auction_stages(prepared, scenario_count, *, shared_dates=None):
+    frame, test, quantiles, model, _ = prepared
     days = {}
     for day, indices in test.groupby("date").indices.items():
         rows = test.iloc[indices].set_index("delivery_utc")
@@ -81,15 +90,51 @@ def fit_auction(auctions, esios, gas, market, archive, settings, *, weather=None
         if rows["da_known"].all():
             quarters = rows["quarter"].to_numpy()
             volume, premium = recovery_inputs(frame, day, gate, quarters)
-            paths = model.scenarios(estimates, quarters, settings["scenarios"], int(day.strftime("%Y%m%d")))
+            seed = int(day.strftime("%Y%m%d"))
+            if shared_dates is None:
+                paths = model.scenarios(estimates, quarters, scenario_count, seed)
+            else:
+                indices = model.residual_dates.get_indexer(shared_dates)
+                if len(indices) < scenario_count or (indices < 0).any():
+                    raise ValueError("Not enough matching residual days for joint auction forecasts")
+                sampled = np.random.default_rng(seed).choice(indices, scenario_count, replace=False)
+                paths = model.scenarios_from_indices(estimates, quarters, sampled)
             economics = (volume, premium, paths)
         days[day] = (rows, estimates, economics)
-    return days, metrics
+    return days
+
+
+def fit_auction(auctions, esios, gas, market, archive, settings, *, weather=None, update_weather=True):
+    prepared = prepare_auction_forecast(auctions, esios, gas, market, archive, settings,
+                                        weather=weather, update_weather=update_weather)
+    return make_auction_stages(prepared, settings["scenarios"]), prepared[-1]
+
+
+def auction_order(stage, timeline, schedule, battery, costs, assumptions, solver, risk_weight,
+                  max_terminal_error_mwh=None, *, acceptance_quantile=None):
+    rows, estimate, (volume, premium, paths) = stage
+    positions = timeline.get_indexer(rows.index)
+    if (positions < 0).any():
+        raise ValueError("The order must use the original delivery timeline")
+    # Quarters outside this auction have zero available volume, so cannot be changed.
+    hours = np.full(len(timeline), 0.25)
+    full_estimate = np.zeros((len(timeline), len(QUANTILES)))
+    full_estimate[positions] = estimate
+    full_paths = np.zeros((len(paths), len(timeline)))
+    full_paths[:, positions] = paths
+    full_volume = np.zeros((len(timeline), 2))
+    full_volume[positions] = volume
+    current = scheduled_dispatch(schedule, hours, battery, solver)
+    economics = estimate_bid_economics(rows["da_price"].to_numpy(), full_estimate, full_paths,
+                                      full_volume, premium, battery, costs, assumptions,
+                                      acceptance_quantile=acceptance_quantile)
+    return make_bids(current, hours, full_estimate, battery, costs, assumptions, solver,
+                     economics, risk_weight, max_terminal_error_mwh)
 
 
 def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, solver, risk_weight, prior_issue,
-                max_terminal_error_mwh=None, *, acceptance_quantile=None):
-    rows, estimate, inputs = stage
+                max_terminal_error_mwh=None, *, acceptance_quantile=None, order_policy=None):
+    rows, _, inputs = stage
     positions = timeline.get_indexer(rows.index)
     if (positions < 0).any():
         raise ValueError(f"{market} does not align with the day-ahead delivery periods")
@@ -103,20 +148,10 @@ def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, 
     if prior_issue is not None and (pd.isna(prior_issue) or prior_issue >= gate):
         reason = "Previous auction fill publication unverified at gate"
     elif inputs is not None:
-        volume, premium, paths = inputs
-        # Keep the prefix of the schedule fixed, including delivery already started by IDA3.
-        full_estimate = np.zeros((len(timeline), len(QUANTILES)))
-        full_estimate[positions] = estimate
-        full_paths = np.zeros((len(paths), len(timeline)))
-        full_paths[:, positions] = paths
-        full_volume = np.zeros((len(timeline), 2))
-        full_volume[positions] = volume
-        current = scheduled_dispatch(schedule, hours, battery, solver)
-        economics = estimate_bid_economics(rows["da_price"].to_numpy(), full_estimate, full_paths,
-                                          full_volume, premium, battery, costs, assumptions,
-                                          acceptance_quantile=acceptance_quantile)
-        offered, limits = make_bids(current, hours, full_estimate, battery, costs, assumptions, solver,
-                                    economics, risk_weight, max_terminal_error_mwh)
+        offered, limits = auction_order(stage, timeline, schedule, battery, costs, assumptions, solver, risk_weight,
+                                        max_terminal_error_mwh, acceptance_quantile=acceptance_quantile)
+        if order_policy is not None and np.any(offered):
+            offered, limits = order_policy(market, timeline, schedule, offered, limits)
         reason = "Bids submitted" if np.any(offered) else "No bids selected"
     fills = np.zeros(len(timeline))
     fills[positions] = clear_bids(offered[positions], limits[positions], prices[positions],
@@ -227,7 +262,7 @@ def solve_auction_plan(da_prices, coefficients, battery, costs, assumptions, sol
 
 
 def replay_auction_day(rows, stages, day, battery, costs, assumptions, solver, risk_weight,
-                       max_terminal_error_mwh=None, *, acceptance_quantile=None):
+                       max_terminal_error_mwh=None, *, acceptance_quantile=None, order_policy=None):
     """Settle each stage of a delivery day from the same starting day-ahead schedule."""
     timeline = pd.DatetimeIndex(rows["delivery_utc"])
     if (not timeline.equals(pd.DatetimeIndex(Market.DAY_AHEAD.periods(day.date())))
@@ -244,7 +279,7 @@ def replay_auction_day(rows, stages, day, battery, costs, assumptions, solver, r
         stage = stages[market][day]
         fills, trade, new_entries, issue = bid_at_gate(
             market, stage, timeline, schedule, battery, costs, assumptions, solver, risk_weight, issue,
-            max_terminal_error_mwh, acceptance_quantile=acceptance_quantile,
+            max_terminal_error_mwh, acceptance_quantile=acceptance_quantile, order_policy=order_policy,
         )
         schedule += fills
         cash += trade

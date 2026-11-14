@@ -58,6 +58,7 @@ class Forecast:
     offsets: np.ndarray
     residual_paths: np.ndarray
     rolling: bool
+    residual_dates: pd.DatetimeIndex | None = None
 
     def raw_quantiles(self, frame: pd.DataFrame) -> np.ndarray:
         predicted = np.column_stack([model.predict(frame[self.features], num_threads=2) for model in self.models])
@@ -86,7 +87,10 @@ class Forecast:
             raise ValueError("Correlated scenarios require complete calibration paths")
         generator = np.random.default_rng(seed)
         sampled = generator.choice(len(self.residual_paths), count, replace=True)
-        ranks = self.residual_paths[sampled][:, quarter]
+        return self.scenarios_from_indices(quantiles, quarter, sampled)
+
+    def scenarios_from_indices(self, quantiles, quarter, indices):
+        ranks = self.residual_paths[indices][:, quarter]
         # Resample whole daily rank paths, then impose the forecast marginal at every interval.
         return np.column_stack([
             np.interp(ranks[:, i], QUANTILES, quantiles[i]) for i in range(len(quarter))
@@ -133,4 +137,5 @@ def fit_forecast(train: pd.DataFrame, calibration: pd.DataFrame, *, use_gas: boo
         raise ValueError("At least ten complete calibration days are required for correlated scenarios")
     ranks = ((residuals.rank(method="average") - 0.5) / len(residuals)).reindex(columns=range(96), fill_value=0.5)
     forecast.residual_paths = ranks.to_numpy()
+    forecast.residual_dates = pd.DatetimeIndex(residuals.index)
     return forecast
