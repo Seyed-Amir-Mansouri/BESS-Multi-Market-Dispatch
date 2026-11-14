@@ -436,6 +436,7 @@ def profit_gap() -> None:
         st.info("Run the auction gap study to see the effect of price information and coordinated planning.")
 
     paths = list((ROOT / "runs").glob("*/coordination.json"))
+    paths.extend((ROOT / "runs" / "fresh_validation").glob("*/inventory/coordination.json"))
     if paths:
         st.subheader("Trading changes tested with forecasts")
         reports = {path: json.loads(path.read_text(encoding="utf-8")) for path in paths}
@@ -443,9 +444,14 @@ def profit_gap() -> None:
 
         def label(item):
             entry = reports[item]
-            name = {"quotes": "Price limits", "inventory": "Charge tolerance"}.get(entry.get("test"), "Plan for later auctions")
+            name = {"quotes": "Price limits", "curve": "Order curve stress test", "recourse": "Plan bids for the next auction"}.get(
+                entry.get("test"), "Plan for later auctions",
+            )
             if entry.get("test") == "inventory":
                 name = f"{entry['max_terminal_error_mwh']:g} MWh charge tolerance"
+            if entry.get("test") == "curve":
+                name = (f"{entry['max_terminal_error_mwh']:g} MWh tolerance · "
+                        f"€{entry['price_band_eur_mwh']:g}/MWh order curve band")
             if entry.get("stressed_liquidity"):
                 name += f" · {entry['volume_share']:.2%} volume cap"
             return f"{name} · {entry['test_start']} to {entry['test_end']}"
@@ -454,10 +460,16 @@ def profit_gap() -> None:
         result = reports[selected]
         if result.get("stressed_liquidity"):
             st.caption(f"Both policies use a fill cap of {result['volume_share']:.2%} of the opposite side’s cleared volume.")
-        if result.get("test") == "inventory":
+        if result.get("test") == "curve":
+            st.caption(f"Both policies cap simulated fills by the published simple-order volume within "
+                       f"€{result['price_band_eur_mwh']:g}/MWh of the clearing price. This is a stress test of available volume.")
+        if result.get("test") in ("inventory", "curve"):
             st.caption(f"The test raises the maximum end-of-day charge difference from "
                        f"{result.get('base_terminal_error_mwh', 2):g} to "
                        f"{result['max_terminal_error_mwh']:g} MWh. This allows larger trades and can increase the cost of restoring charge.")
+        elif result.get("test") == "recourse":
+            st.caption("Before each of the first two intraday auctions, the policy compares keeping, reducing or skipping "
+                       "the order. It uses a forecast of the next auction and tests how partial fills could affect it.")
         elif result.get("test") == "quotes":
             st.caption("Both policies start with the same day-ahead schedule. The new policy sets buy and sell limits "
                        "from the forecast range. Actual fills depend on the market outcome.")
@@ -476,7 +488,7 @@ def profit_gap() -> None:
                 "worst_10pct_eur": st.column_config.NumberColumn("Average on worst 10% of days", format="€%.2f"),
                 "imbalance_mwh": st.column_config.NumberColumn("Total imbalance (MWh)", format="%.2f"),
             })
-        if result.get("test") == "inventory":
+        if result.get("test") in ("inventory", "curve"):
             daily = pd.read_csv(selected.with_name("daily.csv"))
             if "imbalance_mwh" in daily:
                 extra_cost = st.slider("Extra cost to restore charge (€/MWh)", 0, 100, 0, step=5,
@@ -491,6 +503,15 @@ def profit_gap() -> None:
                     "tail_mean": st.column_config.NumberColumn("Average on worst 10% of days", format="€%.2f"),
                     "gain_eur": st.column_config.NumberColumn("Change vs current schedule", format="€%.2f"),
                 })
+    readiness = ROOT / "runs" / "fresh_validation" / "readiness.json"
+    if readiness.exists():
+        report = json.loads(readiness.read_text(encoding="utf-8"))
+        st.subheader("Fresh replay data")
+        if report["test_executed"]:
+            st.caption(f"Fresh comparison completed through {report['replay_ready_through']}.")
+        st.dataframe(pd.DataFrame([{"Delivery date": row["date"],
+                                    "Status": "Ready" if row["ready"] else ", ".join(row["missing"])}
+                                   for row in report["coverage"]]), hide_index=True, width="stretch")
 
 
 def main() -> None:

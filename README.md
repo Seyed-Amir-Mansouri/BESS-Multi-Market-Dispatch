@@ -117,6 +117,19 @@ The forward-planning test predicts later auction spreads before day-ahead using 
 
 In the charge tolerance test, add `--volume-share 0.005` to run both policies with half the default share of market liquidity. Save it to a separate output folder. The Profit gap tab also lets you add an assumed cost per MWh of imbalance to each policy and compare net profit and downside again.
 
+For sequential coordination, use `--test recourse` with its own output folder. Before IDA1 and IDA2, the test uses six jointly sampled paths for that auction and the following one. Both forecasts use information available at the earlier gate. The policy can keep, halve or skip the original order. The simulated later decision can react to earlier fills. Equal fills reuse the same quote without access to the future clearing price. The projections assume the earlier results arrive on time. The realized replay still skips the next bid if it cannot verify the previous result. These choices are compared after fees, wear and an adverse cost for correcting charge.
+
+To stress-test execution against published OMIE curves, run:
+
+```powershell
+.\.venv\Scripts\python.exe -m bess_optimizer.auction_curves --start 2026-11-01 --end 2026-11-12
+.\.venv\Scripts\python.exe -m bess_optimizer.coordination_study --test curve --output runs/auction_curve4_november --solver highs
+```
+
+This test caps simulated fills using the volume of simple offers within €1/MWh on each side of the observed clearing price, excluding offers at the clearing price itself. These order curves are published after clearing and enter only the simulated execution, after orders are sized. Spain-only volumes are used when OMIE separates the markets. The coupled curves combine Spain and Portugal. This volume proxy excludes block orders and cannot establish actual fills, price impact or allocation priority. The curve importer currently supports days with 96 delivery intervals. [OMIE curve archive](https://www.omie.es/en/file-access-list?dir=Aggregate+supply+and+demand+curves+of+intraday+auction+market&parents=%2FIntraday+Auction+Market%2F3.+Curves&realdir=curva_pibc)
+
+For a new holdout, refresh the source exports and extend the combined archives, then run `python -m bess_optimizer.fresh_validation --start 2026-11-13 --end 2026-11-15 --solver highs`, replacing the dates as needed. The command reports missing data per day. When a complete window is available, it reruns the fixed forecast and compares the 2 MWh and 4 MWh policies. It stops the window at the first incomplete date and writes the results under `runs/fresh_validation`. Add `--check-only` to see coverage without running the optimizers. This command reads local archives supplied by the existing download tools. It does not schedule future downloads.
+
 ## Continuous market recovery
 
 Download `trades_202608.zip` from the OMIE transaction archive and save it under `data/raw/continuous/`. Run `python -m bess_optimizer.continuous --solver highs`. The replay covers only delivery dates included in the archive and compares each against the corresponding auction-only result. It places short-lived limit orders for the final four quarter-hours using the known auction position, day-ahead price and physical battery headroom. Only timestamped trades in the order window, with both parties in the Spanish bidding zone and a price beyond the execution buffer, can contribute to a simulated fill. The fill cap is 1% of qualifying volume and settlement uses the order's own limit. Orders were simulated from 17:00 to 17:55 Madrid time across the four contracts, away from either gate regime. [OMIE transaction archive](https://www.omie.es/en/file-access-list?dir=Transacciones+realizadas+en+el+mercado+intradiario+continuo&parents=%2FMercado+Intradiario+Continuo%2F2.+Programas&realdir=trades)
