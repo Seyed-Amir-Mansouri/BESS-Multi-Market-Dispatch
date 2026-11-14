@@ -151,7 +151,7 @@ def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, 
     elif inputs is not None:
         offered, limits = auction_order(stage, timeline, schedule, battery, costs, assumptions, solver, risk_weight,
                                         max_terminal_error_mwh, acceptance_quantile=acceptance_quantile)
-        if order_policy is not None and np.any(offered):
+        if order_policy is not None:
             offered, limits = order_policy(market, timeline, schedule, offered, limits)
         reason = "Bids submitted" if np.any(offered) else "No bids selected"
     fills = np.zeros(len(timeline))

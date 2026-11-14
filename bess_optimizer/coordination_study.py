@@ -10,13 +10,16 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 
-from .auction_stack import AUCTIONS, STACK_LABELS, fit_auction, replay_auction_day, solve_auction_plan
+from .auction_stack import AUCTIONS, STACK_LABELS, auction_oracle, fit_auction, replay_auction_day, solve_auction_plan
 from .auction_curves import executable_volume_caps
 from .day_ahead_study import BASELINE as BASELINE_LABEL, REFERENCE, summarize
 from .dispatch import Battery, TradingCosts, make_solver
 from .forecast import FUNDAMENTALS, feature_frame
+from .gap_study import FIXED as FIXED_DAY_AHEAD_ORACLE
 from .ida1 import AuctionAssumptions, BASELINE as DAY_AHEAD_STAGE, scheduled_dispatch
-from .intraday_lookahead import MIN_EXPECTED_GAIN_EUR, PLANNING_PATHS, forecast_pairs, select_orders
+from .intraday_lookahead import (
+    MIN_EXPECTED_GAIN_EUR, PLANNING_PATHS, TREE_PATHS, forecast_horizons, forecast_pairs, select_orders, tree_orders,
+)
 from .market import Market
 from .omie import atomic_write
 
@@ -24,6 +27,7 @@ FORWARD_FEATURES = ("quarter", "weekday", "year_sin", "year_cos", *FUNDAMENTALS,
 COORDINATED = "Plan for later auctions"
 QUANTILE_QUOTES = "Limits from the forecast range"
 RECOURSE = "Plan bids for the next auction"
+AUCTION_TREE = "Joint auction bid sizing"
 
 
 def forward_inputs(auctions, esios, gas, settings, battery, assumptions):
@@ -93,6 +97,10 @@ def run(args):
     solver = make_solver(args.solver)
     if args.test == "recourse":
         stages, pairs = forecast_pairs(*inputs, archive, settings)
+    elif args.test == "tree":
+        print("Fitting auction forecasts as of each decision gate", flush=True)
+        stages, horizons = forecast_horizons(*inputs, archive, settings, length=3, paths=TREE_PATHS)
+        print(f"Replaying joint auction bid sizing from {first} to {last}", flush=True)
     else:
         stages = {market: fit_auction(*inputs, market, archive, settings)[0] for market in AUCTIONS}
     if args.test == "curve":
@@ -103,12 +111,12 @@ def run(args):
     tolerance = args.terminal_error if args.test in ("inventory", "curve") else base_tolerance
     quote_quantile = 0.75 if args.test == "quotes" else None
     forecasts = forward_inputs(*inputs, settings, battery, assumptions) if args.test == "lookahead" else None
-    label = {"lookahead": COORDINATED, "quotes": QUANTILE_QUOTES, "recourse": RECOURSE,
+    label = {"lookahead": COORDINATED, "quotes": QUANTILE_QUOTES, "recourse": RECOURSE, "tree": AUCTION_TREE,
              "curve": f"{tolerance:g} MWh charge tolerance",
              "inventory": f"{tolerance:g} MWh charge tolerance"}[args.test]
 
     daily = []
-    for day, group in baseline.groupby("date", sort=True):
+    for day_count, (day, group) in enumerate(baseline.groupby("date", sort=True), start=1):
         rows = group[["delivery_utc", "duration_minutes", "price_eur_mwh", "imbalance_up", "imbalance_down",
                       "imported_mwh", "exported_mwh"]].reset_index(drop=True)
         current_net = originals.at[day, "profit"]
@@ -137,6 +145,10 @@ def run(args):
             order_policy = partial(select_orders, day=day, pairs=pairs, battery=battery, costs=costs,
                                    assumptions=assumptions, solver=solver, risk_weight=metadata["risk_weight"],
                                    terminal_tolerance=tolerance)
+        elif args.test == "tree":
+            order_policy = partial(tree_orders, day=day, horizons=horizons, battery=battery, costs=costs,
+                                   assumptions=assumptions, solver=solver, risk_weight=metadata["risk_weight"],
+                                   terminal_tolerance=tolerance)
         da, _, _, final = replay_auction_day(rows, stages, day, battery, costs, assumptions, solver,
                                             metadata["risk_weight"], tolerance, acceptance_quantile=quote_quantile,
                                             order_policy=order_policy)
@@ -145,11 +157,16 @@ def run(args):
                  (label, final["net_eur"].sum(), da["net_eur"].sum(), final["deviation_mwh"].abs().sum())]
         if not stress:
             cases.append((REFERENCE, benchmark.at[day, "all_auctions_eur"], benchmark.at[day, "day_ahead_eur"], 0.0))
+        if args.test == "tree":
+            initial = rows["exported_mwh"].to_numpy() - rows["imported_mwh"].to_numpy()
+            perfect = auction_oracle(rows["price_eur_mwh"].to_numpy(), pd.DatetimeIndex(rows["delivery_utc"]),
+                                     stages, day, battery, costs, assumptions, solver,
+                                     inventory_tolerance=tolerance, fixed_day_ahead=initial)
+            cases.append((FIXED_DAY_AHEAD_ORACLE, perfect, group["net_eur"].sum(), 0.0))
         daily.extend({"date": day, "window": window, "strategy": name, "net_eur": net,
                       "day_ahead_eur": standalone, "imbalance_mwh": imbalance}
                      for name, net, standalone, imbalance in cases)
-        day_count = len(daily) // len(cases)
-        if day_count % 10 == 0 or day.strftime("%Y-%m-%d") == last:
+        if args.test == "tree" or day_count % 10 == 0 or day.strftime("%Y-%m-%d") == last:
             print(f"Tested through {day:%Y-%m-%d} ({day_count} days)", flush=True)
     results = pd.DataFrame(daily)
     if results.empty or results["date"].nunique() != len(pd.date_range(first, last)):
@@ -166,8 +183,16 @@ def run(args):
         report["max_terminal_error_mwh"] = tolerance
         if args.test == "curve":
             report["price_band_eur_mwh"] = price_band
-    else:
+    elif args.test == "recourse":
         report.update(planning_paths=PLANNING_PATHS, minimum_expected_gain_eur=MIN_EXPECTED_GAIN_EUR)
+    elif args.test == "tree":
+        report.update(planning_paths=TREE_PATHS, planned_at=["IDA1", "IDA2"], risk_weight=metadata["risk_weight"])
+        for window, entries in summary.items():
+            reference = entries[FIXED_DAY_AHEAD_ORACLE]["profit_eur"]
+            for key in (BASELINE_LABEL, AUCTION_TREE):
+                profit = entries[key]["profit_eur"]
+                entries[key]["fixed_schedule_oracle_gap_eur"] = reference - profit
+                entries[key]["fixed_schedule_oracle_capture"] = profit / reference if reference > 0 else None
     atomic_write(args.output / "daily.csv", results.to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "coordination.json", json.dumps(report, indent=2).encode("utf-8"))
     for window, entries in summary.items():
@@ -184,7 +209,8 @@ def main():
     parser.add_argument("--start")
     parser.add_argument("--end")
     parser.add_argument("--solver", default="auto", choices=("auto", "highs", "gurobi"))
-    parser.add_argument("--test", choices=("lookahead", "quotes", "inventory", "recourse", "curve"), default="lookahead")
+    parser.add_argument("--test", choices=("lookahead", "quotes", "inventory", "recourse", "tree", "curve"),
+                        default="lookahead")
     parser.add_argument("--curve-data", type=Path, default=Path("data/fresh/auction_curves.csv"))
     parser.add_argument("--terminal-error", type=float, default=4.0, help="MWh from the target for the inventory test")
     parser.add_argument("--volume-share", type=float, help="Apply a different liquidity assumption to both policies")

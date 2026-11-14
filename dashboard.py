@@ -437,7 +437,8 @@ def profit_gap() -> None:
         st.info("Run the auction gap study to see the effect of price information and coordinated planning.")
 
     paths = list((ROOT / "runs").glob("*/coordination.json"))
-    paths.extend((ROOT / "runs" / "fresh_validation").glob("*/inventory/coordination.json"))
+    for name in ("inventory", "tree"):
+        paths.extend((ROOT / "runs" / "fresh_validation").glob(f"*/{name}/coordination.json"))
     if paths:
         st.subheader("Trading changes tested with forecasts")
         reports = {path: json.loads(path.read_text(encoding="utf-8")) for path in paths}
@@ -445,7 +446,8 @@ def profit_gap() -> None:
 
         def label(item):
             entry = reports[item]
-            name = {"quotes": "Price limits", "curve": "Order curve stress test", "recourse": "Plan bids for the next auction"}.get(
+            name = {"quotes": "Price limits", "curve": "Order curve stress test", "recourse": "Plan bids for the next auction",
+                    "tree": "Joint auction bid sizing"}.get(
                 entry.get("test"), "Plan for later auctions",
             )
             if entry.get("test") == "inventory":
@@ -471,6 +473,10 @@ def profit_gap() -> None:
         elif result.get("test") == "recourse":
             st.caption("Before each of the first two intraday auctions, the policy compares keeping, reducing or skipping "
                        "the order. It uses a forecast of the next auction and tests how partial fills could affect it.")
+        elif result.get("test") == "tree":
+            st.caption("Both policies start from the same day-ahead schedule. The new policy sizes bids at IDA1 and IDA2 "
+                       "using correlated forecasts for the remaining auctions. The same-schedule hindsight case uses "
+                       "realized prices and volume and ends the day without imbalance.")
         elif result.get("test") == "quotes":
             st.caption("Both policies start with the same day-ahead schedule. The new policy sets buy and sell limits "
                        "from the forecast range. Actual fills depend on the market outcome.")
@@ -483,11 +489,15 @@ def profit_gap() -> None:
             columns = ["profit_eur", "gain_eur", "worst_10pct_eur"]
             if "imbalance_mwh" in summary:
                 columns.append("imbalance_mwh")
+            if "fixed_schedule_oracle_gap_eur" in summary:
+                columns.extend(("fixed_schedule_oracle_gap_eur", "fixed_schedule_oracle_capture"))
             st.dataframe(summary[columns], width="stretch", column_config={
                 "profit_eur": st.column_config.NumberColumn("Net profit", format="€%.2f"),
                 "gain_eur": st.column_config.NumberColumn("Change vs current schedule", format="€%.2f"),
                 "worst_10pct_eur": st.column_config.NumberColumn("Average on worst 10% of days", format="€%.2f"),
                 "imbalance_mwh": st.column_config.NumberColumn("Total imbalance (MWh)", format="%.2f"),
+                "fixed_schedule_oracle_gap_eur": st.column_config.NumberColumn("Same-schedule hindsight gap", format="€%.2f"),
+                "fixed_schedule_oracle_capture": st.column_config.NumberColumn("Share of same-schedule hindsight", format="percent"),
             })
         if result.get("test") in ("inventory", "curve"):
             daily = pd.read_csv(selected.with_name("daily.csv"))

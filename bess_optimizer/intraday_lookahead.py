@@ -3,6 +3,7 @@
 import numpy as np
 
 from .auction_stack import AUCTIONS, auction_order, make_auction_stages, prepare_auction_forecast
+from .auction_tree import PLANNING_PATHS as TREE_PATHS, AuctionPaths, solve_auction_tree
 from .ida1 import clear_bids, dispatch_after_fills
 
 PLANNING_PATHS = 6
@@ -10,17 +11,23 @@ MIN_EXPECTED_GAIN_EUR = 10.0
 
 
 def forecast_pairs(auctions, esios, gas, archive, settings):
+    return forecast_horizons(auctions, esios, gas, archive, settings, length=2, paths=PLANNING_PATHS)
+
+
+def forecast_horizons(auctions, esios, gas, archive, settings, *, length, paths):
     current = {market: prepare_auction_forecast(auctions, esios, gas, market, archive, settings)
                for market in AUCTIONS}
     official = {market: make_auction_stages(prepared, settings["scenarios"]) for market, prepared in current.items()}
-    pairs = {}
-    for gate, following in zip(AUCTIONS[:-1], AUCTIONS[1:], strict=True):
-        early = prepare_auction_forecast(auctions, esios, gas, following, archive, settings, as_of=gate)
-        history = current[gate][3].residual_dates.intersection(early[3].residual_dates)
-        now = make_auction_stages(current[gate], PLANNING_PATHS, shared_dates=history)
-        later = make_auction_stages(early, PLANNING_PATHS, shared_dates=history)
-        pairs[gate] = {day: (projection(stage), projection(later[day])) for day, stage in now.items()}
-    return official, pairs
+    horizons = {}
+    for index, gate in enumerate(AUCTIONS[:-1]):
+        prepared = [current[gate], *(prepare_auction_forecast(auctions, esios, gas, later, archive, settings, as_of=gate)
+                                    for later in AUCTIONS[index + 1:index + length])]
+        history = prepared[0][3].residual_dates
+        for stage in prepared[1:]:
+            history = history.intersection(stage[3].residual_dates)
+        forecasts = [make_auction_stages(stage, paths, shared_dates=history) for stage in prepared]
+        horizons[gate] = {day: tuple(projection(stage[day]) for stage in forecasts) for day in forecasts[0]}
+    return official, horizons
 
 
 def projection(stage):
@@ -80,7 +87,7 @@ def score_orders(schedule, timeline, candidates, current, following, battery, co
 
 def select_orders(market, timeline, schedule, offered, limits, *, day, pairs, battery, costs, assumptions, solver,
                   risk_weight, terminal_tolerance):
-    if market not in pairs:
+    if market not in pairs or not np.any(offered):
         return offered, limits
     current, following = pairs[market][day]
     if current[2] is None or following[2] is None:
@@ -94,3 +101,33 @@ def select_orders(market, timeline, schedule, offered, limits, *, day, pairs, ba
                          risk_weight, terminal_tolerance)
     best = int(score.argmax())
     return candidates[best] if score[best] > score[0] + MIN_EXPECTED_GAIN_EUR else candidates[0]
+
+
+def tree_orders(market, timeline, schedule, offered, limits, *, day, horizons, battery, costs, assumptions, solver,
+                risk_weight, terminal_tolerance):
+    if market not in horizons:
+        return offered, limits
+    horizon = horizons[market][day]
+    if any(inputs is None for _, _, inputs in horizon):
+        return offered, limits
+    auctions = []
+    for rows, quantiles, (volume, _, sampled) in horizon:
+        positions = timeline.get_indexer(rows.index)
+        if (positions < 0).any():
+            raise ValueError("The projected auction must use the original delivery timeline")
+        prices = np.zeros((len(sampled), len(timeline)))
+        median = np.zeros(len(timeline))
+        prices[:, positions], median[positions] = sampled, quantiles[:, 4]
+        caps = np.zeros((len(timeline), 2))
+        caps[positions] = np.floor(volume * assumptions.opposing_volume_share * 10 + 1e-7) / 40
+        buy = np.minimum(caps[:, 0], battery.import_mw / 4)
+        sell = np.minimum(caps[:, 1], battery.export_mw / 4)
+        auctions.append(AuctionPaths(prices, median, buy, sell))
+    da_prices = horizon[0][0]["da_price"].to_numpy()
+    late_price = float(np.abs(da_prices[-4:]).mean())
+    buying, selling = horizon[-1][2][1]
+    return solve_auction_tree(
+        schedule, auctions, battery, costs, assumptions, solver, risk_weight, terminal_tolerance,
+        deficit_eur_soc=(late_price + buying + costs.marginal_import_eur_mwh) / battery.charge_efficiency,
+        surplus_eur_soc=(late_price + selling + costs.marginal_export_eur_mwh) * battery.discharge_efficiency,
+    )

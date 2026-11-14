@@ -77,7 +77,11 @@ def run(args):
     coordination_study.run(argparse.Namespace(**paths, stack=output / "stack", output=output / "inventory",
                                              start=None, end=None, test="inventory", terminal_error=4.0,
                                              volume_share=None))
-    status.update(test_executed=True, comparison=str(output / "inventory" / "coordination.json"))
+    coordination_study.run(argparse.Namespace(**paths, stack=output / "stack", output=output / "tree",
+                                             start=None, end=None, test="tree", terminal_error=2.0,
+                                             volume_share=None))
+    status.update(test_executed=True, comparison=str(output / "inventory" / "coordination.json"),
+                  joint_auction_bid_sizing=str(output / "tree" / "coordination.json"))
     atomic_write(status_file, json.dumps(status, indent=2).encode("utf-8"))
 
 
