@@ -150,3 +150,15 @@ The Balancing tab shows calibrated price and activation quantiles, observed cove
 The public ESIOS terms expressly prohibit commercial use of the site data and services. Before selling or operating the product commercially, verify whether a separate agreement covers the intended use or substitute an appropriately licensed feed. The replay commands accept local input files through `--auctions`, `--esios`, `--gas`, and the balancing command's `--data`. Keep downloaded archives, forecasts trained on research data, and research results out of customer distributions until the applicable rights are confirmed. OMIE's public information terms condition use on preservation of the original content. Review MIBGAS's terms separately for any gas feed used in the product. [ESIOS terms](https://www.esios.ree.es/es/aviso-legal-y-politica-de-privacidad) · [OMIE terms](https://www.omie.es/index.php/es/aviso-legal) · [MIBGAS terms](https://www.mibgas.es/en/cccontent/legal-notice)
 
 Before live use, map the connection and metering arrangement to the applicable charges, taxes and exemptions. Obtain actual market and balance-responsible-party settlement files and verify modeled fills, import/export fees and cash flows. Configure wear from the battery's warranty or measured degradation and test against longer, untouched periods that include high volatility and outages. The reference €5/MWh wear cost is a throughput approximation. LSMC remains outside this version pending evidence that it improves an independent replay. [Spanish network toll methodology](https://www.boe.es/buscar/doc.php?id=BOE-A-2020-1066) · [Flexible access and storage exemptions](https://www.boe.es/buscar/doc.php?id=BOE-A-2026-17571)
+
+### Verify simulated intraday fills against an operator record
+
+Normalize the operator’s order history and trade settlement for one asset into a CSV with `market,delivery_utc,submitted_mw,limit_eur_mwh,filled_mwh,trade_eur,fee_eur`. Include every submitted order, including those with zero fills. Use signed volumes and trade cash, with positive for sales and negative for purchases at positive prices. Fees are positive charges. Each delivery timestamp must have a UTC offset. Supply one order per auction and delivery interval to match this replay’s bid structure.
+
+```powershell
+.\.venv\Scripts\python.exe -m bess_optimizer.reconcile_execution `
+  --model runs/day_ahead_stack_november/dispatch.csv --strategy '50% daily shape' `
+  --stage 'Day-ahead + IDA1 + IDA2 + IDA3' --orders data/operator_orders.csv --output runs/execution_audit
+```
+
+The audit compares fill and trade cash only when the submitted volume, direction, limit, auction and delivery interval match. It reports missing and different orders separately. The trade audit covers auction cash and trade fees. Metered operation, grid charges, tax, and imbalance settlement require their own reconciliation.
