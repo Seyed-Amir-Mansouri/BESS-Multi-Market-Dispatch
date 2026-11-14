@@ -55,6 +55,12 @@ Run the original and recovery-cost policies side by side with `--compare-recover
 The dashboard compares both policies against the same day-ahead schedule. August–October 2026 is the development comparison for this policy. November 1–12 is the subsequent holdout and ends on the last delivery date with complete imbalance prices at the time of the replay. The holdout keeps the original training and calibration cutoffs. To repeat the November comparison, pass auction, ESIOS and gas archives covering the original history through November 12 to both commands.
 
 ```powershell
+.\.venv\Scripts\python.exe -m bess_optimizer.omie --start 2026-11-01 --end 2026-11-13
+.\.venv\Scripts\python.exe -m bess_optimizer.fundamentals --start 2026-11-01 --end 2026-11-13 --output data/fresh
+.\.venv\Scripts\python.exe -m bess_optimizer.extend_data `
+  --omie data/omie_2025-10-01_2026-10-31.csv data/omie_2026-11-01_2026-11-13.csv `
+  --esios data/esios_2025-09-28_2026-10-31.csv data/fresh/esios_2026-11-01_2026-11-13.csv `
+  --mibgas data/mibgas_2025-09-28_2026-10-31.csv data/fresh/mibgas_2026-11-01_2026-11-13.csv
 $inputs = @('--auctions', 'data/fresh/omie_combined.csv', '--esios', 'data/fresh/esios_combined.csv', '--gas', 'data/fresh/mibgas_combined.csv')
 .\.venv\Scripts\python.exe -m bess_optimizer.backtest @inputs --test-start 2026-11-01 --test-end 2026-11-12 --output runs/day_ahead_november --solver highs
 .\.venv\Scripts\python.exe -m bess_optimizer.ida1 @inputs --compare-recovery --baseline runs/day_ahead_november --output runs/ida1_recovery_november --solver highs
