@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 import pyomo.environ as pyo
 
+from .auction_calibration import rolling_quantiles
 from .dispatch import Battery, TradingCosts, battery_model, load_solution, make_solver, solve_dispatch
 from .forecast import QUANTILES, fit_forecast
 from .ida1 import (
@@ -67,17 +68,37 @@ def prepare_auction_forecast(auctions, esios, gas, market, archive, settings, *,
     quantiles = np.full((len(test), len(QUANTILES)), np.nan)
     ready = test["da_known"].to_numpy()
     quantiles[ready] = model.predict(test.loc[ready], calibration) + test.loc[ready, "da_price"].to_numpy()[:, None]
-    scored = ready & test["ida_status"].eq("cleared").to_numpy()
-    error = test.loc[scored, "ida_price"].to_numpy()[:, None] - quantiles[scored]
-    if not len(error):
-        raise ValueError(f"{market} has no scored price forecasts")
-    metrics = {
+    metrics = {**score_auction_forecast(test, quantiles), "training_days": int(train["date"].nunique()),
+               "calibration_days": int(calibration["date"].nunique())}
+    return frame, test, quantiles, model, metrics
+
+
+def score_auction_forecast(test, quantiles):
+    scored = test["da_known"].to_numpy() & test["ida_status"].eq("cleared").to_numpy()
+    observed = test.loc[scored, "ida_price"].to_numpy()
+    estimates = quantiles[scored]
+    error = observed[:, None] - estimates
+    if not error.size or not np.isfinite(error).all():
+        raise ValueError("Auction forecast evaluation needs finite prices and forecasts for scored intervals")
+    return {
+        "observations": len(error),
         "median_mae_eur_mwh": float(np.abs(error[:, 4]).mean()),
         "pinball_eur_mwh": float(np.maximum(QUANTILES * error, (QUANTILES - 1) * error).mean()),
         "q10_q90_coverage": float(((error[:, 2] >= 0) & (error[:, 6] <= 0)).mean()),
-        "training_days": int(train["date"].nunique()), "calibration_days": int(calibration["date"].nunique()),
+        "q10_q90_mean_width_eur_mwh": float((estimates[:, 6] - estimates[:, 2]).mean()),
+        "below_q10": float((error[:, 2] < 0).mean()),
+        "above_q90": float((error[:, 6] > 0).mean()),
     }
-    return frame, test, quantiles, model, metrics
+
+
+def recalibrate_auction(prepared, market, train_end):
+    frame, test, fixed, model, metrics = prepared
+    ready = test["da_known"].to_numpy()
+    estimate, updates = rolling_quantiles(model, frame, test.loc[ready], market, train_end=train_end)
+    quantiles = fixed.copy()
+    quantiles[ready] = estimate + test.loc[ready, "da_price"].to_numpy()[:, None]
+    revised = {**metrics, **score_auction_forecast(test, quantiles), **updates}
+    return frame, test, quantiles, model, revised
 
 
 def make_auction_stages(prepared, scenario_count, *, shared_dates=None):
@@ -108,6 +129,8 @@ def make_auction_stages(prepared, scenario_count, *, shared_dates=None):
 def fit_auction(auctions, esios, gas, market, archive, settings, *, weather=None, update_weather=True):
     prepared = prepare_auction_forecast(auctions, esios, gas, market, archive, settings,
                                         weather=weather, update_weather=update_weather)
+    if settings.get("auction_calibration") == "recent":
+        prepared = recalibrate_auction(prepared, market, settings["train_end"])
     return make_auction_stages(prepared, settings["scenarios"]), prepared[-1]
 
 
@@ -292,6 +315,7 @@ def run(args):
         raise ValueError("The baseline must be a day-ahead backtest")
     battery, costs = Battery(**settings["battery"]), TradingCosts(**settings["costs"])
     assumptions = AuctionAssumptions(args.fee, args.quote_buffer, args.volume_share, args.marginal_fill, args.final_import_fee)
+    settings["auction_calibration"] = args.auction_calibration
     solver = make_solver(args.solver)
     auctions = pd.read_csv(args.auctions)
     auctions["delivery_utc"] = pd.to_datetime(auctions["delivery_utc"], utc=True, format="mixed")
@@ -323,7 +347,7 @@ def run(args):
         auction_oracle_eur += auction_oracle(prices, timeline, stages, day, battery, costs, assumptions, solver)
     output = pd.concat(results, ignore_index=True)
     metadata = {**settings, "market": "Sequential auction replay", "solver": solver[0],
-                "forecast_mode": "Intraday spreads, fixed calibration", "forecast_scores": scores,
+                "forecast_mode": f"Intraday spreads, {args.auction_calibration} calibration", "forecast_scores": scores,
                 "auction_stack": {"strategies": [*reversed(STACK_LABELS), BASELINE], "risk_weight": args.risk_weight,
                                   "assumptions": asdict(assumptions), "day_ahead_oracle_eur": oracle_eur,
                                   "auction_oracle_eur": auction_oracle_eur,
@@ -342,6 +366,7 @@ def main():
     parser.add_argument("--output", type=Path, default=Path("runs/auction_stack_november"))
     parser.add_argument("--solver", default="auto", choices=("auto", "highs", "gurobi"))
     parser.add_argument("--risk-weight", type=float, default=0.10)
+    parser.add_argument("--auction-calibration", choices=("fixed", "recent"), default="fixed")
     parser.add_argument("--fee", type=float, default=0.10, help="Trading fee per filled intraday MWh")
     parser.add_argument("--quote-buffer", type=float, default=5.0, help="Bid offset from the median forecast in EUR/MWh")
     parser.add_argument("--volume-share", type=float, default=0.01, help="Maximum share of opposite cleared volume")

@@ -437,7 +437,7 @@ def profit_gap() -> None:
         st.info("Run the auction gap study to see the effect of price information and coordinated planning.")
 
     paths = list((ROOT / "runs").glob("*/coordination.json"))
-    for name in ("inventory", "tree"):
+    for name in ("inventory", "tree", "calibration"):
         paths.extend((ROOT / "runs" / "fresh_validation").glob(f"*/{name}/coordination.json"))
     if paths:
         st.subheader("Trading changes tested with forecasts")
@@ -447,14 +447,15 @@ def profit_gap() -> None:
         def label(item):
             entry = reports[item]
             name = {"quotes": "Price limits", "curve": "Order curve stress test", "recourse": "Plan bids for the next auction",
-                    "tree": "Joint auction bid sizing"}.get(
+                    "tree": "Joint auction bid sizing", "calibration": "Recent price calibration"}.get(
                 entry.get("test"), "Plan for later auctions",
             )
             if entry.get("test") == "inventory":
                 name = f"{entry['max_terminal_error_mwh']:g} MWh charge tolerance"
             if entry.get("test") == "curve":
-                name = (f"{entry['max_terminal_error_mwh']:g} MWh tolerance · "
-                        f"€{entry['price_band_eur_mwh']:g}/MWh order curve band")
+                name = f"{entry['max_terminal_error_mwh']:g} MWh tolerance"
+            if "price_band_eur_mwh" in entry:
+                name += f" · €{entry['price_band_eur_mwh']:g}/MWh order curve band"
             if entry.get("stressed_liquidity"):
                 name += f" · {entry['volume_share']:.2%} volume cap"
             return f"{name} · {entry['test_start']} to {entry['test_end']}"
@@ -463,7 +464,7 @@ def profit_gap() -> None:
         result = reports[selected]
         if result.get("stressed_liquidity"):
             st.caption(f"Both policies use a fill cap of {result['volume_share']:.2%} of the opposite side’s cleared volume.")
-        if result.get("test") == "curve":
+        if "price_band_eur_mwh" in result:
             st.caption(f"Both policies cap simulated fills by the published simple-order volume within "
                        f"€{result['price_band_eur_mwh']:g}/MWh of the clearing price. This is a stress test of available volume.")
         if result.get("test") in ("inventory", "curve"):
@@ -477,6 +478,21 @@ def profit_gap() -> None:
             st.caption("Both policies start from the same day-ahead schedule. The new policy sizes bids at IDA1 and IDA2 "
                        "using correlated forecasts for the remaining auctions. The same-schedule hindsight case uses "
                        "realized prices and volume and ends the day without imbalance.")
+        elif result.get("test") == "calibration":
+            st.caption(f"The same price models and bidding rules run both ways. Recent calibration uses the last "
+                       f"{result['calibration_window_days']} days and checks each auction’s publication time.")
+            scores = pd.DataFrame([
+                {"Auction": market, "Calibration": label, **metrics}
+                for market, methods in result["forecast_scores"].items() for label, metrics in methods.items()
+            ])
+            columns = ["Auction", "Calibration", "q10_q90_coverage", "q10_q90_mean_width_eur_mwh",
+                       "median_mae_eur_mwh", "pinball_eur_mwh"]
+            st.dataframe(scores[columns], hide_index=True, width="stretch", column_config={
+                "q10_q90_coverage": st.column_config.NumberColumn("80% interval coverage", format="percent"),
+                "q10_q90_mean_width_eur_mwh": st.column_config.NumberColumn("Mean interval width (€/MWh)", format="%.2f"),
+                "median_mae_eur_mwh": st.column_config.NumberColumn("Median forecast MAE (€/MWh)", format="%.2f"),
+                "pinball_eur_mwh": st.column_config.NumberColumn("Quantile loss (€/MWh)", format="%.2f"),
+            })
         elif result.get("test") == "quotes":
             st.caption("Both policies start with the same day-ahead schedule. The new policy sets buy and sell limits "
                        "from the forecast range. Actual fills depend on the market outcome.")

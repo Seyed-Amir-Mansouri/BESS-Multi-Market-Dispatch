@@ -10,11 +10,15 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 
-from .auction_stack import AUCTIONS, STACK_LABELS, auction_oracle, fit_auction, replay_auction_day, solve_auction_plan
+from .auction_calibration import MINIMUM_DAYS, MINIMUM_WIDTH_EUR_MWH, RECENT_WEIGHT, WINDOW_DAYS
+from .auction_stack import (
+    AUCTIONS, STACK_LABELS, auction_oracle, fit_auction, make_auction_stages, prepare_auction_forecast,
+    recalibrate_auction, replay_auction_day, solve_auction_plan,
+)
 from .auction_curves import executable_volume_caps
 from .day_ahead_study import BASELINE as BASELINE_LABEL, REFERENCE, summarize
 from .dispatch import Battery, TradingCosts, make_solver
-from .forecast import FUNDAMENTALS, feature_frame
+from .forecast import FUNDAMENTALS, QUANTILES, feature_frame
 from .gap_study import FIXED as FIXED_DAY_AHEAD_ORACLE
 from .ida1 import AuctionAssumptions, BASELINE as DAY_AHEAD_STAGE, scheduled_dispatch
 from .intraday_lookahead import (
@@ -28,6 +32,15 @@ COORDINATED = "Plan for later auctions"
 QUANTILE_QUOTES = "Limits from the forecast range"
 RECOURSE = "Plan bids for the next auction"
 AUCTION_TREE = "Joint auction bid sizing"
+RECENT_CALIBRATION = "Recent price calibration"
+
+
+def forecast_evidence(prepared, market, method):
+    _, test, estimates, _, _ = prepared
+    fields = ["date", "delivery_utc", "gate", "ida_issued_at", "ida_status", "da_known", "ida_price"]
+    rows = test[fields].reset_index(drop=True)
+    values = pd.DataFrame(estimates, columns=[f"q{q * 100:02.0f}_eur_mwh" for q in QUANTILES])
+    return rows.join(values).assign(market=market, calibration=method)
 
 
 def forward_inputs(auctions, esios, gas, settings, battery, assumptions):
@@ -101,27 +114,46 @@ def run(args):
         print("Fitting auction forecasts as of each decision gate", flush=True)
         stages, horizons = forecast_horizons(*inputs, archive, settings, length=3, paths=TREE_PATHS)
         print(f"Replaying joint auction bid sizing from {first} to {last}", flush=True)
+    elif args.test == "calibration":
+        scores, stages, calibrated_stages = {}, {}, {}
+        forecast_rows = []
+        for market in AUCTIONS:
+            fixed = prepare_auction_forecast(*inputs, market, archive, settings)
+            recent = recalibrate_auction(fixed, market, settings["train_end"])
+            scores[market] = {"Fixed calibration": fixed[-1], "Recent calibration": recent[-1]}
+            stages[market] = make_auction_stages(fixed, settings["scenarios"])
+            calibrated_stages[market] = make_auction_stages(recent, settings["scenarios"])
+            forecast_rows.extend((forecast_evidence(fixed, market, "Fixed calibration"),
+                                  forecast_evidence(recent, market, "Recent calibration")))
+            print(f"Prepared calibration comparison for {market}", flush=True)
     else:
         stages = {market: fit_auction(*inputs, market, archive, settings)[0] for market in AUCTIONS}
-    if args.test == "curve":
-        stages, price_band = executable_volume_caps(stages, args.curve_data, assumptions.opposing_volume_share)
-    stress = stressed_liquidity or args.test == "curve"
+    curve_data = getattr(args, "curve_data", None)
+    if args.test == "curve" and curve_data is None:
+        curve_data = Path("data/fresh/auction_curves.csv")
+    if curve_data is not None:
+        stages, price_band = executable_volume_caps(stages, curve_data, assumptions.opposing_volume_share)
+        if args.test == "calibration":
+            calibrated_stages, _ = executable_volume_caps(calibrated_stages, curve_data, assumptions.opposing_volume_share)
+    stress = stressed_liquidity or curve_data is not None
     volume, margin = 2.0, 10.0
     base_tolerance = metadata["max_terminal_error_mwh"]
     tolerance = args.terminal_error if args.test in ("inventory", "curve") else base_tolerance
     quote_quantile = 0.75 if args.test == "quotes" else None
     forecasts = forward_inputs(*inputs, settings, battery, assumptions) if args.test == "lookahead" else None
     label = {"lookahead": COORDINATED, "quotes": QUANTILE_QUOTES, "recourse": RECOURSE, "tree": AUCTION_TREE,
+             "calibration": RECENT_CALIBRATION,
              "curve": f"{tolerance:g} MWh charge tolerance",
              "inventory": f"{tolerance:g} MWh charge tolerance"}[args.test]
 
     daily = []
+    same_schedule_benchmark = args.test in ("tree", "calibration")
     for day_count, (day, group) in enumerate(baseline.groupby("date", sort=True), start=1):
         rows = group[["delivery_utc", "duration_minutes", "price_eur_mwh", "imbalance_up", "imbalance_down",
                       "imported_mwh", "exported_mwh"]].reset_index(drop=True)
         current_net = originals.at[day, "profit"]
         current_imbalance = originals.at[day, "imbalance"]
-        if stress:
+        if stress or args.test == "calibration":
             *_, current = replay_auction_day(rows, stages, day, battery, costs, assumptions, solver,
                                              metadata["risk_weight"], base_tolerance)
             current_net, current_imbalance = current["net_eur"].sum(), current["deviation_mwh"].abs().sum()
@@ -149,7 +181,8 @@ def run(args):
             order_policy = partial(tree_orders, day=day, horizons=horizons, battery=battery, costs=costs,
                                    assumptions=assumptions, solver=solver, risk_weight=metadata["risk_weight"],
                                    terminal_tolerance=tolerance)
-        da, _, _, final = replay_auction_day(rows, stages, day, battery, costs, assumptions, solver,
+        candidate_stages = calibrated_stages if args.test == "calibration" else stages
+        da, _, _, final = replay_auction_day(rows, candidate_stages, day, battery, costs, assumptions, solver,
                                             metadata["risk_weight"], tolerance, acceptance_quantile=quote_quantile,
                                             order_policy=order_policy)
         window = group["window"].iat[0]
@@ -157,7 +190,7 @@ def run(args):
                  (label, final["net_eur"].sum(), da["net_eur"].sum(), final["deviation_mwh"].abs().sum())]
         if not stress:
             cases.append((REFERENCE, benchmark.at[day, "all_auctions_eur"], benchmark.at[day, "day_ahead_eur"], 0.0))
-        if args.test == "tree":
+        if same_schedule_benchmark:
             initial = rows["exported_mwh"].to_numpy() - rows["imported_mwh"].to_numpy()
             perfect = auction_oracle(rows["price_eur_mwh"].to_numpy(), pd.DatetimeIndex(rows["delivery_utc"]),
                                      stages, day, battery, costs, assumptions, solver,
@@ -175,21 +208,26 @@ def run(args):
     report = {**settings, "solver": solver[0], "summary": summary, "input_forecast": chosen, "test": args.test,
               "base_terminal_error_mwh": base_tolerance, "volume_share": assumptions.opposing_volume_share,
               "stressed_liquidity": stressed_liquidity}
+    if curve_data is not None:
+        report["price_band_eur_mwh"] = price_band
     if args.test == "lookahead":
         report.update(planned_max_volume_mwh_per_auction=volume, planning_margin_eur_mwh=margin)
     elif args.test == "quotes":
         report["acceptance_quantile"] = quote_quantile
     elif args.test in ("inventory", "curve"):
         report["max_terminal_error_mwh"] = tolerance
-        if args.test == "curve":
-            report["price_band_eur_mwh"] = price_band
     elif args.test == "recourse":
         report.update(planning_paths=PLANNING_PATHS, minimum_expected_gain_eur=MIN_EXPECTED_GAIN_EUR)
     elif args.test == "tree":
         report.update(planning_paths=TREE_PATHS, planned_at=["IDA1", "IDA2"], risk_weight=metadata["risk_weight"])
-        for window, entries in summary.items():
+    elif args.test == "calibration":
+        report.update(forecast_scores=scores, calibration_window_days=WINDOW_DAYS, minimum_days=MINIMUM_DAYS,
+                      recent_weight=RECENT_WEIGHT, minimum_width_eur_mwh=MINIMUM_WIDTH_EUR_MWH)
+        atomic_write(args.output / "price_forecasts.csv", pd.concat(forecast_rows).to_csv(index=False).encode("utf-8"))
+    if same_schedule_benchmark:
+        for entries in summary.values():
             reference = entries[FIXED_DAY_AHEAD_ORACLE]["profit_eur"]
-            for key in (BASELINE_LABEL, AUCTION_TREE):
+            for key in (BASELINE_LABEL, label):
                 profit = entries[key]["profit_eur"]
                 entries[key]["fixed_schedule_oracle_gap_eur"] = reference - profit
                 entries[key]["fixed_schedule_oracle_capture"] = profit / reference if reference > 0 else None
@@ -209,9 +247,9 @@ def main():
     parser.add_argument("--start")
     parser.add_argument("--end")
     parser.add_argument("--solver", default="auto", choices=("auto", "highs", "gurobi"))
-    parser.add_argument("--test", choices=("lookahead", "quotes", "inventory", "recourse", "tree", "curve"),
+    parser.add_argument("--test", choices=("lookahead", "quotes", "inventory", "recourse", "tree", "calibration", "curve"),
                         default="lookahead")
-    parser.add_argument("--curve-data", type=Path, default=Path("data/fresh/auction_curves.csv"))
+    parser.add_argument("--curve-data", type=Path, help="Apply the same observed order-curve volume caps to both policies")
     parser.add_argument("--terminal-error", type=float, default=4.0, help="MWh from the target for the inventory test")
     parser.add_argument("--volume-share", type=float, help="Apply a different liquidity assumption to both policies")
     args = parser.parse_args()
