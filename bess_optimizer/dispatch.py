@@ -107,6 +107,8 @@ def solve_dispatch(
     solver,
     risk_weight: float = 0.0,
     tail_probability: float = 0.10,
+    *,
+    max_discharge_mwh: float | None = None,
 ) -> Dispatch:
     prices = np.atleast_2d(np.asarray(scenarios, dtype=float))
     hours = np.asarray(hours, dtype=float)
@@ -115,6 +117,10 @@ def solve_dispatch(
             or not 0 <= risk_weight <= 1 or not 0 < tail_probability < 1):
         raise ValueError("Invalid scenario prices, interval durations, or risk settings")
     model = battery_model(hours, battery)
+    if max_discharge_mwh is not None:
+        if not isfinite(max_discharge_mwh) or max_discharge_mwh < 0:
+            raise ValueError("Maximum discharge energy must be finite and nonnegative")
+        model.discharge_budget = pyo.Constraint(expr=sum(model.discharge.values()) <= max_discharge_mwh)
     sell_cost = costs.export_eur_mwh + costs.wear_eur_mwh_discharged
 
     def profit(m, path):

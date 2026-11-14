@@ -33,3 +33,14 @@ class DispatchTest(unittest.TestCase):
         defensive = solve_dispatch(prices, np.ones(2), Battery(), costs, self.solver, risk_weight=1)
         self.assertGreater(risk_neutral.exported_mwh.sum(), 1)
         np.testing.assert_allclose(defensive.exported_mwh, 0, atol=1e-8)
+
+    def test_hindsight_dispatch_respects_energy_budget(self):
+        battery = Battery()
+        costs = TradingCosts()
+        prices = np.array([10., 240., 10., 240.])
+        hours = np.ones(len(prices))
+        full = solve_dispatch(prices, hours, battery, costs, self.solver)
+        matched = solve_dispatch(prices, hours, battery, costs, self.solver, max_discharge_mwh=4)
+        self.assertAlmostEqual(matched.exported_mwh.sum(), 4)
+        self.assertAlmostEqual(matched.soc_mwh[-1], battery.initial_soc_mwh)
+        self.assertLess(matched.settle(prices, costs).sum(), full.settle(prices, costs).sum())
