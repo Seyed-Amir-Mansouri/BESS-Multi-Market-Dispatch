@@ -71,3 +71,9 @@ class IntradayReplayTest(unittest.TestCase):
 
         np.testing.assert_allclose(bids([0., 0.]), [-1., 1.])
         np.testing.assert_allclose(bids([120., 120.]), [0., 0.])
+
+        economics = estimate_bid_economics(np.zeros(2), quantiles, paths, volumes, [0., 0.],
+                                           battery, costs, assumptions)
+        offered, _ = make_bids(baseline, hours, quantiles, battery, costs, assumptions, self.solver,
+                               economics, max_terminal_error_mwh=0.3)
+        np.testing.assert_allclose(offered, [-0.3, 0.3])

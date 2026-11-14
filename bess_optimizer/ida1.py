@@ -115,7 +115,8 @@ def estimate_bid_economics(da_prices, quantiles, price_paths, volume, recovery_p
                         buys, sells, price_paths, deficit, surplus)
 
 
-def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, economics=None, risk_weight=0.0):
+def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, economics=None, risk_weight=0.0,
+              max_terminal_error_mwh=None):
     """Choose incremental positions using the forecast, with feasible power and SOC under any fills."""
     hours = np.asarray(hours, dtype=float)
     base_net = baseline.exported_mwh - baseline.imported_mwh
@@ -153,6 +154,11 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
 
     model.upper_soc = pyo.Constraint(model.period, rule=lambda m, t: worst_case(m, t, True))
     model.lower_soc = pyo.Constraint(model.period, rule=lambda m, t: worst_case(m, t, False))
+    if max_terminal_error_mwh is not None:
+        last = len(hours) - 1
+        # Satisfy the terminal tolerance even if every buy or every sell clears independently.
+        model.soc_low[last].setlb(max(0, battery.initial_soc_mwh - max_terminal_error_mwh))
+        model.soc_high[last].setub(min(battery.usable_mwh, battery.initial_soc_mwh + max_terminal_error_mwh))
     model.buy_power = pyo.Constraint(
         model.period, rule=lambda m, t: m.buy[t] <= max(0, base_net[t] + battery.import_mw * hours[t])
     )

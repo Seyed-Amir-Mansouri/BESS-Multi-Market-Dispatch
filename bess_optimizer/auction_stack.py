@@ -81,7 +81,8 @@ def fit_auction(auctions, esios, gas, market, archive, settings):
     return days, metrics
 
 
-def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, solver, risk_weight, prior_issue):
+def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, solver, risk_weight, prior_issue,
+                max_terminal_error_mwh=None):
     rows, estimate, inputs = stage
     positions = timeline.get_indexer(rows.index)
     if (positions < 0).any():
@@ -108,7 +109,7 @@ def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, 
         economics = estimate_bid_economics(rows["da_price"].to_numpy(), full_estimate, full_paths,
                                           full_volume, premium, battery, costs, assumptions)
         offered, limits = make_bids(current, hours, full_estimate, battery, costs, assumptions, solver,
-                                    economics, risk_weight)
+                                    economics, risk_weight, max_terminal_error_mwh)
         reason = "Bids submitted" if np.any(offered) else "No bids selected"
     fills = np.zeros(len(timeline))
     fills[positions] = clear_bids(offered[positions], limits[positions], prices[positions],
@@ -236,6 +237,7 @@ def run(args):
             stage = stages[market][day]
             fills, trade, new_entries, issue = bid_at_gate(
                 market, stage, timeline, schedule, battery, costs, assumptions, solver, args.risk_weight, issue,
+                args.max_terminal_error_mwh,
             )
             schedule += fills
             cash += trade
@@ -249,7 +251,8 @@ def run(args):
                 "forecast_mode": "Intraday spreads, fixed calibration", "forecast_scores": scores,
                 "auction_stack": {"strategies": [*reversed(STACK_LABELS), BASELINE], "risk_weight": args.risk_weight,
                                   "assumptions": asdict(assumptions), "day_ahead_oracle_eur": oracle_eur,
-                                  "auction_oracle_eur": auction_oracle_eur}}
+                                  "auction_oracle_eur": auction_oracle_eur,
+                                  "max_terminal_error_mwh": args.max_terminal_error_mwh}}
     atomic_write(args.output / "dispatch.csv", output.to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "run.json", json.dumps(metadata, indent=2).encode("utf-8"))
     print(output.groupby("strategy")["net_eur"].sum().round(2).to_string())
@@ -269,9 +272,15 @@ def main():
     parser.add_argument("--volume-share", type=float, default=0.01, help="Maximum share of opposite cleared volume")
     parser.add_argument("--marginal-fill", type=float, default=0.50, help="Fill fraction at the exact bid limit")
     parser.add_argument("--final-import-fee", type=float, default=0.04070, help="Fee per MWh of final scheduled imports")
+    parser.add_argument("--max-terminal-error-mwh", type=float,
+                        help="Limit end-of-day scheduled SOC deviation under any combination of auction fills")
     args = parser.parse_args()
     if args.output.resolve() == args.baseline.resolve() or not 0 <= args.risk_weight <= 1:
         parser.error("Use a distinct result directory and a risk weight in [0, 1]")
+    if args.max_terminal_error_mwh is not None and (
+        not np.isfinite(args.max_terminal_error_mwh) or args.max_terminal_error_mwh < 0
+    ):
+        parser.error("Terminal inventory tolerance must be finite and nonnegative")
     run(args)
 
 
