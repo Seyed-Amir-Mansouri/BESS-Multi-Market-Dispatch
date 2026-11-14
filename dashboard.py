@@ -11,6 +11,7 @@ import streamlit as st
 from bess_optimizer.auction_stack import STACK_LABELS
 from bess_optimizer.continuous import CONTINUOUS
 from bess_optimizer.day_ahead_study import BASELINE as DAY_AHEAD_CURRENT, REFERENCE as DAY_AHEAD_PERFECT
+from bess_optimizer.gap_study import COORDINATED as COORDINATED_ORACLE, CURRENT as GAP_CURRENT, IDEAL as GAP_IDEAL
 from bess_optimizer.ida1 import BASELINE, RECOVERY, REPLAY
 from bess_optimizer.market import MADRID
 
@@ -411,12 +412,93 @@ def stack_study() -> None:
     chart(figure, y="Daily change vs current forecast (€)", height=280)
 
 
+def profit_gap() -> None:
+    path = ROOT / "runs" / "auction_gap_november" / "gap.json"
+    if path.exists():
+        report = json.loads(path.read_text(encoding="utf-8"))
+        values = pd.DataFrame.from_dict(report["summary"], orient="index")
+        current = values.at[GAP_CURRENT, "profit_eur"]
+        tight = values.at[COORDINATED_ORACLE, "profit_eur"]
+        ideal = values.at[GAP_IDEAL, "profit_eur"]
+        st.caption(f"{report['test_start']} to {report['test_end']} · All four auctions · Starting forecast: "
+                   f"{report['day_ahead_strategy']}")
+        metrics = st.columns(3)
+        metrics[0].metric("Simulated profit", money(current))
+        metrics[1].metric("Gap to hindsight with battery limits", money(tight - current))
+        metrics[2].metric("Extra gap from looser inventory rules", money(ideal - tight))
+        st.dataframe(values, width="stretch", column_config={
+            "profit_eur": st.column_config.NumberColumn("Net profit", format="€%.2f"),
+            "change_eur": st.column_config.NumberColumn("Change vs current trading policy", format="€%.2f"),
+        })
+        st.caption("The tests that supply true prices keep the current bidding rules. Planning together in hindsight "
+                   "also knows which volumes are available and can choose all trades jointly. These are separate tests.")
+    else:
+        st.info("Run the auction gap study to see the effect of price information and coordinated planning.")
+
+    paths = list((ROOT / "runs").glob("*/coordination.json"))
+    if paths:
+        st.subheader("Trading changes tested with forecasts")
+        reports = {path: json.loads(path.read_text(encoding="utf-8")) for path in paths}
+        paths = sorted(reports, key=lambda item: (reports[item]["test_end"], item.name), reverse=True)
+
+        def label(item):
+            entry = reports[item]
+            name = {"quotes": "Price limits", "inventory": "Charge tolerance"}.get(entry.get("test"), "Plan for later auctions")
+            if entry.get("test") == "inventory":
+                name = f"{entry['max_terminal_error_mwh']:g} MWh charge tolerance"
+            if entry.get("stressed_liquidity"):
+                name += f" · {entry['volume_share']:.2%} volume cap"
+            return f"{name} · {entry['test_start']} to {entry['test_end']}"
+
+        selected = st.selectbox("Trading test", paths, format_func=label)
+        result = reports[selected]
+        if result.get("stressed_liquidity"):
+            st.caption(f"Both policies use a fill cap of {result['volume_share']:.2%} of the opposite side’s cleared volume.")
+        if result.get("test") == "inventory":
+            st.caption(f"The test raises the maximum end-of-day charge difference from "
+                       f"{result.get('base_terminal_error_mwh', 2):g} to "
+                       f"{result['max_terminal_error_mwh']:g} MWh. This allows larger trades and can increase the cost of restoring charge.")
+        elif result.get("test") == "quotes":
+            st.caption("Both policies start with the same day-ahead schedule. The new policy sets buy and sell limits "
+                       "from the forecast range. Actual fills depend on the market outcome.")
+        else:
+            st.caption("Both policies start from the same price forecast and use the same intraday bidding rules. "
+                       "The test changes how the day-ahead schedule plans for later trades.")
+        for window, data in result["summary"].items():
+            st.caption(window)
+            summary = pd.DataFrame.from_dict(data, orient="index")
+            columns = ["profit_eur", "gain_eur", "worst_10pct_eur"]
+            if "imbalance_mwh" in summary:
+                columns.append("imbalance_mwh")
+            st.dataframe(summary[columns], width="stretch", column_config={
+                "profit_eur": st.column_config.NumberColumn("Net profit", format="€%.2f"),
+                "gain_eur": st.column_config.NumberColumn("Change vs current schedule", format="€%.2f"),
+                "worst_10pct_eur": st.column_config.NumberColumn("Average on worst 10% of days", format="€%.2f"),
+                "imbalance_mwh": st.column_config.NumberColumn("Total imbalance (MWh)", format="%.2f"),
+            })
+        if result.get("test") == "inventory":
+            daily = pd.read_csv(selected.with_name("daily.csv"))
+            if "imbalance_mwh" in daily:
+                extra_cost = st.slider("Extra cost to restore charge (€/MWh)", 0, 100, 0, step=5,
+                                       key="gap_extra_recovery_cost")
+                simulated = daily.loc[~daily["strategy"].eq(DAY_AHEAD_PERFECT)].copy()
+                simulated["adjusted_eur"] = simulated["net_eur"] - extra_cost * simulated["imbalance_mwh"]
+                adjusted = simulated.groupby("strategy")["adjusted_eur"].agg(["sum", tail_mean])
+                adjusted["gain_eur"] = adjusted["sum"] - adjusted.at[DAY_AHEAD_CURRENT, "sum"]
+                st.caption("This adds the same fee to each policy’s modeled imbalance volume.")
+                st.dataframe(adjusted, width="stretch", column_config={
+                    "sum": st.column_config.NumberColumn("Profit after extra cost", format="€%.2f"),
+                    "tail_mean": st.column_config.NumberColumn("Average on worst 10% of days", format="€%.2f"),
+                    "gain_eur": st.column_config.NumberColumn("Change vs current schedule", format="€%.2f"),
+                })
+
+
 def main() -> None:
     st.set_page_config(page_title="BESS Optimizer | Spain", page_icon="⚡", layout="wide")
     st.title("BESS Optimizer")
     st.caption("Mainland Spain · Auction data and battery dispatch")
-    results_tab, dispatch_tab, markets_tab, balancing_tab, weather_tab, study_tab, settings_tab = st.tabs(
-        ["Performance", "Dispatch", "Auction explorer", "Balancing", "Weather test", "Day-ahead study", "Run details"]
+    results_tab, dispatch_tab, markets_tab, balancing_tab, weather_tab, study_tab, gap_tab, settings_tab = st.tabs(
+        ["Performance", "Dispatch", "Auction explorer", "Balancing", "Weather test", "Day-ahead study", "Profit gap", "Run details"]
     )
     options = sorted((ROOT / "runs").glob("*/run.json"))
     if not options:
@@ -485,6 +567,8 @@ def main() -> None:
     with study_tab:
         stack_study()
         day_ahead_study()
+    with gap_tab:
+        profit_gap()
 
 
 main()

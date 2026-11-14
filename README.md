@@ -100,6 +100,23 @@ The Day-ahead study tab shows the results and allows inspection of the dates wit
 
 Run `python -m bess_optimizer.stack_study --solver highs` to replay the selected forecast and the current forecast with the same three intraday auction policies and a 2 MWh end-of-day scheduled charge tolerance. The August–October development period and the previously examined November 1–12 window appear separately in the Day-ahead study tab. The replay requires published imbalance prices in both directions for every tested interval. November 13–15 had day-ahead prices but lacked these inputs when tested. The report calculates a single all-auction hindsight benchmark per day for both policies, using the same benchmark definition as the sequential replay. It is an idealized reference with simpler inventory constraints.
 
+## Profit gap and coordination tests
+
+Create the November paired comparison with `python -m bess_optimizer.stack_study --test-start 2026-11-01 --output runs/day_ahead_stack_november --solver highs`, then run:
+
+```powershell
+.\.venv\Scripts\python.exe -m bess_optimizer.gap_study --solver highs
+.\.venv\Scripts\python.exe -m bess_optimizer.coordination_study --solver highs
+.\.venv\Scripts\python.exe -m bess_optimizer.coordination_study --test quotes --output runs/auction_quotes_november --solver highs
+.\.venv\Scripts\python.exe -m bess_optimizer.coordination_study --test inventory --terminal-error 4 --output runs/auction_inventory4_november --solver highs
+```
+
+The Profit gap tab compares distinct hindsight tests. Supplying the true price at each gate keeps the existing risk rules, liquidity estimates, and simulated execution. The coordinated hindsight reference also knows realized market volumes and can plan orders together. It enforces battery limits after each stage, a balanced day-ahead schedule, the same interim terminal charge tolerance, and exact final charge. It assumes selected volumes clear and has no imbalance trades. The remaining difference from the original reference reflects its looser inventory constraints. These figures are diagnostic and should not be added together as potential gains.
+
+The forward-planning test predicts later auction spreads before day-ahead using demand, renewable and calendar features. It uses earlier auction liquidity to cap possible future purchases and sales, assumes at most 2 MWh of gross trades per later auction, and charges a €10/MWh planning margin. Only the resulting day-ahead schedule enters the historical replay. The later bids still follow the existing sequential policy. The price limit test leaves the day-ahead schedule intact and uses the 75th price percentile for buys and the 25th percentile for sells. The charge tolerance test changes the maximum scheduled end-of-day SOC error. Its results compare profit, downside, and simulated imbalance volume to the existing 2 MWh policy. Results from these research tests do not change the default trading policy.
+
+In the charge tolerance test, add `--volume-share 0.005` to run both policies with half the default share of market liquidity. Save it to a separate output folder. The Profit gap tab also lets you add an assumed cost per MWh of imbalance to each policy and compare net profit and downside again.
+
 ## Continuous market recovery
 
 Download `trades_202608.zip` from the OMIE transaction archive and save it under `data/raw/continuous/`. Run `python -m bess_optimizer.continuous --solver highs`. The replay covers only delivery dates included in the archive and compares each against the corresponding auction-only result. It places short-lived limit orders for the final four quarter-hours using the known auction position, day-ahead price and physical battery headroom. Only timestamped trades in the order window, with both parties in the Spanish bidding zone and a price beyond the execution buffer, can contribute to a simulated fill. The fill cap is 1% of qualifying volume and settlement uses the order's own limit. Orders were simulated from 17:00 to 17:55 Madrid time across the four contracts, away from either gate regime. [OMIE transaction archive](https://www.omie.es/en/file-access-list?dir=Transacciones+realizadas+en+el+mercado+intradiario+continuo&parents=%2FMercado+Intradiario+Continuo%2F2.+Programas&realdir=trades)
