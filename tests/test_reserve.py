@@ -56,10 +56,11 @@ class ReservePlanTest(unittest.TestCase):
                              "imbalance_down": [1000., 50., 50.]})
         battery = Battery(charge_efficiency=1, discharge_efficiency=1)
         reserve = ReserveCommitment(np.array([4., 0., 0.]), np.zeros(3), 1, 2.)
-        cost, volume, cases = burst_recovery_cost(rows, reserve, battery, TradingCosts(import_eur_mwh=2.), self.solver, 2)
-        self.assertAlmostEqual(cost, 52.)
-        self.assertAlmostEqual(volume, 1.)
-        self.assertEqual(cases, 1)
+        stress = burst_recovery_cost(rows, reserve, battery, TradingCosts(import_eur_mwh=2.), self.solver, 2)
+        self.assertAlmostEqual(stress.worst_recovery_eur, 52.)
+        self.assertAlmostEqual(stress.max_recovery_mwh, 1.)
+        self.assertEqual(stress.activation_cases, 1)
+        self.assertAlmostEqual(stress.worst_additional_cost_eur, 57.)
 
     def test_reserve_survives_later_orders_with_independent_partial_fills(self):
         battery = Battery(import_mw=8, export_mw=8, usable_mwh=4, initial_soc_mwh=2)

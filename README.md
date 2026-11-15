@@ -173,10 +173,12 @@ Use `--max-up-mw` and `--max-down-mw` for the qualified power at the site. The r
 
 ```powershell
 .\.venv\Scripts\python.exe -m bess_optimizer.reserve --solver highs --recovery-quarters 5 --output runs/reserve_recovery_november
-.\.venv\Scripts\python.exe -m bess_optimizer.reserve_replay --solver highs
+.\.venv\Scripts\python.exe -m bess_optimizer.reserve_replay --solver highs --market-prices runs/balancing_november/intervals.csv
 ```
 
 This test treats every modeled reserve offer as an award. It compares energy profit on the same dates with and without reserve protection at IDA2 and IDA3. When sizing an energy order, the optimizer preserves awarded power and charge even with partial fills and one full activation burst. The final 75 minutes stay free of reserve so the battery can restore charge. The replay prices the extra recovery energy at historical imbalance rates and applies metered charges and wear. Capacity and activation payments require separate unit records. The same reserve constraints are available to continuous order sizing. The November replay uses auctions because the local November inputs lack complete continuous trade records. [Reserve and imbalance settlement rules](https://www.boe.es/eli/es/res/2026/07/30/(4))
+
+With `--market-prices`, the report also values full modeled reserve awards at the public up and down capacity prices. It tests the most costly modeled activation on each matched day and assumes zero activation payment. The break-even receipts include lost energy trading profit and the increase in metered expenses and imbalance cash cost relative to the protected schedule's dispatch with no activation. The report lists excluded dates when public reserve prices are incomplete. The comparison is conditional on modeled awards and carries no unit settlement evidence. `energy_only_control.csv` stores the interval-level control used in the replay.
 
 ## Commercial validation
 
@@ -215,3 +217,18 @@ For one asset and settlement revision, normalize the final schedule, meter readi
 ```
 
 Use the imbalance prices from the same settlement revision and saved settings with the applicable rates. The comparison applies the optimizer's settlement calculation to the actual meter and schedule, flags cash differences by charge type, and reports the deviation volume difference separately. The summary shows signed differences, total absolute errors and gaps in the input period. A discrepancy can reflect a different billing basis, a portfolio adjustment or a rate mismatch. Confirm the cause against the original statement.
+
+### Verify actual aFRR payments and compare profit
+
+Use the same single-asset statement and add `settled_reserve_up_mw,settled_reserve_down_mw,settled_activation_up_mwh,settled_activation_down_mwh,energy_market_eur,imbalance_adjustment_mwh,reserve_eur,activation_eur,afrr_penalties_eur`. Use nonnegative quantities for each direction, signed settlement cash and positive penalty debits. Enter reserve and activation cash before the separately recorded penalties. `energy_market_eur` is the energy trading cash after trading fees. `imbalance_adjustment_mwh` is the signed balancing adjustment used in the operator's imbalance reference, positive for an upward adjustment. `scheduled_mwh` is the energy-market schedule before that adjustment. The audit uses actual penalty line items and estimates wear from metered export.
+
+In the same pricing CSV, add `reserve_up_eur_mw,reserve_down_eur_mw,activation_up_eur_mwh,activation_down_eur_mwh` with the applicable capacity price for the interval and the unit's effective directional activation rates. Use the same settlement revision as the volume and cash fields. The calculation takes reserve capacity payments as MW times the applicable €/MW, and activation cash as up MWh times its price less down MWh times its price. The balancing adjustment affects metered deviation. The scheduled import fee continues to use the energy-market schedule. [Official aFRR capacity and activation settlement formulas](https://www.boe.es/eli/es/res/2026/07/30/(4))
+
+```powershell
+.\.venv\Scripts\python.exe -m bess_optimizer.reconcile_settlement --afrr `
+  --statement data/operator_afrr_statement.csv --prices data/operator_afrr_rates.csv `
+  --settings runs/auction_stack_november_inventory_cap/run.json `
+  --counterfactual runs/reserve_replay_november/energy_only_control.csv --output runs/afrr_settlement_audit
+```
+
+Supply `--counterfactual` only when its asset, market dates and modeled cost settings match the statement. The audit compares complete Madrid delivery days and reports unmatched days separately. It uses the observed cash, adjusted imbalance and modeled wear to show actual profit relative to the energy-only control and calculate the balancing payments needed to break even. The marginal public aFRR activation series is a system statistic. The weighted rates in the audit must apply to the provider and period being reconciled. [Red Eléctrica service settlement guide](https://api.esios.ree.es/documents/2399/download?locale=en)

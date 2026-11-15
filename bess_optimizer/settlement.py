@@ -11,8 +11,8 @@ def metered_charges(imported_mwh, exported_mwh, costs):
 
 
 def energy_settlement(imported_mwh, exported_mwh, scheduled_mwh, imbalance_up, imbalance_down,
-                      costs, final_import_fee_eur_mwh):
-    deviation = exported_mwh - imported_mwh - scheduled_mwh
+                      costs, final_import_fee_eur_mwh, *, imbalance_adjustment_mwh=0):
+    deviation = exported_mwh - imported_mwh - scheduled_mwh - imbalance_adjustment_mwh
     deviation[np.abs(deviation) < 1e-8] = 0
     price = np.where(deviation > 0, imbalance_up, imbalance_down)
     if not np.isfinite(price[deviation != 0]).all():

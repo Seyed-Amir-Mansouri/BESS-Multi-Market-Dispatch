@@ -2,6 +2,7 @@
 
 import argparse
 import json
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -16,12 +17,29 @@ from .reserve_commitment import ReserveCommitment
 from .settlement import energy_settlement
 
 
+@dataclass(frozen=True)
+class RecoveryStress:
+    worst_recovery_eur: float
+    max_recovery_mwh: float
+    activation_cases: int
+    worst_additional_cost_eur: float
+
+
 def burst_recovery_cost(rows, commitment, battery, costs, solver, recovery_start):
-    """Stress every activation start. Only charge restoration is priced at imbalance rates."""
+    """Price each burst's recovery and compare metered expenses with nominal dispatch."""
     schedule = rows["scheduled_mwh"].to_numpy()
     prices = [rows[name].to_numpy() for name in ("imbalance_up", "imbalance_down")]
     hours = np.full(len(schedule), QUARTER_HOURS)
-    worst, largest_recovery, scenarios = None, 0., 0
+
+    def cash(physical, reference):
+        return energy_settlement(physical.imported_mwh, physical.exported_mwh, reference, *prices, costs, 0)
+
+    def metered_cost(imports, exports):
+        return costs.marginal_import_eur_mwh * imports.sum() + costs.marginal_export_eur_mwh * exports.sum()
+
+    nominal = dispatch_after_fills(schedule, hours, battery, solver, recovery_start)
+    nominal_net = cash(nominal, schedule)["imbalance_eur"].sum() - metered_cost(nominal.imported_mwh, nominal.exported_mwh)
+    worst, largest_recovery, scenarios, worst_additional = 0., 0., 0, 0.
     for direction, reserve in ((1, commitment.up_mw), (-1, commitment.down_mw)):
         for first in range(recovery_start):
             stop = min(first + commitment.duration_periods, recovery_start)
@@ -31,15 +49,35 @@ def burst_recovery_cost(rows, commitment, battery, costs, solver, recovery_start
             activated[first:stop] += direction * QUARTER_HOURS * reserve[first:stop]
             physical = dispatch_after_fills(activated, hours, battery, solver, recovery_start)
             # Activated energy changes the reference position and is kept out of imbalance cash.
-            recovery = energy_settlement(physical.imported_mwh, physical.exported_mwh, activated, *prices, costs, 0)
+            recovery = cash(physical, activated)
             volume = np.abs(recovery["deviation_mwh"]).sum()
-            incremental_costs = (costs.marginal_import_eur_mwh * (physical.imported_mwh - np.maximum(-activated, 0)).sum()
-                                 + costs.marginal_export_eur_mwh * (physical.exported_mwh - np.maximum(activated, 0)).sum())
+            physical_expenses = metered_cost(physical.imported_mwh, physical.exported_mwh)
+            incremental_costs = physical_expenses - metered_cost(np.maximum(-activated, 0), np.maximum(activated, 0))
             recovery_cost = float(-recovery["imbalance_eur"].sum() + incremental_costs)
-            worst = recovery_cost if worst is None else max(worst, recovery_cost)
+            worst = max(worst, recovery_cost)
             largest_recovery = max(largest_recovery, float(volume))
+            stressed_net = recovery["imbalance_eur"].sum() - physical_expenses
+            worst_additional = max(worst_additional, float(nominal_net - stressed_net))
             scenarios += 1
-    return max(0., worst or 0.), largest_recovery, scenarios
+    return RecoveryStress(worst, largest_recovery, scenarios, worst_additional)
+
+
+def capacity_comparison(offers, daily, prices):
+    fields = ["afrr_reserve_up_price", "afrr_reserve_down_price"]
+    public = pd.read_csv(prices, usecols=["delivery_utc", *fields])
+    public["delivery_utc"] = pd.to_datetime(public["delivery_utc"], utc=True, format="mixed")
+    data = offers.merge(public, on="delivery_utc", how="left", validate="one_to_one")
+    receipts = {}
+    for day, rows in data.groupby("date", sort=True):
+        if np.isfinite(rows[fields].to_numpy()).all():
+            receipts[day.date().isoformat()] = float(np.sum(rows[fields].to_numpy() * rows[["reserve_up_mw", "reserve_down_mw"]].to_numpy()))
+    matched = daily.loc[daily["date"].isin(receipts)]
+    threshold = matched["control_energy_eur"] - matched["energy_eur"] + matched["worst_additional_cost_eur"]
+    paid = sum(receipts.values())
+    return {"matched_days": len(matched), "excluded_days": daily.loc[~daily["date"].isin(receipts), "date"].tolist(),
+            "all_awards_capacity_eur": paid if receipts else None,
+            "required_capacity_eur_under_stress": float(threshold.sum()) if receipts else None,
+            "modeled_margin_eur_under_stress": paid - float(threshold.sum()) if receipts else None}
 
 
 def run(args):
@@ -67,7 +105,7 @@ def run(args):
     names = ["delivery_utc", "duration_minutes", "price_eur_mwh", "imbalance_up", "imbalance_down", "imported_mwh", "exported_mwh"]
     baseline = dispatch.loc[dispatch["strategy"].eq(BASELINE)].sort_values("delivery_utc")
     ida1 = dispatch.loc[dispatch["strategy"].eq(STACK_LABELS[0])].sort_values("delivery_utc")
-    daily = []
+    daily, control_intervals = [], []
     for day, booked in offers.groupby("date", sort=True):
         rows = baseline.loc[baseline["date"].eq(day), names].reset_index(drop=True)
         if not pd.DatetimeIndex(rows["delivery_utc"]).equals(pd.DatetimeIndex(booked["delivery_utc"])):
@@ -100,11 +138,12 @@ def run(args):
         control_safe = safe_schedule(control[-1])
         if not all(safe_schedule(replay) for replay in protected[1:]):
             raise RuntimeError(f"{day:%Y-%m-%d}: a filled order reduced protected reserve feasibility")
-        cost, volume, cases = burst_recovery_cost(protected[-1], award, battery, costs, solver, recovery)
+        stress = burst_recovery_cost(protected[-1], award, battery, costs, solver, recovery)
         daily.append({"date": day.date().isoformat(), "energy_eur": float(protected[-1]["net_eur"].sum()),
                       "control_energy_eur": float(control[-1]["net_eur"].sum()), "control_can_deliver": control_safe,
-                      "worst_recovery_eur": cost, "max_recovery_mwh": volume, "activation_cases": cases})
-        print(f"Replayed {day:%Y-%m-%d} with reserve protection and {cases} activation starts", flush=True)
+                      **vars(stress)})
+        control_intervals.append(control[-1][["delivery_utc", "net_eur"]])
+        print(f"Replayed {day:%Y-%m-%d} with reserve protection and {stress.activation_cases} activation starts", flush=True)
     if not daily:
         raise ValueError("No matching reserve schedules")
     data = pd.DataFrame(daily)
@@ -114,7 +153,10 @@ def run(args):
               "unprotected_days_at_risk": int((~data["control_can_deliver"]).sum()),
               "worst_recovery_eur": data["worst_recovery_eur"].max(), "largest_recovery_mwh": data["max_recovery_mwh"].max(),
               "activation_cases": int(data["activation_cases"].sum())}
+    if args.market_prices is not None:
+        report["capacity_scenario"] = capacity_comparison(offers, data, args.market_prices)
     atomic_write(args.output / "reserve_replay_daily.csv", data.to_csv(index=False).encode("utf-8"))
+    atomic_write(args.output / "energy_only_control.csv", pd.concat(control_intervals).to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "reserve_replay.json", json.dumps(report, indent=2, allow_nan=False).encode("utf-8"))
     print(json.dumps(report, indent=2))
 
@@ -126,6 +168,7 @@ def main():
                       "esios": "data/fresh/esios_combined.csv", "gas": "data/fresh/mibgas_combined.csv"}.items():
         parser.add_argument(f"--{key}", type=Path, default=Path(path))
     parser.add_argument("--minutes", type=int, choices=(15, 30, 60), default=60)
+    parser.add_argument("--market-prices", type=Path, help="Historical public capacity prices for a full-award sensitivity")
     parser.add_argument("--solver", choices=("auto", "gurobi", "highs"), default="auto")
     run(parser.parse_args())
 

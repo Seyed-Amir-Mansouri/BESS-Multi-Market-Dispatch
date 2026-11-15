@@ -296,6 +296,15 @@ def reserve_trading_replay() -> None:
     })
     chart(px.line(daily, x="date", y=["Energy trades with reserve protection", "Energy trades without reserve protection"]),
           y="Daily energy profit (€)")
+    scenario = report.get("capacity_scenario")
+    if scenario and scenario["matched_days"]:
+        st.subheader("Capacity payment sensitivity")
+        receipts, required, margin = st.columns(3)
+        receipts.metric("If all modeled awards clear", money(scenario["all_awards_capacity_eur"]))
+        required.metric("Capacity receipts needed", money(scenario["required_capacity_eur_under_stress"]))
+        margin.metric("Modeled margin after stress", money(scenario["modeled_margin_eur_under_stress"]))
+        st.caption(f"{scenario['matched_days']} days with complete public reserve prices. The test uses the most costly modeled "
+                   "activation each day and assumes zero activation payment.")
 
 
 def auction_explorer() -> None:
