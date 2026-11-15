@@ -2,8 +2,9 @@ import unittest
 from datetime import UTC, date, datetime
 
 import numpy as np
+import pandas as pd
 
-from bess_optimizer.auction_stack import solve_auction_plan
+from bess_optimizer.auction_stack import score_auction_forecast, solve_auction_plan
 from bess_optimizer.balancing import reserve_headroom
 from bess_optimizer.continuous import execute_order, recovery_windows
 from bess_optimizer.dispatch import Battery, TradingCosts, make_solver, solve_dispatch
@@ -12,6 +13,13 @@ from bess_optimizer.market import Market, continuous_gate
 
 
 class MarketExecutionTest(unittest.TestCase):
+    def test_unavailable_and_cancelled_auctions_have_no_score(self):
+        rows = pd.DataFrame({"da_known": [False, True], "ida_status": ["cleared", "cancelled"],
+                             "ida_price": [12.0, np.nan]})
+        scores = score_auction_forecast(rows, np.full((2, 9), np.nan))
+        self.assertEqual(scores["observations"], 0)
+        self.assertIsNone(scores["median_mae_eur_mwh"])
+
     def test_auction_gates_and_ida3_eligible_periods_on_clock_change(self):
         day = date(2026, 10, 25)
         self.assertEqual(Market.IDA2.intraday_gate(day).isoformat(), "2026-10-24T22:00:00+02:00")

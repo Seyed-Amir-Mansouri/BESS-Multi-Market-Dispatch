@@ -58,7 +58,8 @@ def prepare_auction_forecast(auctions, esios, gas, market, archive, settings, *,
                          scenario_quarters=range(48 if market == Market.IDA3 else 0, 96))
     quantiles = np.full((len(test), len(QUANTILES)), np.nan)
     ready = test["da_known"].to_numpy()
-    quantiles[ready] = model.predict(test.loc[ready], calibration) + test.loc[ready, "da_price"].to_numpy()[:, None]
+    if ready.any():
+        quantiles[ready] = model.predict(test.loc[ready], calibration) + test.loc[ready, "da_price"].to_numpy()[:, None]
     metrics = {**score_auction_forecast(test, quantiles), "training_days": history["training"]["used_days"],
                "calibration_days": history["calibration"]["used_days"], "published_history": history}
     return frame, test, quantiles, model, metrics
@@ -69,7 +70,10 @@ def score_auction_forecast(test, quantiles):
     observed = test.loc[scored, "ida_price"].to_numpy()
     estimates = quantiles[scored]
     error = observed[:, None] - estimates
-    if not error.size or not np.isfinite(error).all():
+    if not error.size:
+        return {"observations": 0, "median_mae_eur_mwh": None, "pinball_eur_mwh": None, "q10_q90_coverage": None,
+                "q10_q90_mean_width_eur_mwh": None, "below_q10": None, "above_q90": None}
+    if not np.isfinite(error).all():
         raise ValueError("Auction forecast evaluation needs finite prices and forecasts for scored intervals")
     return {
         "observations": len(error),
@@ -85,6 +89,8 @@ def score_auction_forecast(test, quantiles):
 def recalibrate_auction(prepared, market, train_end):
     frame, test, fixed, model, metrics = prepared
     ready = test["da_known"].to_numpy()
+    if not ready.any():
+        return frame, test, fixed, model, {**metrics, "updated_days": 0, "fallback_days": 0}
     estimate, updates = rolling_quantiles(model, frame, test.loc[ready], market, train_end=train_end)
     quantiles = fixed.copy()
     quantiles[ready] = estimate + test.loc[ready, "da_price"].to_numpy()[:, None]
