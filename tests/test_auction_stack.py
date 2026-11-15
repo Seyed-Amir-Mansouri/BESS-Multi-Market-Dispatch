@@ -1,14 +1,14 @@
 import unittest
-from datetime import date
+from datetime import UTC, date, datetime
 
 import numpy as np
 
 from bess_optimizer.auction_stack import solve_auction_plan
 from bess_optimizer.balancing import reserve_headroom
-from bess_optimizer.continuous import execute_order
+from bess_optimizer.continuous import execute_order, recovery_windows
 from bess_optimizer.dispatch import Battery, TradingCosts, make_solver, solve_dispatch
 from bess_optimizer.ida1 import AuctionAssumptions, dispatch_after_fills, scheduled_dispatch
-from bess_optimizer.market import Market
+from bess_optimizer.market import Market, continuous_gate
 
 
 class MarketExecutionTest(unittest.TestCase):
@@ -31,6 +31,19 @@ class MarketExecutionTest(unittest.TestCase):
         tape = [(None, 95, 40), (None, 99, 80), (None, 102, 120)]
         self.assertAlmostEqual(execute_order(tape, -2, 100, .01, 2), -0.1)
         self.assertAlmostEqual(execute_order(tape, 1, 100, .01, 2), 0.25)
+
+    def test_continuous_close_and_recovery_windows_apply_both_round_schedules(self):
+        old = Market.DAY_AHEAD.periods(date(2026, 9, 21))
+        new = Market.DAY_AHEAD.periods(date(2026, 9, 23))
+        self.assertEqual(continuous_gate(old[-1]), datetime(2026, 9, 21, 20, 0, tzinfo=UTC))
+        self.assertEqual(continuous_gate(new[-1]), datetime(2026, 9, 23, 20, 45, tzinfo=UTC))
+        for timeline in (old, new, Market.DAY_AHEAD.periods(date(2026, 10, 25))):
+            windows = recovery_windows(timeline, near_gate=True)
+            for delivery, (start, end) in zip(timeline[-4:], windows, strict=True):
+                self.assertLess(start, end)
+                self.assertLessEqual(end, continuous_gate(delivery))
+            for (_, end), (start, _) in zip(windows[:-1], windows[1:], strict=True):
+                self.assertLessEqual(end, start)
 
     def test_reserve_headroom_checks_inventory_and_net_dispatch(self):
         battery = Battery()

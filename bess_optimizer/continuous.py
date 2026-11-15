@@ -13,7 +13,7 @@ import pandas as pd
 from .auction_stack import STACK_LABELS, settle
 from .dispatch import Battery, TradingCosts, make_solver
 from .ida1 import AuctionAssumptions, scheduled_dispatch
-from .market import MADRID
+from .market import MADRID, continuous_gate
 from .omie import atomic_write
 
 CONTINUOUS = "Day-ahead + IDA1 + IDA2 + IDA3 + continuous recovery"
@@ -21,12 +21,19 @@ CONTRACT = re.compile(r"(\d{8} \d{2}:\d{2})-(\d{8} \d{2}:\d{2})")
 SPAIN = "10YES-REE------0"
 
 
-def recovery_windows(timeline):
+def recovery_windows(timeline, *, near_gate=False):
+    if near_gate:
+        windows = []
+        for delivery in reversed(timeline[-4:]):
+            close = pd.Timestamp(continuous_gate(delivery))
+            end = min(close, windows[-1][0]) if windows else close
+            windows.append((end - pd.Timedelta(minutes=10), end))
+        return windows[::-1]
     # Place orders in the afternoon, after IDA3 and before either continuous gate regime.
     return [(t - pd.Timedelta(hours=6), t - pd.Timedelta(minutes=350)) for t in timeline[-4:]]
 
 
-def read_trades(path, timeline_by_day):
+def read_trades(path, timeline_by_day, *, near_gate=False):
     names = {}
     with ZipFile(path) as book:
         for entry in book.namelist():
@@ -42,7 +49,7 @@ def read_trades(path, timeline_by_day):
             expected = {(t.tz_convert(MADRID).strftime("%Y%m%d %H:%M"),
                          (t + pd.Timedelta(minutes=15)).tz_convert(MADRID).strftime("%Y%m%d %H:%M")): t
                         for t in timeline[-4:]}
-            windows = dict(zip(timeline[-4:], recovery_windows(timeline), strict=True))
+            windows = dict(zip(timeline[-4:], recovery_windows(timeline, near_gate=near_gate), strict=True))
             trades = {t: [] for t in windows}
             lines = book.read(names[date_code][1]).decode("latin-1").splitlines()
             if len(lines) < 3 or not lines[2].startswith("Fecha;Contrato;"):
@@ -81,7 +88,7 @@ def execute_order(trades, offer, limit, share, slippage):
     return sign * filled_mw * 0.25
 
 
-def recover(rows, trades, battery, costs, assumptions, solver, limit_buffer, share, slippage):
+def recover(rows, trades, battery, costs, assumptions, solver, limit_buffer, share, slippage, *, near_gate=False):
     schedule = rows["scheduled_mwh"].to_numpy(copy=True)
     da = rows["da_trade_eur"].to_numpy()
     da_net = schedule - sum(rows[f"ida{i}_filled_mwh"].to_numpy() for i in (1, 2, 3))
@@ -94,7 +101,7 @@ def recover(rows, trades, battery, costs, assumptions, solver, limit_buffer, sha
     orders, limits = np.zeros(len(schedule)), np.full(len(schedule), np.nan)
     result_verified = pd.to_datetime(rows["ida3_position_known_at"].iloc[0], utc=True)
     pending = rows[[f"ida{i}_bid_mw" for i in (1, 2, 3)]].ne(0).any().any()
-    windows = recovery_windows(timeline)
+    windows = recovery_windows(timeline, near_gate=near_gate)
     first_period = int(timeline.searchsorted(windows[-1][1]))
     past_correction = rows["deviation_mwh"].iloc[:first_period].ne(0).any()
     for i, (start, _) in zip(range(len(rows) - 4, len(rows)), windows, strict=True):
@@ -139,6 +146,7 @@ def main():
     parser.add_argument("--limit-buffer", type=float, default=20.0)
     parser.add_argument("--share", type=float, default=0.01)
     parser.add_argument("--slippage", type=float, default=2.0)
+    parser.add_argument("--near-gate", action="store_true", help="Replay the last four orders closer to the continuous close")
     parser.add_argument("--solver", default="auto", choices=("auto", "highs", "gurobi"))
     args = parser.parse_args()
     if (args.output.resolve() == args.baseline.resolve() or not 0 < args.share <= 1
@@ -154,9 +162,9 @@ def main():
             .sort_values("delivery_utc").groupby("date")}
     timelines = {day: pd.DatetimeIndex(rows["delivery_utc"]) for day, rows in days.items()}
     results = []
-    for day, trades in read_trades(args.archive, timelines):
+    for day, trades in read_trades(args.archive, timelines, near_gate=args.near_gate):
         results.append(recover(days[day], trades, battery, costs, assumptions, solver,
-                               args.limit_buffer, args.share, args.slippage))
+                               args.limit_buffer, args.share, args.slippage, near_gate=args.near_gate))
     if not results:
         raise ValueError("The transaction archive contains no overlapping auction days")
     recovered = pd.concat(results, ignore_index=True)
@@ -168,7 +176,8 @@ def main():
     settings["auction_stack"].pop("auction_oracle_eur", None)
     settings["continuous_recovery"] = {"archive": args.archive.name, "sha256": hashlib.sha256(args.archive.read_bytes()).hexdigest(),
                                       "volume_share": args.share, "limit_buffer_eur_mwh": args.limit_buffer,
-                                      "price_buffer_eur_mwh": args.slippage, "days": len(results)}
+                                      "price_buffer_eur_mwh": args.slippage, "days": len(results),
+                                      "order_timing": "Near continuous close" if args.near_gate else "Afternoon"}
     atomic_write(args.output / "dispatch.csv", output.to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "run.json", json.dumps(settings, indent=2).encode("utf-8"))
     print(output.groupby("strategy")["net_eur"].sum().round(2).to_string())

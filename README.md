@@ -146,6 +146,8 @@ Download `trades_202608.zip` from the OMIE transaction archive and save it under
 
 Transaction prints establish that a trade occurred and show its time and price. They do not establish order-book queue position, bid–ask depth or whether a new order would have executed. Compare the sensitivity to `--limit-buffer`, `--slippage` and `--share` before relying on a continuous recovery policy. Residual inventory is modeled with ESIOS imbalance settlement even when a continuous order fails. The model needs an approved way to manage residual energy before use in live dispatch. [OMIE market description](https://www.omie.es/es/mercado-de-electricidad)
 
+Use `--near-gate` to replay the final four recovery orders in consecutive ten-minute windows before their continuous close. Each window ends before the next order, so later decisions can incorporate earlier simulated fills. The pre-September 23, 2026 calendar closes the hour’s contracts together. The later calendar closes each quarter-hour contract one hour before delivery. The cutoff represents the normal timetable. A production replay also needs exchange outage and order-receipt records. [2025 CNMC timetable](https://www.boe.es/buscar/doc.php?id=BOE-A-2025-4908) · [2026 CNMC timetable](https://www.boe.es/buscar/doc.php?id=BOE-A-2026-17570) · [OMIE rollout notice](https://www.omie.es/sites/default/files/2026-08/instruccion-4-2026-puesta-en-funcionamiento-de-la-negociacion-del-mercado-intradiario-continuo-en-96-rondas.pdf)
+
 ## Balancing forecasts and physical reserve
 
 ```powershell

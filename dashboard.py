@@ -578,7 +578,9 @@ def main() -> None:
                       "auction_stack_november_lower_liquidity": "All auctions · November with lower modeled liquidity",
                       "auction_stack_development": "All auctions · August–October development",
                       "auction_stack_development_inventory_cap": "All auctions · August–October with 2 MWh inventory tolerance",
-                      "continuous_august": "Continuous recovery · August transaction replay"}
+                      "continuous_august": "Continuous recovery · August transaction replay",
+                      "continuous_recovery_july": "Continuous recovery · July afternoon orders",
+                      "continuous_recovery_july_near_gate": "Continuous recovery · July near market close"}
             indices = {path.parent.name: i for i, path in enumerate(options)}
             preferred = next((indices[key] for key in ("auction_stack_november", "ida1_recovery_november", "ida1")
                               if key in indices), 0)

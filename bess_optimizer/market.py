@@ -8,6 +8,20 @@ MADRID = ZoneInfo("Europe/Madrid")
 IDA_START = date(2024, 6, 14)
 IDA_QUARTER_HOUR = date(2025, 3, 19)
 DA_QUARTER_HOUR = date(2025, 10, 1)
+CONTINUOUS_QUARTER_HOUR_ROUNDS = date(2026, 9, 23)
+
+
+def continuous_gate(delivery: datetime) -> datetime:
+    """Normal close of a mainland Spanish quarter-hour continuous contract."""
+    if delivery.utcoffset() is None:
+        raise ValueError("Continuous delivery must be an offset-aware quarter-hour")
+    day = delivery.astimezone(MADRID).date()
+    delivery_utc = delivery.astimezone(UTC)
+    if delivery_utc.minute % 15 or delivery_utc.second or delivery_utc.microsecond:
+        raise ValueError("Continuous delivery must start on a quarter-hour")
+    round_start = (delivery_utc if day >= CONTINUOUS_QUARTER_HOUR_ROUNDS
+                   else delivery_utc.replace(minute=0))
+    return round_start - timedelta(hours=1)
 
 
 class Market(StrEnum):
