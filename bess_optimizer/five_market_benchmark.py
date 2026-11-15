@@ -46,6 +46,17 @@ class BenchmarkSolution:
     upper_eur: float
 
 
+@dataclass(frozen=True)
+class FixedReserve:
+    schedule_mwh: np.ndarray
+    trading_eur: float
+    capacity_eur: float
+    award_mw: np.ndarray
+    fractions: np.ndarray
+    rates: np.ndarray
+    export_first: bool
+
+
 def auction_opportunities(stage, timeline, battery, assumptions):
     rows, estimates, inputs = stage
     if inputs is None:
@@ -91,7 +102,7 @@ def continuous_batches(timeline, tape, start, stop, anchor, battery, assumptions
             yield TradingBatch(decision, tuple(orders), "Continuous")
 
 
-def available_batches(day, timeline, stages, tape, anchor, battery, auctions, continuous, slippage):
+def available_batches(day, timeline, stages, tape, anchor, battery, auctions, continuous, slippage, *, reserve_known_at=None):
     earliest = stages[Market.IDA1][day][0]
     issue = confirmed_issues(earliest["volume_report_issued_at"], Market.DAY_AHEAD.auction_gate(day.date()))
     da_published = issue.max() if issue.notna().all() else pd.NaT
@@ -100,9 +111,12 @@ def available_batches(day, timeline, stages, tape, anchor, battery, auctions, co
         stage = stages[market][day]
         gate = stage[0]["gate"].iat[0]
         if reopening is not None and pd.notna(da_published):
-            yield from continuous_batches(timeline, tape, max(reopening, da_published), gate, anchor,
+            start = max(reopening, da_published)
+            if reserve_known_at is not None:
+                start = max(start, reserve_known_at)
+            yield from continuous_batches(timeline, tape, start, gate, anchor,
                                           battery, continuous, slippage)
-        orders = auction_opportunities(stage, timeline, battery, auctions)
+        orders = () if reserve_known_at is not None and market == Market.IDA1 else auction_opportunities(stage, timeline, battery, auctions)
         if orders:
             issued = stage[0]["ida_published_at"]
             published = issued.max() if issued.notna().all() else pd.NaT
@@ -114,14 +128,49 @@ def available_batches(day, timeline, stages, tape, anchor, battery, auctions, co
                                       battery, continuous, slippage)
 
 
+def reserve_meter(model, t, scheduled, reserve, battery):
+    up, down = reserve.fractions[t]
+    sequence = [(up, reserve.award_mw[t, 0]), (max(0., 1 - up - down), 0.), (down, -reserve.award_mw[t, 1])]
+    if not reserve.export_first:
+        sequence.reverse()
+    segments = [(fraction, delta_mw) for fraction, delta_mw in sequence if fraction > 0]
+    block = model.activation[t]
+    block.segment = pyo.RangeSet(0, len(segments) - 1)
+    block.charge = pyo.Var(block.segment, domain=pyo.NonNegativeReals)
+    block.discharge = pyo.Var(block.segment, domain=pyo.NonNegativeReals)
+    block.charging = pyo.Var(block.segment, domain=pyo.Binary)
+    block.balance = pyo.ConstraintList()
+    soc = model.soc[t - 1] if t else battery.initial_soc_mwh
+    for index, (fraction, delta_mw) in enumerate(segments):
+        duration = fraction * 0.25
+        charge, discharge = block.charge[index], block.discharge[index]
+        block.balance.add(discharge - charge == fraction * scheduled + delta_mw * duration)
+        block.balance.add(charge <= battery.import_mw * duration * block.charging[index])
+        block.balance.add(discharge <= battery.export_mw * duration * (1 - block.charging[index]))
+        soc = soc + charge * battery.charge_efficiency - discharge / battery.discharge_efficiency
+        block.balance.add(pyo.inequality(0, soc, battery.usable_mwh))
+    model.import_limit[t].deactivate()
+    model.export_limit[t].deactivate()
+    block.balance.add(sum(block.charge.values()) == model.charge[t])
+    block.balance.add(sum(block.discharge.values()) == model.discharge[t])
+
+
 def solve_benchmark(prices, up, down, batches, recovery_start, tolerance, battery, costs, import_fee, solver,
-                    *, fixed_day_ahead=None, fractional_lots=False):
+                    *, fixed_day_ahead=None, fractional_lots=False, fixed_reserve=None):
     """Bound hindsight profit under realized position limits and one-way SOC repair."""
     periods = len(prices)
     hours = np.full(periods, 0.25)
     model = battery_model(hours, battery)
     max_buy, max_sell = battery.import_mw / 4, battery.export_mw / 4
-    if fixed_day_ahead is None:
+    if fixed_reserve is not None:
+        if fixed_day_ahead is not None or fixed_reserve.award_mw[recovery_start:].any():
+            raise ValueError("Fixed reserve already sets the energy position and requires reserve-free recovery")
+        checked = scheduled_dispatch(fixed_reserve.schedule_mwh, hours, battery, solver)
+        imports, exports, inventory = list(checked.imported_mwh), list(checked.exported_mwh), list(checked.soc_mwh)
+        low, high = fixed_reserve.schedule_mwh.copy(), fixed_reserve.schedule_mwh.copy()
+        signed_cash = fixed_reserve.award_mw * fixed_reserve.fractions * fixed_reserve.rates * hours[:, None]
+        da_profit = fixed_reserve.trading_eur + fixed_reserve.capacity_eur + (signed_cash[:, 0] - signed_cash[:, 1]).sum()
+    elif fixed_day_ahead is None:
         model.da = pyo.Block(concrete=True)
         model.da.transfer_attributes_from(battery_model(hours, battery))
         imports = list(model.da.charge.values())
@@ -136,7 +185,8 @@ def solve_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
         exports = list(checked.exported_mwh)
         inventory = list(checked.soc_mwh)
         low, high = fixed_day_ahead.copy(), fixed_day_ahead.copy()
-    da_profit = sum(prices[t] * (exports[t] - imports[t]) for t in range(periods))
+    if fixed_reserve is None:
+        da_profit = sum(prices[t] * (exports[t] - imports[t]) for t in range(periods))
     model.batch = pyo.Block(range(len(batches)))
     trading_profit = 0
     pending_auctions = []
@@ -182,6 +232,9 @@ def solve_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
         block.position = pyo.ConstraintList()
         for t, order in orders.items():
             net = previous[t] + LOT_MWH * (block.sell[t] - block.buy[t])
+            if fixed_reserve is not None:
+                committed_up, committed_down = fixed_reserve.award_mw[t] * hours[t]
+                block.position.add(pyo.inequality(-max_buy + committed_down, net, max_sell - committed_up))
             if t in crossing:
                 imports[t], exports[t] = block.charge[t], block.discharge[t]
                 block.position.add(imports[t] <= -low[t] * block.charging[t])
@@ -219,6 +272,9 @@ def solve_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
     model.over = pyo.Var(late, bounds=(0, repair_limit))
     model.under = pyo.Var(late, bounds=(0, repair_limit))
     model.delivery = pyo.ConstraintList()
+    if fixed_reserve is not None:
+        active = np.flatnonzero(np.any((fixed_reserve.award_mw > 0) & (fixed_reserve.fractions > 0), axis=1)).tolist()
+        model.activation = pyo.Block(active)
     for t in model.period:
         scheduled = exports[t] - imports[t]
         metered = model.discharge[t] - model.charge[t]
@@ -226,6 +282,8 @@ def solve_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
             model.delivery.add(metered == scheduled + model.over[t] - model.under[t])
             model.delivery.add(model.over[t] <= repair_limit * model.raise_export)
             model.delivery.add(model.under[t] <= repair_limit * (1 - model.raise_export))
+        elif fixed_reserve is not None and t in model.activation:
+            reserve_meter(model, t, scheduled, fixed_reserve, battery)
         else:
             model.delivery.add(metered == scheduled)
     net = da_profit + trading_profit + sum(up[t] * model.over[t] - down[t] * model.under[t] for t in late)
@@ -293,7 +351,8 @@ def run(args):
             up, down = rows[["imbalance_up", "imbalance_down"]].to_numpy().T
             if not np.isfinite([up[recovery_start:], down[recovery_start:]]).all():
                 raise ValueError(f"Missing late imbalance prices on {day:%Y-%m-%d}")
-            tape, _ = read_tape(book, names[day], timeline)
+            preceding = names.get(day - pd.Timedelta(days=1)) if config.get("prior_session_tape") else None
+            tape, _ = read_tape(book, names[day], timeline, prior_session=preceding)
             batches = tuple(available_batches(day, timeline, stages, tape, prices, battery, auctions, continuous,
                                                config["slippage_eur_mwh"]))
             shared = (recovery_start, spec["max_terminal_error_mwh"], battery, costs, auctions.final_import_fee_eur_mwh, solver)
@@ -332,7 +391,7 @@ def run(args):
     report = {"first": first, "last": last, "days": len(ledger), "totals": totals, "gaps": differences,
               "worst_10pct_daily_eur": downside,
               "solver": solver[0], "time_limit_per_solve_seconds": args.time_limit,
-              "fractional_lots": args.fractional_lots,
+              "fractional_lots": args.fractional_lots, "prior_session_tape": bool(config.get("prior_session_tape")),
               "replay": args.replay.name, "archive_sha256": config["archive_sha256"]}
     atomic_write(args.output / "five_market_daily.csv", ledger.to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "five_market_benchmark.json", json.dumps(report, indent=2).encode("utf-8"))

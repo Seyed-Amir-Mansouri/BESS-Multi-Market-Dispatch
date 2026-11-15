@@ -1,20 +1,26 @@
 """Replay later energy trades with reserve protected and price the final charge recovery."""
 
 import argparse
+import hashlib
 import json
-from dataclasses import dataclass
+from contextlib import nullcontext
+from dataclasses import dataclass, replace
 from pathlib import Path
+from zipfile import ZipFile
 
 import numpy as np
 import pandas as pd
 
 from .auction_stack import AUCTIONS, STACK_LABELS, fit_auction, replay_auction_day
 from .dispatch import Battery, TradingCosts, make_solver
+from .five_market_benchmark import FixedReserve, available_batches, solve_benchmark
 from .ida1 import BASELINE, AuctionAssumptions, dispatch_after_fills
+from .market import continuous_gate
 from .omie import atomic_write
 from .reserve import QUARTER_HOURS, stress_margins
 from .reserve_activation import provider_profiles, replay_profile, system_profiles
 from .reserve_commitment import ReserveCommitment
+from .rolling_continuous import RECENT, archive_days, read_tape, recovery_history, recovery_premiums, replay_day, reserve_award_time
 from .settlement import energy_settlement
 
 
@@ -121,6 +127,16 @@ def activation_comparison(cases, days):
 
 
 def run(args):
+    if bool(args.continuous_archive) != bool(args.continuous_policy):
+        raise ValueError("Supply both the continuous trade archive and the recorded continuous policy")
+    if args.hindsight_seconds is not None and (args.hindsight_seconds <= 0 or not args.continuous_archive
+            or not (args.system_activations or args.provider_activations)):
+        raise ValueError("Hindsight comparison needs a positive time limit, continuous trades and activation history")
+    with (ZipFile(args.continuous_archive) if args.continuous_archive else nullcontext()) as tape:
+        run_replay(args, tape)
+
+
+def run_replay(args, book):
     settings = json.loads((args.baseline / "run.json").read_text(encoding="utf-8"))
     screen = json.loads((args.reserve / "reserve_screen.json").read_text(encoding="utf-8"))
     recovery_quarters = screen.get("recovery_quarters", 0)
@@ -131,10 +147,28 @@ def run(args):
     assumptions = AuctionAssumptions(**params["assumptions"])
     tolerance, risk = params["max_terminal_error_mwh"], params["risk_weight"]
     solver = make_solver(args.solver)
+    hindsight = None
+    if args.hindsight_seconds is not None:
+        hindsight = make_solver(args.solver)
+        option = "TimeLimit" if hindsight[0] == "gurobi" else "time_limit"
+        hindsight[1].options[option] = args.hindsight_seconds
     auctions, esios, gas = (pd.read_csv(path) for path in (args.auctions, args.esios, args.gas))
     for frame in (auctions, esios):
         frame["delivery_utc"] = pd.to_datetime(frame["delivery_utc"], utc=True, format="mixed")
     archive = esios.set_index("delivery_utc")[["imbalance_up", "imbalance_down"]]
+    if book is not None:
+        policy = json.loads((args.continuous_policy / "run.json").read_text(encoding="utf-8"))
+        config = policy["rolling_continuous"]
+        with args.continuous_archive.open("rb") as handle:
+            if hashlib.file_digest(handle, "sha256").hexdigest() != config["archive_sha256"]:
+                raise ValueError("Continuous replay needs the same trade archive as the recorded policy")
+        keys = ("battery", "costs", "train_end", "calibration_end")
+        if (any(settings[key] != policy[key] for key in keys)
+                or any(params[key] != policy["auction_stack"][key] for key in ("assumptions", "risk_weight", "max_terminal_error_mwh"))):
+            raise ValueError("The reserve and continuous replays must use the same battery, training dates and trading assumptions")
+        continuous = replace(assumptions, fee_eur_mwh=config["fee_eur_mwh"], opposing_volume_share=config["volume_share"],
+                             quote_buffer_eur_mwh=config["quote_buffer_eur_mwh"])
+        tape_names, history = archive_days(book), recovery_history(archive, auctions)
     stages = {market: fit_auction(auctions, esios, gas, market, archive, settings)[0] for market in AUCTIONS}
     dispatch, offers = (pd.read_csv(path, parse_dates=["date"]) for path in (
         args.baseline / "dispatch.csv", args.reserve / "reserve_intervals.csv",
@@ -161,8 +195,12 @@ def run(args):
     ida1 = dispatch.loc[dispatch["strategy"].eq(STACK_LABELS[0])].sort_values("delivery_utc")
     daily, control_intervals, unmatched_awards = [], [], []
     activation_cases, activation_intervals = [], []
+    missing_tape, missing_prior, orders, combined, bounds = [], [], [], [], []
     for day, booked in offers.groupby("date", sort=True):
         delivery_date = day.date().isoformat()
+        if book is not None and day not in tape_names:
+            missing_tape.append(delivery_date)
+            continue
         rows = baseline.loc[baseline["date"].eq(day), names].reset_index(drop=True)
         if not pd.DatetimeIndex(rows["delivery_utc"]).equals(pd.DatetimeIndex(booked["delivery_utc"])):
             raise ValueError(f"{day:%Y-%m-%d}: energy schedule and reserve intervals do not align")
@@ -185,6 +223,7 @@ def run(args):
         common = (rows, stages, day, battery, costs, assumptions, solver, risk, tolerance)
         control = list(replay_auction_day(*common, recovery_start=recovery, ida1_snapshot=snapshot))
         protected = list(replay_auction_day(*common, recovery_start=recovery, reserve=award, ida1_snapshot=snapshot))
+
         def safe_schedule(replayed):
             position = replayed["scheduled_mwh"].to_numpy()
             if not award.allow_mode_switch and (
@@ -199,12 +238,43 @@ def run(args):
             except ValueError:
                 return False
 
-        control_safe = safe_schedule(control[-1])
         if not all(safe_schedule(replay) for replay in protected[1:]):
             raise RuntimeError(f"{day:%Y-%m-%d}: a filled order reduced protected reserve feasibility")
-        stress = burst_recovery_cost(protected[-1], award, battery, costs, solver, recovery)
-        daily.append({"date": delivery_date, "energy_eur": float(protected[-1]["net_eur"].sum()),
-                      "control_energy_eur": float(control[-1]["net_eur"].sum()), "control_can_deliver": control_safe,
+        direct_control, direct_protected = control[-1], protected[-1]
+        continuous_changes = {}
+        if book is not None:
+            timeline = pd.DatetimeIndex(rows["delivery_utc"])
+            # Keep the same terminal recovery window across the paired strategies.
+            first_recovery = timeline.searchsorted(pd.Timestamp(continuous_gate(timeline[-1])))
+            if first_recovery > recovery:
+                raise ValueError("Prepare reserve offers whose recovery window starts after the last continuous close")
+            preceding = tape_names.get(day - pd.Timedelta(days=1))
+            if preceding is None:
+                missing_prior.append(delivery_date)
+            tape, untimed = read_tape(book, tape_names[day], timeline, prior_session=preceding)
+            premiums = recovery_premiums(history, day)
+            replay_args = (rows, day, stages, tape, premiums, battery, costs, assumptions, continuous, solver,
+                           risk, tolerance, RECENT, config["slippage_eur_mwh"])
+            no_reserve, control_orders = replay_day(*replay_args, ida1_snapshot=snapshot, recovery_start=recovery)
+            with_reserve, protected_orders = replay_day(*replay_args, ida1_snapshot=snapshot, recovery_start=recovery, reserve=award)
+            if not safe_schedule(with_reserve):
+                raise RuntimeError(f"{day:%Y-%m-%d}: continuous trading reduced protected reserve feasibility")
+            continuous_changes = {"auctions_control_eur": float(direct_control["net_eur"].sum()),
+                                  "auctions_protected_eur": float(direct_protected["net_eur"].sum()),
+                                  "untimed_trades_excluded": untimed}
+            for label, field, result, ledger in (("Energy only", "energy_only", no_reserve, control_orders),
+                                                  ("Energy and reserve", "energy_and_reserve", with_reserve, protected_orders)):
+                combined.append(result.assign(date=delivery_date, strategy=label, reserve_up_mw=award.up_mw,
+                                              reserve_down_mw=award.down_mw, ida1_schedule_mwh=booked["scheduled_mwh"].to_numpy(),
+                                              recovery_period=np.arange(len(timeline)) >= recovery,
+                                              modeled_award_known_at=reserve_award_time(day)))
+                continuous_changes[f"{field}_continuous_mwh"] = sum(abs(row["filled_mwh"]) for row in ledger)
+                orders.extend({**row, "strategy": label, "date": delivery_date} for row in ledger)
+            direct_control, direct_protected = no_reserve, with_reserve
+        stress = burst_recovery_cost(direct_protected, award, battery, costs, solver, recovery)
+        daily.append({"date": delivery_date, "energy_eur": float(direct_protected["net_eur"].sum()),
+                      "control_energy_eur": float(direct_control["net_eur"].sum()), "control_can_deliver": safe_schedule(direct_control),
+                      **continuous_changes,
                       **vars(stress)})
         if receipts is not None:
             daily[-1].update(simulated_capacity_eur=receipts, offered_mw_intervals=float(sizes.sum()),
@@ -213,14 +283,34 @@ def run(args):
             if len(profile[0]) != len(rows):
                 continue
             for export_first in (True, False):
-                summary, ledger = replay_profile(protected[-1], awarded, profile, battery, costs, recovery,
+                summary, ledger = replay_profile(direct_protected, awarded, profile, battery, costs, recovery,
                                                  export_first=export_first)
                 keys = {"date": delivery_date, "profile_date": profile_date, "export_first": export_first}
                 margin = receipts + daily[-1]["energy_eur"] - daily[-1]["control_energy_eur"] + summary["energy_delta_eur"]
                 activation_cases.append({**keys, **summary, "margin_eur": margin if summary["fully_delivered"] else None})
                 if delivery_date == profile_date:
                     activation_intervals.append(ledger.assign(**keys))
-        control_intervals.append(control[-1][["delivery_utc", "net_eur"]])
+                    correction = ledger.loc[ledger["recovery_period"], "deviation_mwh"].to_numpy()
+                    one_direction = not ((correction > 1e-8).any() and (correction < -1e-8).any())
+                    if hindsight is not None and export_first and summary["fully_delivered"] and one_direction:
+                        anchor = rows["price_eur_mwh"].to_numpy()
+                        batches = tuple(available_batches(day, timeline, stages, tape, anchor, battery, assumptions,
+                                                          continuous, config["slippage_eur_mwh"], reserve_known_at=reserve_award_time(day)))
+                        trading_cash = (direct_protected["da_trade_eur"] + direct_protected["ida1_trade_eur"]
+                                        - direct_protected["ida1_fee_eur"]).sum()
+                        reserve = FixedReserve(snapshot["scheduled_mwh"].to_numpy(), float(trading_cash), receipts,
+                                               awarded, *profile, export_first)
+                        up, down = rows[["imbalance_up", "imbalance_down"]].to_numpy().T
+                        ceiling = solve_benchmark(anchor, up, down, batches, recovery, tolerance, battery, costs,
+                                                  assumptions.final_import_fee_eur_mwh, hindsight,
+                                                  fixed_reserve=reserve, fractional_lots=True)
+                        replay_profit = float(daily[-1]["energy_eur"] + receipts + summary["energy_delta_eur"])
+                        if ceiling.upper_eur < replay_profit - 0.02:
+                            raise RuntimeError(f"{delivery_date}: hindsight ceiling does not contain the replay profit")
+                        feasible = max(replay_profit, ceiling.feasible_eur) if ceiling.feasible_eur is not None else replay_profit
+                        bounds.append({"date": delivery_date, "replay_eur": replay_profit, "feasible_eur": feasible,
+                                       "upper_eur": max(ceiling.upper_eur, feasible)})
+        control_intervals.append(direct_control[["delivery_utc", "net_eur"]])
         print(f"Replayed {day:%Y-%m-%d} with reserve protection and {stress.activation_cases} activation starts", flush=True)
     if not daily:
         raise ValueError("No matching reserve schedules")
@@ -231,6 +321,18 @@ def run(args):
               "unprotected_days_at_risk": int((~data["control_can_deliver"]).sum()),
               "worst_recovery_eur": data["worst_recovery_eur"].max(), "largest_recovery_mwh": data["max_recovery_mwh"].max(),
               "activation_cases": int(data["activation_cases"].sum())}
+    if combined:
+        report["continuous_replay"] = {**config, "replayed_days": len(data), "missing_trade_dates": missing_tape,
+                                       "prior_session_tape": True, "missing_prior_session_dates": missing_prior,
+                                       "untimed_trades_excluded": int(data["untimed_trades_excluded"].sum()),
+                                       "energy_only_increment_eur": float(report["control_energy_eur"] - data["auctions_control_eur"].sum()),
+                                       "energy_and_reserve_increment_eur": float(report["energy_eur"] - data["auctions_protected_eur"].sum()),
+                                       "energy_only_filled_mwh": float(data["energy_only_continuous_mwh"].sum()),
+                                       "energy_and_reserve_filled_mwh": float(data["energy_and_reserve_continuous_mwh"].sum())}
+        atomic_write(args.output / "combined_dispatch.csv", pd.concat(combined).to_csv(index=False).encode("utf-8"))
+        order_fields = ["date", "strategy", "delivery_utc", "decision_utc", "expiry_utc", "last_observation_utc", "forecast_eur_mwh",
+                        "bid_mw", "limit_eur_mwh", "filled_mwh", "trade_eur", "fee_eur"]
+        atomic_write(args.output / "continuous_orders.csv", pd.DataFrame(orders, columns=order_fields).to_csv(index=False).encode("utf-8"))
     if args.market_prices is not None:
         report["capacity_scenario"] = capacity_comparison(offers, data, args.market_prices)
     if simulated is not None:
@@ -249,6 +351,17 @@ def run(args):
         if activation_intervals:
             ledger = pd.concat(activation_intervals)
             atomic_write(args.output / "activation_replay_intervals.csv", ledger.to_csv(index=False).encode("utf-8"))
+    if hindsight is not None:
+        if not bounds:
+            raise ValueError("The hindsight comparison requires at least one fully delivered same-day activation path")
+        gap = pd.DataFrame(bounds)
+        totals = gap.drop(columns="date").sum().to_dict()
+        report["fixed_award_hindsight"] = {**totals, "time_limit_per_day_seconds": args.hindsight_seconds,
+                                            "tested_delivery_days": gap["date"].tolist(),
+                                            "excluded_delivery_days": sorted(set(data["date"]) - set(gap["date"])),
+                                            "gap_upper_fraction": (totals["upper_eur"] - totals["replay_eur"]) / totals["upper_eur"]
+                                            if totals["upper_eur"] > 0 else None}
+        atomic_write(args.output / "fixed_award_hindsight.csv", gap.to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "reserve_replay_daily.csv", data.to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "energy_only_control.csv", pd.concat(control_intervals).to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "reserve_replay.json", json.dumps(report, indent=2, allow_nan=False).encode("utf-8"))
@@ -268,6 +381,9 @@ def main():
     activations = parser.add_mutually_exclusive_group()
     activations.add_argument("--provider-activations", type=Path, help="Replay historical activation paths from provider closing records")
     activations.add_argument("--system-activations", type=Path, help="Replay system activation paths from balancing indicators")
+    parser.add_argument("--continuous-archive", type=Path, help="Replay timestamped trades with both energy strategies")
+    parser.add_argument("--continuous-policy", type=Path, help="Directory with the recorded rolling continuous run settings")
+    parser.add_argument("--hindsight-seconds", type=int, help="Time per day for the fixed day-ahead, IDA1 and reserve hindsight ceiling")
     parser.add_argument("--solver", choices=("auto", "gurobi", "highs"), default="auto")
     run(parser.parse_args())
 

@@ -154,7 +154,7 @@ Use `--near-gate` to replay the final four recovery orders in consecutive ten-mi
 
 Run `python -m bess_optimizer.rolling_continuous --solver highs` for the August 1–16 comparison. It replays the same day-ahead commitment and auction models with auctions alone and with two continuous trading policies. Both continuous policies estimate liquidity and price dispersion from the previous hour of timestamped trades. One centers the price estimate on the cleared day-ahead price. The other uses the prices of recent trades for that contract. Every 30 minutes, the solver can bid on contracts delivering within four hours. Orders expire before the next decision, next auction, or applicable contract close. After an auction, it waits for confirmed positions and fresh trade observations before quoting again. The auction and continuous policies use the same recovery rule and can correct terminal charge after the last continuous close.
 
-The comparison uses the simulated order limit as the fill price. By default, modeled fills use 1% of qualifying Spain-to-Spain volume and a €2/MWh price buffer. The public trade files contain transaction times. Independent verification requires the feed receipt times and actual order and fill records. Date-only records and ambiguous clock-change times are excluded. The run saves every order and its latest price observation in `orders.csv`. The dashboard uses the auctions-only replay for the profit comparison. Select a different replay with `--baseline` and `--archive`, or narrow the tested dates with `--start` and `--end`.
+The comparison uses the simulated order limit as the fill price. By default, modeled fills use 1% of qualifying Spain-to-Spain volume and a €2/MWh price buffer. The replay reads trades for each delivery day from both the current and preceding OMIE session files when available. The run records dates where the preceding file is missing. Independent verification requires the feed receipt times and actual order and fill records. Date-only records and ambiguous clock-change times are excluded. The run saves every order and its latest price observation in `orders.csv`. The dashboard uses the auctions-only replay for the profit comparison. Select a different replay with `--baseline` and `--archive`, or narrow the tested dates with `--start` and `--end`. [OMIE public file format](https://www.omie.es/sites/default/files/2025-09/formato_ficheros_inf_pub_137_1.pdf)
 
 Run `python -m bess_optimizer.five_market_benchmark --solver highs --time-limit 12 --fractional-lots` to compare that replay against hindsight on identical August delivery dates and the same trade archive. One benchmark keeps the replay's day-ahead schedule. The other can plan the day-ahead schedule and all later trades together. Both use the replay's quote prices, order size caps, transaction timing and trading fees. They enforce the realized schedule's power, inventory and terminal charge limits after each trading window. Hindsight can select which modeled orders to fill and time a one-direction charge correction after the last market close. It needs to handle only the realized fill outcomes. The Profit gap tab reports certified profit ceilings under these assumptions. The time limit applies to each solve. Allow more solve time for a tighter ceiling. Omit `--fractional-lots` to require the actual lot increment. With divisible lots enabled, the report's `*_feasible_eur` values describe solutions to the relaxed model.
 
@@ -216,6 +216,24 @@ python -m bess_optimizer.afrr_public replay --curves $afrrCurveFiles --offers ru
 python -m bess_optimizer.reserve_replay --solver highs --minutes 15 --capacity-awards runs/afrr_public_november_15m/capacity_awards.csv `
   --system-activations data/balancing.csv --output runs/reserve_replay_november_15m
 ```
+
+### Combine continuous trading and balancing reserve
+
+Run the August 15-minute reserve replay with the timestamped continuous trade archive and the previously saved rolling policy.
+
+```powershell
+$afrrData = 'data/fresh/day_ahead_study'
+python -m bess_optimizer.reserve_replay --solver highs --baseline runs/auction_stack_development_inventory_cap `
+  --reserve runs/reserve_recovery_august --minutes 15 --capacity-awards runs/afrr_public_august_15m/capacity_awards.csv `
+  --provider-activations runs/afrr_public_august/activation_by_provider.csv `
+  --continuous-archive data/raw/continuous/trades_202608.zip --continuous-policy runs/rolling_continuous_august `
+  --output runs/combined_reserve_august --hindsight-seconds 18 `
+  --auctions "$afrrData/omie_combined.csv" --esios "$afrrData/esios_combined.csv" --gas "$afrrData/mibgas_combined.csv"
+```
+
+Both policies start from the same committed day-ahead and IDA1 schedule. The reserve policy protects the cleared awards in later auctions and continuous orders and waits until the normal prior-day 16:30 Madrid award publication time. This models publication timing where the historical receipt timestamp is unavailable. Both policies use the same charge recovery window after the last continuous close. `continuous_orders.csv` records the prices visible at each decision and the subsequent modeled fills. The replay applies repeated activations to the final energy schedule for a physical and economic stress test. Trading decisions during delivery still use the scheduled charge and single-burst reserve protection. [Red Eléctrica scheduling procedure](https://www.ree.es/sites/default/files/2025-07/BOE-A-2025-13076.pdf)
+
+The optional hindsight comparison holds the initial energy schedule and awarded reserve fixed. It uses the same public fill assumptions, market timing, charge and discharge limits, and modeled same-day activation and cash. It enforces reserve power headroom after later trades and exact charge at the end of delivery. It optimizes for the realized fill and activation path using divisible lots and one-way charge recovery in the reserved window. The solver reports a certified ceiling and the best feasible profit it found, with the observed policy as a floor. Days with missing or physically undelivered activations or recovery in both directions are excluded and listed. Results are in `fixed_award_hindsight.csv` and the Balancing tab.
 
 The closing importer preserves the issue time, activated energy and effective directional energy prices by provider. `activation_by_provider.csv` computes pre-penalty activation cash and the report compares aggregated provider quantities with the public system indicators. Provider records describe an aggregate participant. Unit meter and settlement data are needed for asset-level profit verification. [Red Eléctrica archive catalog](https://api.esios.ree.es/doc/archive/getting_a_list_of_archives_by_date.html)
 

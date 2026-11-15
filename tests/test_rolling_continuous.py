@@ -43,6 +43,26 @@ class RollingContinuousTest(unittest.TestCase):
         np.testing.assert_array_equal(prices, [75.5])
         np.testing.assert_array_equal(volumes, [.25])
 
+    def test_tape_includes_same_delivery_from_prior_session(self):
+        timeline = pd.date_range("2026-08-15T22:00:00Z", periods=2, freq="15min")
+        same = "20260816 00:00-20260816 00:15"
+        different = "20260815 23:00-20260815 23:15"
+        heading = "Fecha;Contrato;AgenteC;UnidadC;ZonaC;AgenteV;UnidadV;ZonaV;Precio;Cantidad;Momento casacion;"
+        zones = ";;;10YES-REE------0;;;10YES-REE------0;"
+        prior = (f"OMIE\n\n{heading}\n15/08/2026;{same}{zones}50;10;15/08/2026 21:30:00;\n"
+                 f"15/08/2026;{different}{zones}70;10;15/08/2026 21:40:00;\n*\n")
+        current = f"OMIE\n\n{heading}\n16/08/2026;{same}{zones}55;20;15/08/2026 22:30:00;\n*\n"
+        with ZipFile(BytesIO(), mode="w") as book:
+            book.writestr("trades_20260815.1", prior)
+            book.writestr("trades_20260816.1", current)
+            tape, omitted = read_tape(book, "trades_20260816.1", timeline, prior_session="trades_20260815.1")
+        self.assertEqual(omitted, 0)
+        self.assertEqual(list(tape), [0])
+        stamps, prices, quantities = tape[0]
+        np.testing.assert_array_equal(prices, [50, 55])
+        np.testing.assert_array_equal(quantities, [10, 20])
+        self.assertTrue(np.all(np.diff(stamps) > 0))
+
     def test_rolling_replay_can_buy_and_sell_and_only_fills_while_orders_are_open(self):
         timeline = pd.date_range("2026-08-16T21:00:00Z", periods=4, freq="15min")
         stop = self.decision + pd.Timedelta(minutes=30)

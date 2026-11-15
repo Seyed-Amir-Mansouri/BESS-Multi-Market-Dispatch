@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 
 from .auction_history import confirmed_issues
-from .auction_stack import AUCTIONS, STACK_LABELS, bid_at_gate, fit_auction, settle
+from .auction_stack import AUCTIONS, STACK_LABELS, bid_at_gate, fit_auction, recorded_ida1, settle
 from .continuous import SPAIN, execute_order
 from .dispatch import Battery, TradingCosts, make_solver
 from .forecast import QUANTILES
@@ -40,14 +40,18 @@ def archive_days(book):
     return {day: name for day, (_, name) in names.items()}
 
 
-def read_tape(book, name, timeline):
+def read_tape(book, name, timeline, *, prior_session=None):
     contracts = [f"{local:%Y%m%d %H:%M}-{end:%Y%m%d %H:%M}"
                  for local, end in zip(timeline.tz_convert(MADRID), (timeline + pd.Timedelta(minutes=15)).tz_convert(MADRID), strict=True)]
     counts = Counter(contracts)
     by_contract = {contract: t for t, contract in enumerate(contracts) if counts[contract] == 1}
-    with book.open(name) as source:
-        trades = pd.read_csv(source, sep=";", encoding="latin-1", skiprows=2, header=None, skipfooter=1,
-                             engine="python", usecols=[1, 4, 7, 8, 9, 10], dtype=str)
+    sessions = [name] if prior_session is None else [prior_session, name]
+    records = []
+    for session in sessions:
+        with book.open(session) as source:
+            records.append(pd.read_csv(source, sep=";", encoding="latin-1", skiprows=2, header=None, skipfooter=1,
+                                       engine="python", usecols=[1, 4, 7, 8, 9, 10], dtype=str))
+    trades = pd.concat(records, ignore_index=True)
     trades.columns = ["contract", "buy_area", "sell_area", "price", "mw", "stamp"]
     trades = trades.loc[trades["contract"].isin(by_contract) & trades["buy_area"].eq(SPAIN) & trades["sell_area"].eq(SPAIN)].copy()
     for field in ("price", "mw"):
@@ -113,6 +117,29 @@ def reopening_time(stage, gate):
     return normal if pd.isna(reported) else max(normal, reported)
 
 
+def recovery_history(settlement, auctions):
+    history = settlement.reset_index()
+    local = history["delivery_utc"].dt.tz_convert(MADRID)
+    history["date"], history["quarter"] = local.dt.tz_localize(None).dt.normalize(), local.dt.hour * 4 + local.dt.minute // 15
+    da = auctions.loc[auctions["market"].eq(Market.DAY_AHEAD), ["delivery_utc", "price_eur_mwh"]]
+    return history.merge(da.rename(columns={"price_eur_mwh": "da_price"}), on="delivery_utc", validate="one_to_one")
+
+
+def recovery_premiums(history, day):
+    previous = history.loc[history["date"].between(day - pd.Timedelta(days=31), day - pd.Timedelta(days=3))
+                           & history["quarter"].ge(92)]
+    spreads = pd.DataFrame({"deficit": previous["imbalance_down"] - previous["da_price"],
+                            "surplus": previous["da_price"] - previous["imbalance_up"]}).dropna()
+    if len(spreads) < 40:
+        raise ValueError("Continuous recovery pricing needs ten days of earlier imbalance observations")
+    return spreads.quantile(0.75).clip(lower=0).to_numpy()
+
+
+def reserve_award_time(day):
+    normal = datetime.combine(day.date() - timedelta(days=1), time(16, 30), MADRID)
+    return pd.Timestamp(normal).tz_convert("UTC")
+
+
 def replay_windows(schedule, cash, entries, timeline, tape, start, stop, known_at, battery, costs,
                    assumptions, solver, risk, tolerance, recovery_start, anchor, premiums, mode, slippage,
                    *, require_reopening_prints=False, reserve=None):
@@ -142,7 +169,8 @@ def replay_windows(schedule, cash, entries, timeline, tape, start, stop, known_a
 
 
 def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, continuous_assumptions, solver,
-               risk, tolerance, mode, slippage, *, reserve=None, reserve_known_at=None):
+               risk, tolerance, mode, slippage, *, reserve=None, reserve_known_at=None, ida1_snapshot=None,
+               recovery_start=0):
     timeline = pd.DatetimeIndex(rows["delivery_utc"])
     if not timeline.equals(pd.DatetimeIndex(Market.DAY_AHEAD.periods(day.date()))):
         raise ValueError(f"Incomplete delivery schedule for {day:%Y-%m-%d}")
@@ -155,12 +183,11 @@ def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, c
     cash = np.zeros(len(schedule))
     final_close = pd.Timestamp(continuous_gate(timeline[-1]))
     ordinary_recovery = timeline.searchsorted(final_close)
-    recovery_start = ordinary_recovery
+    recovery_start = max(ordinary_recovery, recovery_start)
     if reserve is not None:
         recovery_start = max(recovery_start, reserve.recovery_start)
         if reserve_known_at is None:
-            normal = datetime.combine(day.date() - timedelta(days=1), time(16, 30), MADRID)
-            reserve_known_at = pd.Timestamp(normal).tz_convert("UTC")
+            reserve_known_at = reserve_award_time(day)
         reserve_known_at = pd.Timestamp(reserve_known_at)
         if reserve_known_at.utcoffset() is None or reserve_known_at >= stages[Market.IDA2][day][0]["gate"].iat[0]:
             raise ValueError("The reserve replay requires a confirmed award timestamp before IDA2")
@@ -176,10 +203,14 @@ def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, c
                            continuous_assumptions, solver, risk, tolerance, recovery_start,
                            anchor, premiums, mode, slippage, require_reopening_prints=True, reserve=reserve)
         stage = stages[market][day]
-        fill, value, new_ledger, issue = bid_at_gate(market, stage, timeline, schedule, battery, costs,
-                                                     assumptions, solver, risk, issue, tolerance,
-                                                     recovery_start=ordinary_recovery if market == Market.IDA1 else recovery_start,
-                                                     reserve=reserve if market != Market.IDA1 else None)
+        if market == Market.IDA1 and ida1_snapshot is not None:
+            fill, value, new_ledger, issue = recorded_ida1(timeline, da, ida1_snapshot)
+        else:
+            fill, value, new_ledger, issue = bid_at_gate(
+                market, stage, timeline, schedule, battery, costs, assumptions, solver, risk, issue, tolerance,
+                recovery_start=ordinary_recovery if market == Market.IDA1 else recovery_start,
+                reserve=reserve if market != Market.IDA1 else None,
+            )
         schedule += fill
         cash += value
         auction_ledger.update(new_ledger)
@@ -221,7 +252,7 @@ def run(args):
     settlement = esios.set_index("delivery_utc")[["imbalance_up", "imbalance_down"]]
 
     output, orders = [], []
-    untimed_trades = 0
+    untimed_trades, missing_prior = 0, []
     with ZipFile(args.archive) as book:
         names = archive_days(book)
         matched = sorted(set(baseline["date"]).intersection(names))
@@ -231,24 +262,17 @@ def run(args):
             raise ValueError("Continuous archive and auction replay have no matching dates")
         settings = {**metadata, "test_start": matched[0].date().isoformat(), "test_end": matched[-1].date().isoformat()}
         stages = {market: fit_auction(auctions, esios, gas, market, settlement, settings)[0] for market in AUCTIONS}
-        history = settlement.reset_index()
-        local = history["delivery_utc"].dt.tz_convert(MADRID)
-        history["date"], history["quarter"] = local.dt.tz_localize(None).dt.normalize(), local.dt.hour * 4 + local.dt.minute // 15
-        da = auctions.loc[auctions["market"].eq(Market.DAY_AHEAD), ["delivery_utc", "price_eur_mwh"]]
-        history = history.merge(da.rename(columns={"price_eur_mwh": "da_price"}), on="delivery_utc", validate="one_to_one")
+        history = recovery_history(settlement, auctions)
         for day, rows in baseline.loc[baseline["date"].isin(matched)].groupby("date"):
             rows = rows.drop(columns=settlement.columns, errors="ignore").join(
                 settlement, on="delivery_utc", validate="one_to_one",
             ).reset_index(drop=True)
-            tape, untimed = read_tape(book, names[day], pd.DatetimeIndex(rows["delivery_utc"]))
+            preceding = names.get(day - pd.Timedelta(days=1))
+            if preceding is None:
+                missing_prior.append(day.date().isoformat())
+            tape, untimed = read_tape(book, names[day], pd.DatetimeIndex(rows["delivery_utc"]), prior_session=preceding)
             untimed_trades += untimed
-            start = day - pd.Timedelta(days=31)
-            previous = history.loc[history["date"].between(start, day - pd.Timedelta(days=3)) & history["quarter"].ge(92)]
-            spreads = pd.DataFrame({"deficit": previous["imbalance_down"] - previous["da_price"],
-                                    "surplus": previous["da_price"] - previous["imbalance_up"]}).dropna()
-            if len(spreads) < 40:
-                raise ValueError("Continuous recovery pricing needs ten days of earlier imbalance observations")
-            premiums = spreads.quantile(0.75).clip(lower=0).to_numpy()
+            premiums = recovery_premiums(history, day)
             output.append(rows)
             for mode in (None, ANCHOR, RECENT):
                 result, ledger = replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions,
@@ -264,6 +288,7 @@ def run(args):
         settings["auction_stack"].pop(key, None)
     settings["rolling_continuous"] = {"archive": args.archive.name, "archive_sha256": hashlib.sha256(args.archive.read_bytes()).hexdigest(),
                                       "days": len(matched), "untimed_trades_excluded": untimed_trades,
+                                      "prior_session_tape": True, "missing_prior_session_dates": missing_prior,
                                       "fee_eur_mwh": args.fee, "volume_share": args.share,
                                       "quote_buffer_eur_mwh": args.limit_buffer, "slippage_eur_mwh": args.slippage}
     order_fields = ["strategy", "delivery_utc", "decision_utc", "expiry_utc", "last_observation_utc", "forecast_eur_mwh",

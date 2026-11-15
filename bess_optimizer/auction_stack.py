@@ -281,6 +281,20 @@ def solve_auction_plan(da_prices, coefficients, battery, costs, assumptions, sol
     return pyo.value(model.objective), np.array([pyo.value(da_net[t]) for t in model.period])
 
 
+def recorded_ida1(timeline, da, snapshot):
+    if not timeline.equals(pd.DatetimeIndex(snapshot["delivery_utc"])):
+        raise ValueError("The recorded IDA1 positions must align with the day-ahead schedule")
+    entries = {key: snapshot[key].to_numpy() for key in snapshot if key.startswith("ida1_")}
+    fills = entries["ida1_filled_mwh"]
+    if not np.allclose(da + fills, snapshot["scheduled_mwh"], atol=1e-6, rtol=0):
+        raise ValueError("The recorded IDA1 fills do not reconcile with the open energy position")
+    traded = entries["ida1_trade_eur"] - entries["ida1_fee_eur"]
+    bid = entries["ida1_bid_mw"] != 0
+    reports = report_times(snapshot.loc[bid, "ida1_position_known_at"])
+    issue = None if not bid.any() else (reports.max() if reports.notna().all() else pd.NaT)
+    return fills, traded, entries, issue
+
+
 def replay_auction_day(rows, stages, day, battery, costs, assumptions, solver, risk_weight,
                        max_terminal_error_mwh=None, *, acceptance_quantile=None, order_policy=None, reserve=None,
                        recovery_start=0, ida1_snapshot=None):
@@ -301,16 +315,7 @@ def replay_auction_day(rows, stages, day, battery, costs, assumptions, solver, r
         recovery = max(recovery_start, protected.recovery_start if protected is not None else 0) if market != Market.IDA1 else 0
         stage = stages[market][day]
         if market == Market.IDA1 and ida1_snapshot is not None:
-            if not timeline.equals(pd.DatetimeIndex(ida1_snapshot["delivery_utc"])):
-                raise ValueError("The recorded IDA1 positions must align with the day-ahead schedule")
-            new_entries = {key: ida1_snapshot[key].to_numpy() for key in ida1_snapshot if key.startswith("ida1_")}
-            fills = new_entries["ida1_filled_mwh"]
-            trade = new_entries["ida1_trade_eur"] - new_entries["ida1_fee_eur"]
-            if not np.allclose(da + fills, ida1_snapshot["scheduled_mwh"], atol=1e-6, rtol=0):
-                raise ValueError("The recorded IDA1 fills do not reconcile with the open energy position")
-            bid = new_entries["ida1_bid_mw"] != 0
-            reports = report_times(ida1_snapshot.loc[bid, "ida1_position_known_at"])
-            issue = None if not bid.any() else (reports.max() if reports.notna().all() else pd.NaT)
+            fills, trade, new_entries, issue = recorded_ida1(timeline, da, ida1_snapshot)
         else:
             fills, trade, new_entries, issue = bid_at_gate(
                 market, stage, timeline, schedule, battery, costs, assumptions, solver, risk_weight, issue,

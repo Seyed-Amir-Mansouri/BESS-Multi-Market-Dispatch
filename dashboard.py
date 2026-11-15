@@ -253,6 +253,7 @@ def balancing_screen() -> None:
     reserve_portfolio()
     reserve_trading_replay()
     historical_afrr_awards()
+    combined_reserve_replay()
 
 
 def reserve_portfolio() -> None:
@@ -361,6 +362,35 @@ def historical_afrr_awards() -> None:
     cases = path.with_name("activation_replay_cases.csv")
     if cases.exists():
         st.download_button("Download activation cases", cases.read_bytes(), file_name=cases.name, mime="text/csv")
+
+
+def combined_reserve_replay() -> None:
+    folder = ROOT / "runs" / "combined_reserve_august"
+    path = folder / "reserve_replay.json"
+    if not path.exists():
+        return
+    report = json.loads(path.read_text(encoding="utf-8"))
+    continuous = report.get("continuous_replay")
+    if not continuous:
+        return
+    activation = report.get("activation_replay", {})
+    st.subheader("Balancing and continuous trading together")
+    energy_only, protected, reserve = st.columns(3)
+    energy_only.metric("Continuous gain with energy only", f"€{continuous['energy_only_increment_eur']:,.2f}")
+    protected.metric("Continuous gain with reserve", f"€{continuous['energy_and_reserve_increment_eur']:,.2f}")
+    margin = activation.get("matched_profile_margin_eur")
+    reserve.metric("Added margin from balancing", money(margin) if margin is not None else "—")
+    st.caption(f"{report['days']} delivery days with historical trades and matching public reserve clears wherever the battery bid. "
+               f"Balancing margin uses {len(activation.get('matched_profile_days', []))} days with same-day activation profiles and proxy payments.")
+    hindsight = report.get("fixed_award_hindsight")
+    if hindsight:
+        replay, ceiling, opportunity = st.columns(3)
+        replay.metric("Combined modeled profit", money(hindsight["replay_eur"]))
+        ceiling.metric("Same-award hindsight ceiling", money(hindsight["upper_eur"]))
+        gap = hindsight["gap_upper_fraction"]
+        opportunity.metric("Gap to ceiling", f"{gap:.1%}" if gap is not None else "—")
+        st.caption("Hindsight starts from the same day-ahead and IDA1 positions and reserve awards. It knows later fills and activations, "
+                   "and can place fractional lots. The ceiling applies to the same delivery days with a fully delivered activation profile.")
 
 
 def auction_explorer() -> None:
@@ -569,9 +599,15 @@ def five_market_hindsight() -> None:
     if not paths:
         return
     reports = {path: json.loads(path.read_text(encoding="utf-8")) for path in paths}
+    paths.sort(key=lambda path: (bool(reports[path].get("prior_session_tape")), reports[path]["last"]), reverse=True)
     st.subheader("Five-market profit gap")
+    def label(path):
+        run = reports[path]
+        tape = "both session files" if run.get("prior_session_tape") else "same-session file"
+        return f"{run['first']} to {run['last']} · {tape}"
+
     selected = st.selectbox("Delivery dates", paths, key="five_market_hindsight",
-                            format_func=lambda path: f"{reports[path]['first']} to {reports[path]['last']}")
+                            format_func=label)
     report = reports[selected]
     labels = {"rolling_eur": "Rolling strategy", "fixed_five_market_eur": "Ceiling · same day-ahead schedule",
               "full_five_market_eur": "Ceiling · all five markets"}
@@ -756,7 +792,8 @@ def main() -> None:
                       "continuous_recovery_july": "Continuous recovery · July afternoon orders",
                       "continuous_recovery_july_near_gate": "Continuous recovery · July near market close",
                       "rolling_continuous_july": "Rolling continuous trading · July",
-                      "rolling_continuous_august": "Rolling continuous trading · August 1–16"}
+                      "rolling_continuous_august": "Rolling continuous trading · August 1–16",
+                      "rolling_continuous_august_sessions": "Rolling continuous trading · August 1–16 · Both session files"}
             indices = {path.parent.name: i for i, path in enumerate(options)}
             preferred = next((indices[key] for key in ("auction_stack_november", "ida1_recovery_november", "ida1")
                               if key in indices), 0)
@@ -776,6 +813,8 @@ def main() -> None:
                        f"{metadata['battery']['export_mw']:g} MW / {metadata['battery']['usable_mwh']:g} MWh")
             if rolling:
                 st.caption("Orders are replayed against historical trades. Continuous prices and liquidity use earlier trade prints.")
+                if metadata["rolling_continuous"].get("prior_session_tape"):
+                    st.caption("Includes trades from the preceding OMIE session when its archive is available.")
             elif stack:
                 st.caption("Simulated fills. P&L includes modeled wear, fees and residual imbalance settlement.")
             elif intraday:

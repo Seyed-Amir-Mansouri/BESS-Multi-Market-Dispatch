@@ -6,7 +6,7 @@ import pandas as pd
 from pyomo.opt import SolverResults, TerminationCondition
 
 from bess_optimizer.dispatch import Battery, TradingCosts, make_solver
-from bess_optimizer.five_market_benchmark import Opportunity, TradingBatch, solve_benchmark
+from bess_optimizer.five_market_benchmark import FixedReserve, Opportunity, TradingBatch, solve_benchmark
 
 
 class FiveMarketBenchmarkTest(unittest.TestCase):
@@ -53,3 +53,14 @@ class FiveMarketBenchmarkTest(unittest.TestCase):
                                  ("highs", Mock(solve=Mock(return_value=results))), fixed_day_ahead=prices)
         self.assertIsNone(result.feasible_eur)
         self.assertEqual(result.upper_eur, 250.0)
+
+    def test_fixed_reserve_uses_gross_metering_and_preserves_awarded_power(self):
+        prices = np.full(2, 40.)
+        battery = Battery(4, 4, 4, 2, .8, .8)
+        reserve = FixedReserve(np.zeros(2), 50., 10., np.array([[4., 4.], [0., 0.]]),
+                               np.array([[.5, .5], [0., 0.]]), np.array([[200., 50.], [0., 0.]]), True)
+        batch = TradingBatch(pd.Timestamp("2026-08-03T20:00:00Z"), (Opportunity(0, 0, .5, 0, 500),), "Continuous")
+        result = solve_benchmark(prices, prices, prices, [batch], 1, 2, battery, TradingCosts(wear_eur_mwh_discharged=0),
+                                 0, self.solver, fixed_reserve=reserve)
+        self.assertAlmostEqual(result.feasible_eur, 50 + 10 + 75 - .28125 * 40)
+        self.assertAlmostEqual(result.upper_eur, result.feasible_eur)
