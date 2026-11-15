@@ -251,6 +251,7 @@ def balancing_screen() -> None:
     chart(px.line(data.rename(columns={"reserve_up_mw": "Upward", "reserve_down_mw": "Downward"}),
                   x="delivery_utc", y=["Upward", "Downward"]), y="Available power (MW)")
     reserve_portfolio()
+    reserve_trading_replay()
 
 
 def reserve_portfolio() -> None:
@@ -274,6 +275,27 @@ def reserve_portfolio() -> None:
         "reserve_up_mw": "Upward", "reserve_down_mw": "Downward",
     })
     chart(px.line(data, x="delivery_utc", y=["Upward", "Downward"]), y="Joint reserve offers (MW)")
+
+
+def reserve_trading_replay() -> None:
+    path = ROOT / "runs" / "reserve_replay_november" / "reserve_replay.json"
+    if not path.exists():
+        return
+    report = json.loads(path.read_text(encoding="utf-8"))
+    st.subheader("Energy trades with reserve commitments")
+    st.caption(f"{report['days']} delivery days · {report['activation_minutes']} minute activation stress · "
+               f"{report['recovery_quarters'] * 15} minutes kept free for charge recovery. "
+               "The replay treats the modeled offers as awards. Actual capacity and activation payments require unit records.")
+    profit, risk, recovery = st.columns(3)
+    change = report["energy_eur"] - report["control_energy_eur"]
+    profit.metric("Energy profit with reserve protection", money(report["energy_eur"]), f"{change:+,.2f} € vs control")
+    risk.metric("Days at risk without protection", f"{report['unprotected_days_at_risk']} of {report['days']}")
+    recovery.metric("Worst charge recovery cost", money(report["worst_recovery_eur"]))
+    daily = pd.read_csv(path.with_name("reserve_replay_daily.csv")).rename(columns={
+        "energy_eur": "Energy trades with reserve protection", "control_energy_eur": "Energy trades without reserve protection",
+    })
+    chart(px.line(daily, x="date", y=["Energy trades with reserve protection", "Energy trades without reserve protection"]),
+          y="Daily energy profit (€)")
 
 
 def auction_explorer() -> None:

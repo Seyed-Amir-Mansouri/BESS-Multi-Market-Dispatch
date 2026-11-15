@@ -10,7 +10,7 @@ import pandas as pd
 import pyomo.environ as pyo
 
 from .auction_calibration import rolling_quantiles
-from .auction_history import confirmed_issues, gate_times, intraday_fit_history
+from .auction_history import confirmed_issues, gate_times, intraday_fit_history, report_times
 from .dispatch import Battery, TradingCosts, battery_model, load_solution, make_solver, solve_dispatch
 from .forecast import QUANTILES, fit_forecast
 from .ida1 import (
@@ -132,7 +132,7 @@ def fit_auction(auctions, esios, gas, market, archive, settings, *, weather=None
 
 
 def auction_order(stage, timeline, schedule, battery, costs, assumptions, solver, risk_weight,
-                  max_terminal_error_mwh=None, *, acceptance_quantile=None, recovery_start=None):
+                  max_terminal_error_mwh=None, *, acceptance_quantile=None, recovery_start=None, reserve=None):
     rows, estimate, (volume, premium, paths) = stage
     positions = timeline.get_indexer(rows.index)
     if (positions < 0).any():
@@ -150,11 +150,11 @@ def auction_order(stage, timeline, schedule, battery, costs, assumptions, solver
                                       full_volume, premium, battery, costs, assumptions,
                                       acceptance_quantile=acceptance_quantile)
     return make_bids(current, hours, full_estimate, battery, costs, assumptions, solver,
-                     economics, risk_weight, max_terminal_error_mwh, recovery_start=recovery_start)
+                     economics, risk_weight, max_terminal_error_mwh, recovery_start=recovery_start, reserve=reserve)
 
 
 def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, solver, risk_weight, prior_issue,
-                max_terminal_error_mwh=None, *, acceptance_quantile=None, order_policy=None, recovery_start=None):
+                max_terminal_error_mwh=None, *, acceptance_quantile=None, order_policy=None, recovery_start=None, reserve=None):
     rows, _, inputs = stage
     positions = timeline.get_indexer(rows.index)
     if (positions < 0).any():
@@ -170,9 +170,14 @@ def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, 
         reason = "Previous auction fill publication unverified at gate"
     elif inputs is not None:
         offered, limits = auction_order(stage, timeline, schedule, battery, costs, assumptions, solver, risk_weight,
-                                        max_terminal_error_mwh, acceptance_quantile=acceptance_quantile, recovery_start=recovery_start)
+                                        max_terminal_error_mwh, acceptance_quantile=acceptance_quantile, recovery_start=recovery_start,
+                                        reserve=reserve)
         if order_policy is not None:
-            offered, limits = order_policy(market, timeline, schedule, offered, limits)
+            proposed, limits = order_policy(market, timeline, schedule, offered, limits)
+            if reserve is not None:
+                proposed = np.where(proposed * offered > 0, np.sign(offered) * np.minimum(np.abs(proposed), np.abs(offered)), 0)
+                limits = np.where(proposed != 0, limits, np.nan)
+            offered = proposed
         reason = "Bids submitted" if np.any(offered) else "No bids selected"
     fills = np.zeros(len(timeline))
     fills[positions] = clear_bids(offered[positions], limits[positions], prices[positions],
@@ -277,7 +282,8 @@ def solve_auction_plan(da_prices, coefficients, battery, costs, assumptions, sol
 
 
 def replay_auction_day(rows, stages, day, battery, costs, assumptions, solver, risk_weight,
-                       max_terminal_error_mwh=None, *, acceptance_quantile=None, order_policy=None):
+                       max_terminal_error_mwh=None, *, acceptance_quantile=None, order_policy=None, reserve=None,
+                       recovery_start=0, ida1_snapshot=None):
     """Settle each stage of a delivery day from the same starting day-ahead schedule."""
     timeline = pd.DatetimeIndex(rows["delivery_utc"])
     if (not timeline.equals(pd.DatetimeIndex(Market.DAY_AHEAD.periods(day.date())))
@@ -291,17 +297,32 @@ def replay_auction_day(rows, stages, day, battery, costs, assumptions, solver, r
     first_period, issue, ledger = 0, None, {}
     yield rows.assign(**settle(rows, da, schedule, cash, battery, costs, assumptions, solver, 0), strategy=BASELINE)
     for market, label in zip(AUCTIONS, STACK_LABELS, strict=True):
+        protected = reserve if market != Market.IDA1 else None
+        recovery = max(recovery_start, protected.recovery_start if protected is not None else 0) if market != Market.IDA1 else 0
         stage = stages[market][day]
-        fills, trade, new_entries, issue = bid_at_gate(
-            market, stage, timeline, schedule, battery, costs, assumptions, solver, risk_weight, issue,
-            max_terminal_error_mwh, acceptance_quantile=acceptance_quantile, order_policy=order_policy,
-        )
+        if market == Market.IDA1 and ida1_snapshot is not None:
+            if not timeline.equals(pd.DatetimeIndex(ida1_snapshot["delivery_utc"])):
+                raise ValueError("The recorded IDA1 positions must align with the day-ahead schedule")
+            new_entries = {key: ida1_snapshot[key].to_numpy() for key in ida1_snapshot if key.startswith("ida1_")}
+            fills = new_entries["ida1_filled_mwh"]
+            trade = new_entries["ida1_trade_eur"] - new_entries["ida1_fee_eur"]
+            if not np.allclose(da + fills, ida1_snapshot["scheduled_mwh"], atol=1e-6, rtol=0):
+                raise ValueError("The recorded IDA1 fills do not reconcile with the open energy position")
+            bid = new_entries["ida1_bid_mw"] != 0
+            reports = report_times(ida1_snapshot.loc[bid, "ida1_position_known_at"])
+            issue = None if not bid.any() else (reports.max() if reports.notna().all() else pd.NaT)
+        else:
+            fills, trade, new_entries, issue = bid_at_gate(
+                market, stage, timeline, schedule, battery, costs, assumptions, solver, risk_weight, issue,
+                max_terminal_error_mwh, acceptance_quantile=acceptance_quantile, order_policy=order_policy,
+                recovery_start=recovery, reserve=protected,
+            )
         schedule += fills
         cash += trade
         ledger.update(new_entries)
         if np.any(fills):
             first_period = int(timeline.get_indexer(stage[0].index)[0])
-        physical = settle(rows, da, schedule, cash, battery, costs, assumptions, solver, first_period)
+        physical = settle(rows, da, schedule, cash, battery, costs, assumptions, solver, max(first_period, recovery))
         yield rows.assign(**ledger, **physical, strategy=label)
 
 

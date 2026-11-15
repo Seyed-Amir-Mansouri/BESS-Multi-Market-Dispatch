@@ -1,9 +1,14 @@
 import unittest
+from itertools import product
 
 import numpy as np
+import pandas as pd
 
-from bess_optimizer.dispatch import Battery, make_solver
+from bess_optimizer.dispatch import Battery, TradingCosts, make_solver
+from bess_optimizer.ida1 import AuctionAssumptions, make_bids, scheduled_dispatch
 from bess_optimizer.reserve import reserve_plan, stress_margins
+from bess_optimizer.reserve_commitment import ReserveCommitment
+from bess_optimizer.reserve_replay import burst_recovery_cost
 
 
 class ReservePlanTest(unittest.TestCase):
@@ -45,3 +50,29 @@ class ReservePlanTest(unittest.TestCase):
         up, down, _ = reserve_plan([0., 0.], np.ones((2, 2)), Battery(), 1, 2., self.solver, qualified_mw=(0., 3.9))
         np.testing.assert_array_equal(up, [0., 0.])
         np.testing.assert_array_equal(down, [3., 3.])
+
+    def test_recovery_prices_only_the_correction_beyond_awarded_activation(self):
+        rows = pd.DataFrame({"scheduled_mwh": np.zeros(3), "imbalance_up": [1000., 100., 100.],
+                             "imbalance_down": [1000., 50., 50.]})
+        battery = Battery(charge_efficiency=1, discharge_efficiency=1)
+        reserve = ReserveCommitment(np.array([4., 0., 0.]), np.zeros(3), 1, 2.)
+        cost, volume, cases = burst_recovery_cost(rows, reserve, battery, TradingCosts(import_eur_mwh=2.), self.solver, 2)
+        self.assertAlmostEqual(cost, 52.)
+        self.assertAlmostEqual(volume, 1.)
+        self.assertEqual(cases, 1)
+
+    def test_reserve_survives_later_orders_with_independent_partial_fills(self):
+        battery = Battery(import_mw=8, export_mw=8, usable_mwh=4, initial_soc_mwh=2)
+        hours = np.full(4, .25)
+        schedule = np.zeros(4)
+        base = scheduled_dispatch(schedule, hours, battery, self.solver)
+        reserve = ReserveCommitment(np.array([2., 2., 0., 0.]), np.zeros(4), 2, 1.5)
+        quantiles = np.tile(np.array([120., 100., -30., -20.])[:, None], (1, 9))
+        offered, _ = make_bids(base, hours, quantiles, battery, TradingCosts(), AuctionAssumptions(), self.solver,
+                               reserve=reserve)
+        self.assertGreater(offered[0], 0.)
+        self.assertLessEqual(offered[0], 6.)
+        for fraction in product((0, .5, 1.), repeat=4):
+            cleared = offered * hours * fraction
+            margins = stress_margins(cleared, reserve.up_mw, reserve.down_mw, battery, 2, 1.5)
+            self.assertGreaterEqual(min(margins), -1e-7)

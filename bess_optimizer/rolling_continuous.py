@@ -5,7 +5,7 @@ import hashlib
 import json
 from collections import Counter
 from dataclasses import replace
-from datetime import date
+from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -115,7 +115,7 @@ def reopening_time(stage, gate):
 
 def replay_windows(schedule, cash, entries, timeline, tape, start, stop, known_at, battery, costs,
                    assumptions, solver, risk, tolerance, recovery_start, anchor, premiums, mode, slippage,
-                   *, require_reopening_prints=False):
+                   *, require_reopening_prints=False, reserve=None):
     hours = np.full(len(timeline), 0.25)
     for decision, quantiles, volume, observed, closes in continuous_windows(
         timeline, tape, start, stop, anchor, assumptions.opposing_volume_share, use_recent=mode == RECENT,
@@ -127,7 +127,7 @@ def replay_windows(schedule, cash, entries, timeline, tape, start, stop, known_a
                                             settle_at_limit=True, execution_buffer=slippage)
         planned = scheduled_dispatch(schedule, hours, battery, solver)
         offered, limits = make_bids(planned, hours, quantiles, battery, costs, assumptions, solver, economics,
-                                   risk, tolerance, recovery_start=recovery_start)
+                                   risk, tolerance, recovery_start=recovery_start, reserve=reserve)
         for t in np.flatnonzero(offered):
             expiry = min(decision + STEP, stop, closes[t])
             fill = fills_in_window(tape, t, decision, expiry, offered[t], limits[t], assumptions.opposing_volume_share, slippage)
@@ -142,7 +142,7 @@ def replay_windows(schedule, cash, entries, timeline, tape, start, stop, known_a
 
 
 def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, continuous_assumptions, solver,
-               risk, tolerance, mode, slippage):
+               risk, tolerance, mode, slippage, *, reserve=None, reserve_known_at=None):
     timeline = pd.DatetimeIndex(rows["delivery_utc"])
     if not timeline.equals(pd.DatetimeIndex(Market.DAY_AHEAD.periods(day.date()))):
         raise ValueError(f"Incomplete delivery schedule for {day:%Y-%m-%d}")
@@ -154,7 +154,16 @@ def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, c
     schedule = da.copy()
     cash = np.zeros(len(schedule))
     final_close = pd.Timestamp(continuous_gate(timeline[-1]))
-    recovery_start = timeline.searchsorted(final_close)
+    ordinary_recovery = timeline.searchsorted(final_close)
+    recovery_start = ordinary_recovery
+    if reserve is not None:
+        recovery_start = max(recovery_start, reserve.recovery_start)
+        if reserve_known_at is None:
+            normal = datetime.combine(day.date() - timedelta(days=1), time(16, 30), MADRID)
+            reserve_known_at = pd.Timestamp(normal).tz_convert("UTC")
+        reserve_known_at = pd.Timestamp(reserve_known_at)
+        if reserve_known_at.utcoffset() is None or reserve_known_at >= stages[Market.IDA2][day][0]["gate"].iat[0]:
+            raise ValueError("The reserve replay requires a confirmed award timestamp before IDA2")
     issue, reopening, auction_ledger, entries = None, None, {}, []
     day_ahead = earliest_auction["volume_report_issued_at"]
     published = confirmed_issues(day_ahead, Market.DAY_AHEAD.auction_gate(day.date()))
@@ -162,12 +171,15 @@ def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, c
     for market in AUCTIONS:
         gate = pd.Timestamp(market.intraday_gate(day.date())).tz_convert("UTC")
         if mode and reopening is not None and pd.notna(day_ahead_known):
-            replay_windows(schedule, cash, entries, timeline, tape, max(reopening, day_ahead_known), gate, issue, battery, costs,
+            start = max(reopening, day_ahead_known, reserve_known_at) if reserve is not None else max(reopening, day_ahead_known)
+            replay_windows(schedule, cash, entries, timeline, tape, start, gate, issue, battery, costs,
                            continuous_assumptions, solver, risk, tolerance, recovery_start,
-                           anchor, premiums, mode, slippage, require_reopening_prints=True)
+                           anchor, premiums, mode, slippage, require_reopening_prints=True, reserve=reserve)
         stage = stages[market][day]
         fill, value, new_ledger, issue = bid_at_gate(market, stage, timeline, schedule, battery, costs,
-                                                     assumptions, solver, risk, issue, tolerance, recovery_start=recovery_start)
+                                                     assumptions, solver, risk, issue, tolerance,
+                                                     recovery_start=ordinary_recovery if market == Market.IDA1 else recovery_start,
+                                                     reserve=reserve if market != Market.IDA1 else None)
         schedule += fill
         cash += value
         auction_ledger.update(new_ledger)
@@ -175,7 +187,7 @@ def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, c
     if mode and pd.notna(day_ahead_known):
         replay_windows(schedule, cash, entries, timeline, tape, max(reopening, day_ahead_known), final_close, issue, battery, costs,
                        continuous_assumptions, solver, risk, tolerance, recovery_start,
-                       anchor, premiums, mode, slippage, require_reopening_prints=True)
+                       anchor, premiums, mode, slippage, require_reopening_prints=True, reserve=reserve)
     physical = settle(rows, da, schedule, cash, battery, costs, assumptions, solver, recovery_start)
     labels = {"bid_mw": "continuous_bid_mw", "filled_mwh": "continuous_filled_mwh", "trade_eur": "continuous_trade_eur",
               "fee_eur": "continuous_fee_eur"}

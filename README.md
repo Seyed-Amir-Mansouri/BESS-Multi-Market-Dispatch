@@ -171,6 +171,13 @@ Run `python -m bess_optimizer.reserve --solver highs` after preparing `runs/auct
 
 Use `--max-up-mw` and `--max-down-mw` for the qualified power at the site. The reference run uses the rated battery power as the cap in each direction. Use `--allow-mode-switch` for assets qualified to reverse between charging and discharging during activation. `--terminal-margin` sets the permitted difference from starting charge. The daily ledger records the minimum physical and terminal charge margins from the independent activation replay.
 
+```powershell
+.\.venv\Scripts\python.exe -m bess_optimizer.reserve --solver highs --recovery-quarters 5 --output runs/reserve_recovery_november
+.\.venv\Scripts\python.exe -m bess_optimizer.reserve_replay --solver highs
+```
+
+This test treats every modeled reserve offer as an award. It compares energy profit on the same dates with and without reserve protection at IDA2 and IDA3. When sizing an energy order, the optimizer preserves awarded power and charge even with partial fills and one full activation burst. The final 75 minutes stay free of reserve so the battery can restore charge. The replay prices the extra recovery energy at historical imbalance rates and applies metered charges and wear. Capacity and activation payments require separate unit records. The same reserve constraints are available to continuous order sizing. The November replay uses auctions because the local November inputs lack complete continuous trade records. [Reserve and imbalance settlement rules](https://www.boe.es/eli/es/res/2026/07/30/(4))
+
 ## Commercial validation
 
 The public ESIOS terms expressly prohibit commercial use of the site data and services. Before selling or operating the product commercially, verify whether a separate agreement covers the intended use or substitute an appropriately licensed feed. The replay commands accept local input files through `--auctions`, `--esios`, `--gas`, and the balancing command's `--data`. Keep downloaded archives, forecasts trained on research data, and research results out of customer distributions until the applicable rights are confirmed. OMIE's public information terms condition use on preservation of the original content. Review MIBGAS's terms separately for any gas feed used in the product. [ESIOS terms](https://www.esios.ree.es/es/aviso-legal-y-politica-de-privacidad) · [OMIE terms](https://www.omie.es/index.php/es/aviso-legal) · [MIBGAS terms](https://www.mibgas.es/en/cccontent/legal-notice)

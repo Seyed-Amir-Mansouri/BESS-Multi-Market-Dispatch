@@ -135,7 +135,7 @@ def estimate_bid_economics(da_prices, quantiles, price_paths, volume, recovery_p
 
 
 def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, economics=None, risk_weight=0.0,
-              max_terminal_error_mwh=None, *, recovery_start=None):
+              max_terminal_error_mwh=None, *, recovery_start=None, reserve=None):
     """Choose incremental positions using the forecast, with feasible power and SOC under any fills."""
     hours = np.asarray(hours, dtype=float)
     base_net = baseline.exported_mwh - baseline.imported_mwh
@@ -197,6 +197,8 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
     model.sell_power = pyo.Constraint(
         model.period, rule=lambda m, t: m.sell[t] <= max(0, battery.export_mw * hours[t] - base_net[t])
     )
+    if reserve is not None:
+        reserve.protect_orders(model, base_net, hours, battery, recovery_start)
     median = quantiles[:, 4]
     if economics is None:
         buy_value = -median - assumptions.fee_eur_mwh

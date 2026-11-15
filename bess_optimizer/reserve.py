@@ -14,14 +14,11 @@ from .auction_stack import STACK_LABELS
 from .dispatch import Battery, load_solution, make_solver
 from .market import MADRID, Market
 from .omie import atomic_write
+from .reserve_commitment import charge_change
 
 QUARTER_HOURS = 0.25
 RESERVE_DURATIONS = (15, 30, 60)
 PRICE_FIELDS = ("afrr_reserve_up_price_q50", "afrr_reserve_down_price_q50")
-
-
-def charge_change(net_mwh, battery):
-    return np.maximum(-net_mwh, 0) * battery.charge_efficiency - np.maximum(net_mwh, 0) / battery.discharge_efficiency
 
 
 def stress_margins(schedule, up, down, battery, periods, terminal_margin):
@@ -43,13 +40,15 @@ def stress_margins(schedule, up, down, battery, periods, terminal_margin):
     return float(physical), float(terminal)
 
 
-def reserve_plan(schedule, price, battery, periods, terminal_margin, solver, *, allow_mode_switch=False, qualified_mw=None):
+def reserve_plan(schedule, price, battery, periods, terminal_margin, solver, *, allow_mode_switch=False, qualified_mw=None,
+                 recovery_periods=0):
     """Maximize forecast-weighted MW while protecting the day against one full reserve burst."""
     schedule = np.asarray(schedule, dtype=float)
     price = np.asarray(price, dtype=float)
     if (schedule.ndim != 1 or not len(schedule) or price.shape != (len(schedule), 2)
             or not np.isfinite(schedule).all() or not np.isfinite(price).all()
-            or not 1 <= periods <= len(schedule) or not np.isfinite(terminal_margin) or terminal_margin < 0):
+            or not 1 <= periods <= len(schedule) or not 0 <= recovery_periods < len(schedule)
+            or not np.isfinite(terminal_margin) or terminal_margin < 0):
         raise ValueError("Reserve planning needs a valid schedule, price weights, duration and terminal margin")
     power = schedule / QUARTER_HOURS
     baseline = charge_change(schedule, battery)
@@ -68,6 +67,9 @@ def reserve_plan(schedule, price, battery, periods, terminal_margin, solver, *, 
         down_cap = np.where(power > 1e-8, np.minimum(down_cap, power), down_cap)
     up_cap = np.where(price[:, 0] > 0, np.floor(up_cap + 1e-7), 0)
     down_cap = np.where(price[:, 1] > 0, np.floor(down_cap + 1e-7), 0)
+    if recovery_periods:
+        up_cap[-recovery_periods:] = 0
+        down_cap[-recovery_periods:] = 0
     model = pyo.ConcreteModel()
     model.period = pyo.RangeSet(0, len(schedule) - 1)
     model.up = pyo.Var(model.period, domain=pyo.NonNegativeIntegers, bounds=lambda _, t: (0, up_cap[t]))
@@ -98,6 +100,15 @@ def reserve_plan(schedule, price, battery, periods, terminal_margin, solver, *, 
     upper = np.clip(battery.usable_mwh - soc, 0, None)
     lower[-1] = max(0, min(lower[-1], soc[-1] - battery.initial_soc_mwh + terminal_margin))
     upper[-1] = max(0, min(upper[-1], battery.initial_soc_mwh + terminal_margin - soc[-1]))
+    if recovery_periods:
+        t = len(schedule) - recovery_periods - 1
+        remaining = recovery_periods * QUARTER_HOURS
+        recoverable_low = soc[t] - battery.initial_soc_mwh + remaining * battery.import_mw * charge
+        recoverable_high = battery.initial_soc_mwh - soc[t] + remaining * battery.export_mw * discharge
+        if min(recoverable_low, recoverable_high) < -1e-6:
+            raise ValueError("The energy position requires a longer final charge recovery window")
+        lower[t] = min(lower[t], max(0, recoverable_low))
+        upper[t] = min(upper[t], max(0, recoverable_high))
     remaining_lower = np.minimum.accumulate(lower[::-1])[::-1]
     remaining_upper = np.minimum.accumulate(upper[::-1])[::-1]
     for first in model.period:
@@ -110,7 +121,7 @@ def reserve_plan(schedule, price, battery, periods, terminal_margin, solver, *, 
     model.objective = pyo.Objective(expr=sum(price[t, 0] * model.up[t] + price[t, 1] * model.down[t]
                                              for t in model.period), sense=pyo.maximize)
     load_solution(model, solver)
-    up, down = (np.array([pyo.value(var[t]) for t in model.period]) for var in (model.up, model.down))
+    up, down = (np.rint([pyo.value(var[t]) for t in model.period]).astype(int) for var in (model.up, model.down))
     margins = stress_margins(schedule, up, down, battery, periods, terminal_margin)
     if min(margins) < -1e-6:
         raise RuntimeError("Independent activation replay failed the reserve schedule's charge limits")
@@ -163,7 +174,7 @@ def run(args):
         for minutes in RESERVE_DURATIONS:
             up, down, (physical, terminal) = reserve_plan(schedule, price, battery, minutes // 15,
                                                           args.terminal_margin, solver, allow_mode_switch=args.allow_mode_switch,
-                                                          qualified_mw=qualified)
+                                                          qualified_mw=qualified, recovery_periods=args.recovery_quarters)
             entries.append(rows[["date", "delivery_utc", "scheduled_mwh"]].assign(duration_minutes=minutes,
                                                                                  reserve_up_mw=up, reserve_down_mw=down))
             capacity.append({"date": day.date().isoformat(), "duration_minutes": minutes, "min_soc_margin_mwh": physical,
@@ -181,6 +192,7 @@ def run(args):
               "capacity": reports, "skipped": skipped, "terminal_margin_mwh": args.terminal_margin,
               "allow_mode_switch": args.allow_mode_switch, "solver": solver[0],
               "max_up_mw": qualified[0], "max_down_mw": qualified[1],
+              "recovery_quarters": args.recovery_quarters,
               "train_end": forecast["train_end"], "calibration_end": forecast["calibration_end"]}
     for name, result in (("reserve_intervals.csv", data), ("reserve_daily.csv", pd.DataFrame(capacity))):
         atomic_write(args.output / name, result.to_csv(index=False).encode("utf-8"))
@@ -197,11 +209,14 @@ def main():
     parser.add_argument("--allow-mode-switch", action="store_true", help="Allow full activation to reverse charge or discharge")
     parser.add_argument("--max-up-mw", type=float, help="Site's qualified upward capacity")
     parser.add_argument("--max-down-mw", type=float, help="Site's qualified downward capacity")
+    parser.add_argument("--recovery-quarters", type=int, default=0, help="Leave these final periods free of reserve awards")
     parser.add_argument("--solver", default="auto", choices=("auto", "highs", "gurobi"))
     args = parser.parse_args()
     limits = [args.terminal_margin, *(mw for mw in (args.max_up_mw, args.max_down_mw) if mw is not None)]
     if not np.isfinite(limits).all() or min(limits) < 0:
         parser.error("Terminal margin and reserve limits must be finite and nonnegative")
+    if args.recovery_quarters < 0:
+        parser.error("The final recovery interval count must be nonnegative")
     run(args)
 
 

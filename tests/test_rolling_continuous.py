@@ -7,6 +7,7 @@ import pandas as pd
 
 from bess_optimizer.dispatch import Battery, TradingCosts, make_solver
 from bess_optimizer.ida1 import AuctionAssumptions, scheduled_dispatch
+from bess_optimizer.reserve_commitment import ReserveCommitment
 from bess_optimizer.rolling_continuous import RECENT, price_snapshot, read_tape, replay_windows
 
 
@@ -66,3 +67,11 @@ class RollingContinuousTest(unittest.TestCase):
         replay_windows(np.zeros(4), np.zeros(4), blocked, timeline, tape, self.decision, stop, self.decision,
                        battery, costs, assumed, solver, 0., 2., 0, np.full(4, 50.), np.array([10., 10.]), RECENT, 2.)
         self.assertEqual(blocked, [])
+
+        protected_schedule, protected_orders = np.zeros(4), []
+        reserve = ReserveCommitment(np.array([0., 20., 0., 0.]), np.zeros(4), 1, 5.)
+        replay_windows(protected_schedule, np.zeros(4), protected_orders, timeline, tape, self.decision, stop, None,
+                       battery, costs, assumed, solver, 0., 2., 0, np.full(4, 50.), np.array([10., 10.]), RECENT, 2.,
+                       reserve=reserve)
+        self.assertEqual(protected_schedule[1], 0.)
+        self.assertTrue(all(order["bid_mw"] <= 0. for order in protected_orders))
