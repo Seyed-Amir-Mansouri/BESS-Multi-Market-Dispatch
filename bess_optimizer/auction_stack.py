@@ -19,6 +19,7 @@ from .ida1 import (
 )
 from .market import Market
 from .omie import atomic_write
+from .reserve_repair import corrective_bids
 from .settlement import energy_settlement
 from .weather import WEATHER_COLUMNS, weather_features
 
@@ -132,7 +133,8 @@ def fit_auction(auctions, esios, gas, market, archive, settings, *, weather=None
 
 
 def auction_order(stage, timeline, schedule, battery, costs, assumptions, solver, risk_weight,
-                  max_terminal_error_mwh=None, *, acceptance_quantile=None, recovery_start=None, reserve=None):
+                  max_terminal_error_mwh=None, *, acceptance_quantile=None, recovery_start=None, reserve=None,
+                  corrective=False):
     rows, estimate, (volume, premium, paths) = stage
     positions = timeline.get_indexer(rows.index)
     if (positions < 0).any():
@@ -145,10 +147,12 @@ def auction_order(stage, timeline, schedule, battery, costs, assumptions, solver
     full_paths[:, positions] = paths
     full_volume = np.zeros((len(timeline), 2))
     full_volume[positions] = volume
-    current = scheduled_dispatch(schedule, hours, battery, solver)
     economics = estimate_bid_economics(rows["da_price"].to_numpy(), full_estimate, full_paths,
                                       full_volume, premium, battery, costs, assumptions,
                                       acceptance_quantile=acceptance_quantile)
+    if corrective:
+        return corrective_bids(schedule, hours, battery, economics, reserve, recovery_start, max_terminal_error_mwh, solver)
+    current = scheduled_dispatch(schedule, hours, battery, solver)
     return make_bids(current, hours, full_estimate, battery, costs, assumptions, solver,
                      economics, risk_weight, max_terminal_error_mwh, recovery_start=recovery_start, reserve=reserve)
 
@@ -167,6 +171,7 @@ def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, 
     prices[positions] = rows["ida_price"].where(rows["ida_status"].eq("cleared"))
     gate = rows["gate"].iloc[0]
     reason = "Day-ahead publication unverified at gate"
+    corrective = False
     if prior_issue is not None and (pd.isna(prior_issue) or prior_issue >= gate):
         reason = "Previous auction fill publication unverified at gate"
     elif inputs is not None:
@@ -175,23 +180,30 @@ def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, 
             position, reserve, feasible = activation_observer.planning_position(
                 schedule, timeline, gate, battery, recovery_start, max_terminal_error_mwh, market.value,
             )
-        if feasible:
+        corrective = not feasible and activation_observer.corrective_trades
+        if feasible or corrective:
             offered, limits = auction_order(stage, timeline, position, battery, costs, assumptions, solver, risk_weight,
                                             max_terminal_error_mwh, acceptance_quantile=acceptance_quantile,
-                                            recovery_start=recovery_start, reserve=reserve)
+                                            recovery_start=recovery_start, reserve=reserve, corrective=corrective)
             if order_policy is not None:
                 proposed, limits = order_policy(market, timeline, schedule, offered, limits)
                 if reserve is not None:
                     proposed = np.where(proposed * offered > 0, np.sign(offered) * np.minimum(np.abs(proposed), np.abs(offered)), 0)
                     limits = np.where(proposed != 0, limits, np.nan)
                 offered = proposed
-            reason = "Bids submitted" if np.any(offered) else "No bids selected"
+            if corrective:
+                reason = "Corrective bids submitted" if np.any(offered) else "No corrective bid available"
+            else:
+                reason = "Bids submitted" if np.any(offered) else "No bids selected"
         else:
             reason = "Observed charge cannot protect existing commitments"
     fills = np.zeros(len(timeline))
     fills[positions] = clear_bids(offered[positions], limits[positions], prices[positions],
                                  rows["ida_buy_volume"].to_numpy(), rows["ida_sell_volume"].to_numpy(),
                                  hours[positions], assumptions)
+    if corrective:
+        activation_observer.record_correction(position, reserve, hours, battery, recovery_start,
+                                              max_terminal_error_mwh, offered, fills)
     if np.any(offered):
         issue = rows["ida_published_at"]
         prior_issue = issue.max() if issue.notna().all() else pd.NaT

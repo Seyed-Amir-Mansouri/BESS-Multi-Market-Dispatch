@@ -54,20 +54,24 @@ class ReserveCommitment:
         """Check whether leaving the position unchanged still covers reserve and recovery."""
         lower, upper, loss, gain = self.protection(baseline, hours, battery)
         soc = battery.initial_soc_mwh + np.cumsum(charge_change(baseline, battery))
-        lo, hi = soc - loss, soc + gain
-        target = battery.initial_soc_mwh
+        minimum, maximum = self.inventory_limits(hours, battery, loss, gain, recovery_start, terminal_tolerance)
         eps = 1e-7
-        if (np.any(baseline < lower - eps) or np.any(baseline > upper + eps)
-                or lo.min() < -eps or hi.max() > battery.usable_mwh + eps
-                or lo[-1] < target - self.terminal_margin_mwh - eps or hi[-1] > target + self.terminal_margin_mwh + eps):
-            return False
-        if terminal_tolerance is not None and abs(soc[-1] - target) > terminal_tolerance + eps:
-            return False
+        return bool(np.all(baseline >= lower - eps) and np.all(baseline <= upper + eps)
+                    and np.all(soc >= minimum - eps) and np.all(soc <= maximum + eps))
+
+    def inventory_limits(self, hours, battery, loss, gain, recovery_start, terminal_tolerance):
+        target = battery.initial_soc_mwh
+        minimum, maximum = loss.copy(), battery.usable_mwh - gain
+        minimum[-1] = max(minimum[-1], target - self.terminal_margin_mwh + loss[-1])
+        maximum[-1] = min(maximum[-1], target + self.terminal_margin_mwh - gain[-1])
+        if terminal_tolerance is not None:
+            minimum[-1] = max(minimum[-1], target - terminal_tolerance)
+            maximum[-1] = min(maximum[-1], target + terminal_tolerance)
         if recovery_start:
-            remaining = hours[recovery_start:].sum()
-            return (lo[recovery_start - 1] >= target - remaining * battery.import_mw * battery.charge_efficiency - eps
-                    and hi[recovery_start - 1] <= target + remaining * battery.export_mw / battery.discharge_efficiency + eps)
-        return True
+            t, remaining = recovery_start - 1, hours[recovery_start:].sum()
+            minimum[t] = max(minimum[t], target - remaining * battery.import_mw * battery.charge_efficiency + loss[t])
+            maximum[t] = min(maximum[t], target + remaining * battery.export_mw / battery.discharge_efficiency - gain[t])
+        return minimum, maximum
 
     def protect_orders(self, model, baseline, hours, battery, recovery_start):
         """Use worst partial fills and the most adverse single activation at each checkpoint."""

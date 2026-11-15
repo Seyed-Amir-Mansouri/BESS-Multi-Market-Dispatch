@@ -4,15 +4,40 @@ from datetime import UTC, date, datetime
 import numpy as np
 import pandas as pd
 
-from bess_optimizer.auction_stack import score_auction_forecast, solve_auction_plan
+from bess_optimizer.auction_stack import bid_at_gate, score_auction_forecast, solve_auction_plan
 from bess_optimizer.balancing import reserve_headroom
 from bess_optimizer.continuous import execute_order, recovery_windows
 from bess_optimizer.dispatch import Battery, TradingCosts, make_solver, solve_dispatch
 from bess_optimizer.ida1 import AuctionAssumptions, dispatch_after_fills, scheduled_dispatch
 from bess_optimizer.market import Market, continuous_gate
+from bess_optimizer.reserve_activation import ActivationObserver
+from bess_optimizer.reserve_commitment import ReserveCommitment
 
 
 class MarketExecutionTest(unittest.TestCase):
+    def test_later_auction_books_a_corrective_fill_at_the_clearing_price(self):
+        timeline = pd.date_range("2026-08-02T08:00:00Z", periods=6, freq="15min")
+        gate = timeline[2] + pd.Timedelta(seconds=1)
+        rows = pd.DataFrame({"gate": gate, "ida_status": "cleared", "ida_price": 100., "da_price": 100.,
+                             "ida_buy_volume": 20., "ida_sell_volume": 20.,
+                             "ida_published_at": gate + pd.Timedelta(minutes=1)}, index=timeline[3:4])
+        estimates = np.full((1, 9), 100.)
+        stage = rows, estimates, (np.full((1, 2), 20.), np.zeros(2), estimates.T)
+        battery = Battery(4, 4, 4, 2, 1, 1)
+        award = ReserveCommitment(np.array([4., 0., 0., 0., 0., 0.]), np.zeros(6), 1, 2.)
+        fractions = np.zeros((6, 2))
+        fractions[0, 0] = 1.
+        observer = ActivationObserver(award, fractions, np.zeros_like(fractions), True, corrective_trades=True)
+        assumptions = AuctionAssumptions(opposing_volume_share=.5, fee_eur_mwh=.1)
+        filled, cash, ledger, known = bid_at_gate(Market.IDA3, stage, timeline, np.zeros(6), battery, TradingCosts(),
+                                                 assumptions, make_solver("highs"), 0., None, .25, recovery_start=5,
+                                                 reserve=award, activation_observer=observer)
+        self.assertAlmostEqual(filled.sum(), -.75)
+        self.assertAlmostEqual(cash.sum(), -.75 * 100.1)
+        self.assertEqual(ledger["ida3_status"], "Corrective bids submitted")
+        self.assertEqual(known, rows["ida_published_at"].iat[0])
+        self.assertTrue(observer.records[0]["corrective_restored_margin"])
+
     def test_unavailable_and_cancelled_auctions_have_no_score(self):
         rows = pd.DataFrame({"da_known": [False, True], "ida_status": ["cleared", "cancelled"],
                              "ida_price": [12.0, np.nan]})

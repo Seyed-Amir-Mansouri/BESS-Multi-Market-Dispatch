@@ -21,6 +21,7 @@ from .ida1 import AuctionAssumptions, BASELINE, estimate_bid_economics, make_bid
 from .market import MADRID, Market, continuous_gate
 from .omie import atomic_write
 from .reserve_activation import activation_ledger
+from .reserve_repair import corrective_bids
 
 RECENT = "Continuous trading with recent prices"
 ANCHOR = "Continuous trading with day-ahead prices"
@@ -152,17 +153,23 @@ def replay_windows(schedule, cash, entries, timeline, tape, start, stop, known_a
         if known_at is not None and (pd.isna(known_at) or known_at >= decision):
             continue
         position, active_reserve = schedule, reserve
+        corrective = False
         if activation_observer is not None:
             position, active_reserve, feasible = activation_observer.planning_position(
                 schedule, timeline, decision, battery, recovery_start, tolerance, "Continuous",
             )
-            if not feasible:
+            corrective = not feasible and activation_observer.corrective_trades
+            if not feasible and not corrective:
                 continue
         economics = estimate_bid_economics(anchor, quantiles, quantiles.T, volume, premiums, battery, costs, assumptions,
                                             settle_at_limit=True, execution_buffer=slippage)
-        planned = scheduled_dispatch(position, hours, battery, solver)
-        offered, limits = make_bids(planned, hours, quantiles, battery, costs, assumptions, solver, economics,
-                                   risk, tolerance, recovery_start=recovery_start, reserve=active_reserve)
+        if corrective:
+            offered, limits = corrective_bids(position, hours, battery, economics, active_reserve, recovery_start, tolerance, solver)
+            fills = np.zeros(len(timeline))
+        else:
+            planned = scheduled_dispatch(position, hours, battery, solver)
+            offered, limits = make_bids(planned, hours, quantiles, battery, costs, assumptions, solver, economics,
+                                       risk, tolerance, recovery_start=recovery_start, reserve=active_reserve)
         for t in np.flatnonzero(offered):
             expiry = min(decision + STEP, stop, closes[t])
             fill = fills_in_window(tape, t, decision, expiry, offered[t], limits[t], assumptions.opposing_volume_share, slippage)
@@ -170,10 +177,14 @@ def replay_windows(schedule, cash, entries, timeline, tape, start, stop, known_a
             fee = abs(fill) * assumptions.fee_eur_mwh
             schedule[t] += fill
             cash[t] += value - fee
+            if corrective:
+                fills[t] = fill
             entries.append({"strategy": mode, "delivery_utc": timeline[t], "decision_utc": decision, "expiry_utc": expiry,
                             "last_observation_utc": observed[t], "forecast_eur_mwh": quantiles[t, 4],
                             "bid_mw": offered[t], "limit_eur_mwh": limits[t], "filled_mwh": fill,
                             "trade_eur": value, "fee_eur": fee})
+        if corrective:
+            activation_observer.record_correction(position, active_reserve, hours, battery, recovery_start, tolerance, offered, fills)
 
 
 def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, continuous_assumptions, solver,

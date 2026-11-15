@@ -128,3 +128,32 @@ class RollingContinuousTest(unittest.TestCase):
         self.assertFalse(observer.records[0]["position_supports_reserve"])
         self.assertAlmostEqual(charged.records[0]["observed_soc_mwh"], 2.1)
         self.assertGreater(higher_charge[0]["bid_mw"], ordinary[0]["bid_mw"])
+
+    def test_corrective_order_accounts_for_rejection_partial_fill_and_full_fill(self):
+        timeline = pd.date_range("2026-08-16T18:00:00Z", periods=17, freq="15min")
+        stamps = pd.DatetimeIndex([self.decision - pd.Timedelta(minutes=30), self.decision - pd.Timedelta(minutes=10),
+                                  self.decision + pd.Timedelta(seconds=3)]).as_unit("ns").asi8
+        battery = Battery(4, 4, 4, 2, 1, 1)
+        assumptions = AuctionAssumptions(fee_eur_mwh=.1, opposing_volume_share=.5, quote_buffer_eur_mwh=3.,
+                                         final_import_fee_eur_mwh=0.)
+        awards = np.zeros((len(timeline), 2))
+        awards[0, 0] = 4.
+        fractions = np.zeros_like(awards)
+        fractions[0, 0] = 1.
+        reserve = ReserveCommitment(awards[:, 0], awards[:, 1], 1, 2.)
+        for final_price, final_volume, expected_fill, restored in ((210., 20., 0., False), (200., .8, .1, False), (200., 20., .75, True)):
+            with self.subTest(fill=expected_fill):
+                tape = {12: (stamps, np.array([200., 200., final_price]), np.array([20., 20., final_volume]))}
+                observer = ActivationObserver(reserve, fractions, np.zeros_like(awards), True, corrective_trades=True)
+                schedule, entries = np.zeros(len(timeline)), []
+                replay_windows(schedule, np.zeros(len(timeline)), entries, timeline, tape, self.decision,
+                               self.decision + pd.Timedelta(minutes=30), None, battery, TradingCosts(), assumptions,
+                               make_solver("highs"), 0, .25, 15, np.full(len(timeline), 50.), np.array([10., 10.]), RECENT, 2.,
+                               reserve=reserve, activation_observer=observer)
+                self.assertEqual(len(entries), 1)
+                self.assertAlmostEqual(entries[0]["bid_mw"], -3.)
+                self.assertAlmostEqual(schedule[12], -expected_fill)
+                record = observer.records[0]
+                self.assertFalse(record["position_supports_reserve"])
+                self.assertAlmostEqual(record["corrective_filled_mwh"], expected_fill)
+                self.assertEqual(record["corrective_restored_margin"], restored)

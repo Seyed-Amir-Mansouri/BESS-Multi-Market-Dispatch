@@ -129,6 +129,7 @@ class ActivationObserver:
     fractions: np.ndarray
     rates: np.ndarray
     export_first: bool
+    corrective_trades: bool = False
     records: list = field(default_factory=list, init=False)
     result: dict = field(default_factory=dict, init=False)
 
@@ -155,8 +156,16 @@ class ActivationObserver:
         self.records.append({"decision_utc": decision, "stage": stage, "completed_periods": count,
                              "soc_observed_at": ends[count - 1] if count else pd.NaT,
                              "observed_soc_mwh": observed, "scheduled_soc_mwh": scheduled,
-                             "position_supports_reserve": feasible})
+                             "position_supports_reserve": feasible, "corrective_offered_mwh": 0.,
+                             "corrective_filled_mwh": 0., "corrective_restored_margin": False})
         return position, remaining, feasible
+
+    def record_correction(self, position, reserve, hours, battery, recovery_start, tolerance, offered, fills):
+        self.records[-1].update(corrective_offered_mwh=float(np.dot(np.abs(offered), hours)),
+                                corrective_filled_mwh=float(np.abs(fills).sum()),
+                                corrective_restored_margin=reserve.baseline_is_feasible(
+                                    position + fills, hours, battery, recovery_start, tolerance,
+                                ))
 
 
 def activation_ledger(rows, awards, profile, battery, costs, recovery_start, *, export_first):
