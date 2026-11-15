@@ -20,7 +20,8 @@ from .omie import atomic_write
 from .reserve import QUARTER_HOURS, stress_margins
 from .reserve_activation import ActivationObserver, provider_profiles, replay_profile, system_profiles
 from .reserve_commitment import ReserveCommitment
-from .rolling_continuous import RECENT, archive_days, read_tape, recovery_history, recovery_premiums, replay_day, reserve_award_time
+from .rolling_continuous import (RECENT, archive_days, forecast_recovery_prices, read_tape, recovery_history,
+                                 recovery_premiums, replay_day, reserve_award_time)
 from .settlement import energy_settlement
 
 
@@ -134,13 +135,14 @@ def run(args):
         raise ValueError("Hindsight comparison needs a positive time limit, continuous trades and activation history")
     if args.soc_feedback and not (args.system_activations or args.provider_activations):
         raise ValueError("Charge feedback comparison needs activation history")
-    if args.corrective_trades and not args.soc_feedback:
-        raise ValueError("Corrective trades require --soc-feedback")
+    if (args.corrective_trades or args.cost_aware_correction) and not args.soc_feedback:
+        raise ValueError("Correction comparisons require --soc-feedback")
     with (ZipFile(args.continuous_archive) if args.continuous_archive else nullcontext()) as tape:
         run_replay(args, tape)
 
 
 def run_replay(args, book):
+    compare_correction = args.corrective_trades or args.cost_aware_correction
     settings = json.loads((args.baseline / "run.json").read_text(encoding="utf-8"))
     screen = json.loads((args.reserve / "reserve_screen.json").read_text(encoding="utf-8"))
     recovery_quarters = screen.get("recovery_quarters", 0)
@@ -173,6 +175,8 @@ def run_replay(args, book):
         continuous = replace(assumptions, fee_eur_mwh=config["fee_eur_mwh"], opposing_volume_share=config["volume_share"],
                              quote_buffer_eur_mwh=config["quote_buffer_eur_mwh"])
         tape_names, history = archive_days(book), recovery_history(archive, auctions)
+    elif args.cost_aware_correction:
+        history = recovery_history(archive, auctions)
     stages = {market: fit_auction(auctions, esios, gas, market, archive, settings)[0] for market in AUCTIONS}
     dispatch, offers = (pd.read_csv(path, parse_dates=["date"]) for path in (
         args.baseline / "dispatch.csv", args.reserve / "reserve_intervals.csv",
@@ -280,6 +284,10 @@ def run_replay(args, book):
         elif args.soc_feedback:
             replay_args = (rows, day, stages, {}, np.zeros(2), battery, costs, assumptions, assumptions, solver,
                            risk, tolerance, None, 0.)
+        late_prices = None
+        if args.cost_aware_correction:
+            late_prices = forecast_recovery_prices(history, day, pd.DatetimeIndex(rows["delivery_utc"]),
+                                                   rows["price_eur_mwh"].to_numpy(), recovery)
         stress = burst_recovery_cost(direct_protected, award, battery, costs, solver, recovery)
         daily.append({"date": delivery_date, "energy_eur": float(direct_protected["net_eur"].sum()),
                       "control_energy_eur": float(direct_control["net_eur"].sum()), "control_can_deliver": safe_schedule(direct_control),
@@ -316,10 +324,11 @@ def run_replay(args, book):
                         if len(records):
                             feedback_decisions.append(records.assign(**keys))
                         feedback_intervals.append(adjusted.assign(**keys))
-                        if args.corrective_trades:
+                        if compare_correction:
                             repair, candidate = observer, adjusted
                             if blocked:
-                                repair = ActivationObserver(award, *profile, export_first, corrective_trades=True)
+                                repair = ActivationObserver(award, *profile, export_first, corrective_trades=True,
+                                                            recovery_prices=late_prices)
                                 candidate, _ = replay_day(*replay_args, ida1_snapshot=snapshot, recovery_start=recovery,
                                                           reserve=award, activation_observer=repair)
                             corrective_cases.append({**keys, **repair.result, "feedback_fully_delivered": observer.result["fully_delivered"],
@@ -417,18 +426,20 @@ def run_replay(args, book):
         atomic_write(args.output / "soc_feedback_decisions.csv", decision_data.to_csv(index=False).encode("utf-8"))
         intervals = pd.concat(feedback_intervals)
         atomic_write(args.output / "soc_feedback_intervals.csv", intervals.to_csv(index=False).encode("utf-8"))
-    if args.corrective_trades:
+    if compare_correction:
         repaired = pd.DataFrame(corrective_cases)
         selected = repaired.loc[repaired["fully_delivered"] & repaired["feedback_fully_delivered"]]
         matched_orders = selected.groupby("date")["export_first"].nunique()
         paired = selected.loc[selected["date"].isin(matched_orders.index[matched_orders.eq(2)])]
         change = (paired["corrective_eur"] - paired["feedback_eur"]).groupby(paired["export_first"]).sum()
         decision_fields = ["date", "profile_date", "export_first", "decision_utc", "stage", "soc_observed_at",
-                           "observed_soc_mwh", "scheduled_soc_mwh", "completed_periods", "position_supports_reserve",
+                           "observed_soc_mwh", "scheduled_soc_mwh", "completed_periods", "position_supports_reserve", "delivery_at_risk",
                            "corrective_offered_mwh", "corrective_filled_mwh", "corrective_restored_margin"]
         repairs = pd.DataFrame(corrective_decisions, columns=decision_fields)
         report["corrective_trades"] = {"cases": len(repaired), "delivered_cases": int(repaired["fully_delivered"].sum()),
+                                       "policy": "cost_aware" if args.cost_aware_correction else "restore_buffer",
                                        "profit_comparison_days": paired["date"].nunique(), "guard_alerts": len(repairs),
+                                       "delivery_alerts": int(repairs["delivery_at_risk"].sum()),
                                        "orders_submitted_at_decisions": int(repairs["corrective_offered_mwh"].gt(0).sum()),
                                        "decisions_with_fills": int(repairs["corrective_filled_mwh"].gt(0).sum()),
                                        "restored_margin_decisions": int(repairs["corrective_restored_margin"].sum()),
@@ -460,7 +471,9 @@ def main():
     parser.add_argument("--continuous-policy", type=Path, help="Directory with the recorded rolling continuous run settings")
     parser.add_argument("--hindsight-seconds", type=int, help="Time per day for the fixed day-ahead, IDA1 and reserve hindsight ceiling")
     parser.add_argument("--soc-feedback", action="store_true", help="Compare trading with simulated charge observations at each decision")
-    parser.add_argument("--corrective-trades", action="store_true", help="Test risk-reducing bids when the charge guard flags existing commitments")
+    correction = parser.add_mutually_exclusive_group()
+    correction.add_argument("--corrective-trades", action="store_true", help="Test risk-reducing bids when the charge guard flags existing commitments")
+    correction.add_argument("--cost-aware-correction", action="store_true", help="Value buffer-only corrections against forecast late recovery prices")
     parser.add_argument("--solver", choices=("auto", "gurobi", "highs"), default="auto")
     run(parser.parse_args())
 

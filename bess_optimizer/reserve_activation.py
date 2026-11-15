@@ -8,6 +8,7 @@ import pandas as pd
 from .market import MADRID, Market
 from .reserve import QUARTER_HOURS
 from .reserve_commitment import ReserveCommitment, charge_change
+from .reserve_repair import corrective_bids, economic_correction
 from .settlement import energy_settlement
 
 
@@ -130,6 +131,7 @@ class ActivationObserver:
     rates: np.ndarray
     export_first: bool
     corrective_trades: bool = False
+    recovery_prices: np.ndarray | None = None
     records: list = field(default_factory=list, init=False)
     result: dict = field(default_factory=dict, init=False)
 
@@ -152,13 +154,21 @@ class ActivationObserver:
         pending = np.arange(len(schedule)) >= count
         remaining = replace(self.reserve, up_mw=np.where(pending, self.reserve.up_mw, 0.),
                             down_mw=np.where(pending, self.reserve.down_mw, 0.))
-        feasible = remaining.baseline_is_feasible(position, np.full(len(schedule), QUARTER_HOURS), battery, recovery_start, tolerance)
+        feasible, delivery = remaining.position_status(position, np.full(len(schedule), QUARTER_HOURS), battery,
+                                                        recovery_start, tolerance)
         self.records.append({"decision_utc": decision, "stage": stage, "completed_periods": count,
                              "soc_observed_at": ends[count - 1] if count else pd.NaT,
                              "observed_soc_mwh": observed, "scheduled_soc_mwh": scheduled,
-                             "position_supports_reserve": feasible, "corrective_offered_mwh": 0.,
+                             "position_supports_reserve": feasible, "delivery_at_risk": not delivery, "corrective_offered_mwh": 0.,
                              "corrective_filled_mwh": 0., "corrective_restored_margin": False})
         return position, remaining, feasible
+
+    def quote_correction(self, position, hours, battery, economics, reserve, recovery_start, tolerance, solver,
+                         costs, assumptions, risk):
+        inputs = position, hours, battery, economics, reserve, recovery_start, tolerance, solver
+        if self.recovery_prices is None or self.records[-1]["delivery_at_risk"]:
+            return corrective_bids(*inputs, planning_buffer=self.recovery_prices is None)
+        return economic_correction(*inputs, costs, assumptions, self.recovery_prices, risk)
 
     def record_correction(self, position, reserve, hours, battery, recovery_start, tolerance, offered, fills):
         self.records[-1].update(corrective_offered_mwh=float(np.dot(np.abs(offered), hours)),

@@ -21,7 +21,6 @@ from .ida1 import AuctionAssumptions, BASELINE, estimate_bid_economics, make_bid
 from .market import MADRID, Market, continuous_gate
 from .omie import atomic_write
 from .reserve_activation import activation_ledger
-from .reserve_repair import corrective_bids
 
 RECENT = "Continuous trading with recent prices"
 ANCHOR = "Continuous trading with day-ahead prices"
@@ -137,6 +136,19 @@ def recovery_premiums(history, day):
     return spreads.quantile(0.75).clip(lower=0).to_numpy()
 
 
+def forecast_recovery_prices(history, day, timeline, day_ahead, recovery_start):
+    """Price late imbalance from older signed spreads at the same local quarter-hour."""
+    names = ["imbalance_up", "imbalance_down"]
+    previous = history.loc[history["date"].between(day - pd.Timedelta(days=31), day - pd.Timedelta(days=3))].copy()
+    spreads = previous[names].sub(previous["da_price"], axis=0).groupby(previous["quarter"])
+    late = timeline[recovery_start:].tz_convert(MADRID)
+    quarters = late.hour * 4 + late.minute // 15
+    prices = np.full((len(timeline), 2), np.nan)
+    rates = spreads.median().reindex(quarters).where(spreads.count().reindex(quarters, fill_value=0).ge(10))
+    prices[recovery_start:] = np.asarray(day_ahead[recovery_start:])[:, None] + rates.to_numpy()
+    return prices
+
+
 def reserve_award_time(day):
     normal = datetime.combine(day.date() - timedelta(days=1), time(16, 30), MADRID)
     return pd.Timestamp(normal).tz_convert("UTC")
@@ -164,7 +176,8 @@ def replay_windows(schedule, cash, entries, timeline, tape, start, stop, known_a
         economics = estimate_bid_economics(anchor, quantiles, quantiles.T, volume, premiums, battery, costs, assumptions,
                                             settle_at_limit=True, execution_buffer=slippage)
         if corrective:
-            offered, limits = corrective_bids(position, hours, battery, economics, active_reserve, recovery_start, tolerance, solver)
+            offered, limits = activation_observer.quote_correction(position, hours, battery, economics, active_reserve,
+                                                                    recovery_start, tolerance, solver, costs, assumptions, risk)
             fills = np.zeros(len(timeline))
         else:
             planned = scheduled_dispatch(position, hours, battery, solver)

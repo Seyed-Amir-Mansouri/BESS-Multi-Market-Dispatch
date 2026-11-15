@@ -19,7 +19,6 @@ from .ida1 import (
 )
 from .market import Market
 from .omie import atomic_write
-from .reserve_repair import corrective_bids
 from .settlement import energy_settlement
 from .weather import WEATHER_COLUMNS, weather_features
 
@@ -134,7 +133,7 @@ def fit_auction(auctions, esios, gas, market, archive, settings, *, weather=None
 
 def auction_order(stage, timeline, schedule, battery, costs, assumptions, solver, risk_weight,
                   max_terminal_error_mwh=None, *, acceptance_quantile=None, recovery_start=None, reserve=None,
-                  corrective=False):
+                  correction=None):
     rows, estimate, (volume, premium, paths) = stage
     positions = timeline.get_indexer(rows.index)
     if (positions < 0).any():
@@ -150,8 +149,9 @@ def auction_order(stage, timeline, schedule, battery, costs, assumptions, solver
     economics = estimate_bid_economics(rows["da_price"].to_numpy(), full_estimate, full_paths,
                                       full_volume, premium, battery, costs, assumptions,
                                       acceptance_quantile=acceptance_quantile)
-    if corrective:
-        return corrective_bids(schedule, hours, battery, economics, reserve, recovery_start, max_terminal_error_mwh, solver)
+    if correction is not None:
+        return correction.quote_correction(schedule, hours, battery, economics, reserve, recovery_start,
+                                           max_terminal_error_mwh, solver, costs, assumptions, risk_weight)
     current = scheduled_dispatch(schedule, hours, battery, solver)
     return make_bids(current, hours, full_estimate, battery, costs, assumptions, solver,
                      economics, risk_weight, max_terminal_error_mwh, recovery_start=recovery_start, reserve=reserve)
@@ -184,7 +184,8 @@ def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, 
         if feasible or corrective:
             offered, limits = auction_order(stage, timeline, position, battery, costs, assumptions, solver, risk_weight,
                                             max_terminal_error_mwh, acceptance_quantile=acceptance_quantile,
-                                            recovery_start=recovery_start, reserve=reserve, corrective=corrective)
+                                            recovery_start=recovery_start, reserve=reserve,
+                                            correction=activation_observer if corrective else None)
             if order_policy is not None:
                 proposed, limits = order_policy(market, timeline, schedule, offered, limits)
                 if reserve is not None:

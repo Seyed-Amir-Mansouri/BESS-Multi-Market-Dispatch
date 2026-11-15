@@ -9,12 +9,44 @@ from bess_optimizer.dispatch import Battery, TradingCosts, make_solver
 from bess_optimizer.ida1 import AuctionAssumptions, scheduled_dispatch
 from bess_optimizer.reserve_activation import ActivationObserver
 from bess_optimizer.reserve_commitment import ReserveCommitment
-from bess_optimizer.rolling_continuous import RECENT, price_snapshot, read_tape, replay_windows
+from bess_optimizer.rolling_continuous import RECENT, forecast_recovery_prices, price_snapshot, read_tape, replay_windows
 
 
 class RollingContinuousTest(unittest.TestCase):
     def setUp(self):
         self.decision = pd.Timestamp("2026-08-16T19:00:00Z")
+
+    def test_recovery_price_forecast_uses_prior_signed_spreads_only(self):
+        day = pd.Timestamp("2026-08-16")
+        timeline = pd.date_range("2026-08-16T21:15:00Z", periods=3, freq="15min")
+        saved = pd.DataFrame({"date": pd.date_range("2026-08-01", day), "quarter": 94,
+                              "da_price": 100., "imbalance_up": 55., "imbalance_down": 120.})
+        saved.loc[saved["date"].gt(day - pd.Timedelta(days=3)), ["imbalance_up", "imbalance_down"]] = 9000
+        prices = forecast_recovery_prices(saved, day, timeline, np.full(3, 25.), 1)
+        np.testing.assert_allclose(prices[1], [-20., 45.])
+        self.assertTrue(np.isnan(prices[[0, 2]]).all())
+
+    def test_cost_aware_policy_attempts_physical_repair_even_at_high_prices(self):
+        battery = Battery(4, 8, 4, 2, 1, 1)
+        timeline = pd.date_range("2026-08-16T18:00:00Z", periods=17, freq="15min")
+        before = [self.decision - pd.Timedelta(minutes=m) for m in (30, 10)]
+        stamps = pd.DatetimeIndex([*before, self.decision + pd.Timedelta(seconds=3)]).as_unit("ns").asi8
+        tape = {12: (stamps, np.full(3, 300.), np.full(3, 20.))}
+        awards = np.zeros((len(timeline), 2))
+        awards[0, 0] = 6.
+        fractions = np.zeros_like(awards)
+        fractions[0, 0] = 1.
+        reserve = ReserveCommitment(awards[:, 0], awards[:, 1], 1, .25)
+        observer = ActivationObserver(reserve, fractions, np.zeros_like(awards), True, corrective_trades=True,
+                                      recovery_prices=np.ones_like(awards))
+        orders = []
+        replay_windows(np.zeros(len(timeline)), np.zeros(len(timeline)), orders, timeline, tape, self.decision,
+                       self.decision + pd.Timedelta(minutes=30), None, battery, TradingCosts(),
+                       AuctionAssumptions(opposing_volume_share=.5), make_solver("highs"), 0, .25, 16,
+                       np.full(len(timeline), 50.), np.array([10., 10.]), RECENT, 2., reserve=reserve,
+                       activation_observer=observer)
+        self.assertTrue(observer.records[0]["delivery_at_risk"])
+        self.assertAlmostEqual(orders[0]["filled_mwh"], -.5)
 
     def test_forecast_excludes_trades_at_or_after_the_decision(self):
         time = pd.to_datetime(["2026-08-16T18:10:00Z", "2026-08-16T18:55:00Z", "2026-08-16T19:00:00Z",

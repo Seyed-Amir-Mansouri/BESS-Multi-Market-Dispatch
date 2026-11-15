@@ -395,20 +395,22 @@ def combined_reserve_replay() -> None:
 
 
 def charge_feedback_study() -> None:
-    labels = {"August · auctions and continuous trading": "combined_reserve_feedback_august",
-              "November · auctions": "reserve_feedback_november"}
+    labels = {"August · auctions and continuous trading": ("august", "cost_aware_joint_august", "combined_reserve_feedback_august"),
+              "November · auctions": ("november", "cost_aware_correction_november", "reserve_feedback_november")}
     reports = {}
-    for label, folder in labels.items():
-        path = ROOT / "runs" / folder / "reserve_replay.json"
-        if path.exists():
-            report = json.loads(path.read_text(encoding="utf-8")).get("soc_feedback")
-            if report:
-                reports[label] = report
+    for label, (month, priced, original) in labels.items():
+        for folder in (priced, original, f"corrective_trades_{month}"):
+            path = ROOT / "runs" / folder / "reserve_replay.json"
+            if path.exists():
+                report = json.loads(path.read_text(encoding="utf-8")).get("soc_feedback")
+                if report:
+                    reports[label] = (month, priced, report)
+                    break
     if not reports:
         return
     st.subheader("Trading with updated battery charge")
     label = st.selectbox("Charge feedback study", reports)
-    feedback = reports[label]
+    month, priced_folder, feedback = reports[label]
     delivery, blocks, profit = st.columns(3)
     delivery.metric("Cases fully delivered with charge feedback", f"{feedback['delivered_cases']} / {feedback['cases']}")
     blocks.metric("Trading decisions blocked by the charge check", feedback["guard_blocks"],
@@ -422,24 +424,43 @@ def charge_feedback_study() -> None:
                   help="Same days, starting energy position and reserve awards. The range covers both within-quarter activation orders.")
     st.caption(f"{feedback['tested_days']} delivery days. Public activation profiles simulate the charge observations. "
                f"The profit comparison covers {feedback['profit_comparison_days']} days where both policies delivered every modeled call and restored charge.")
-    month = "august" if feedback["continuous_enabled"] else "november"
+    correction_study(month, priced_folder)
+
+
+def correction_study(month, priced_folder) -> None:
     repair_path = ROOT / "runs" / f"corrective_trades_{month}" / "reserve_replay.json"
-    if not repair_path.exists():
+    if repair_path.exists():
+        repairs = json.loads(repair_path.read_text(encoding="utf-8")).get("corrective_trades")
+        if repairs:
+            st.subheader("Corrective trades after a charge alert")
+            quotes, fills, restored = st.columns(3)
+            quotes.metric("Alerts with a corrective bid", f"{repairs['orders_submitted_at_decisions']} / {repairs['guard_alerts']}")
+            fills.metric("Corrective energy filled", f"{repairs['filled_mwh']:.3f} MWh")
+            restored.metric("Alerts where fills restored the margin", repairs["restored_margin_decisions"],
+                            help="Rechecks the committed schedule after the modeled fills using the charge observed at the original decision.")
+            if repairs["worst_delta_eur"] is not None:
+                low, high = repairs["worst_delta_eur"], repairs["best_delta_eur"]
+                change = f"{low:+,.2f} €" if abs(high - low) < .01 else f"{low:+,.2f} € to {high:+,.2f} €"
+                st.caption(f"{repairs['delivered_cases']} / {repairs['cases']} cases delivered every modeled call and restored final charge. "
+                           f"Corrective profit change was {change} over the {repairs['profit_comparison_days']} paired delivery days.")
+
+    priced_path = ROOT / "runs" / priced_folder / "reserve_replay.json"
+    if not priced_path.exists():
         return
-    repairs = json.loads(repair_path.read_text(encoding="utf-8")).get("corrective_trades")
-    if not repairs:
+    priced = json.loads(priced_path.read_text(encoding="utf-8")).get("corrective_trades")
+    if not priced:
         return
-    st.subheader("Corrective trades after a charge alert")
-    quotes, fills, restored = st.columns(3)
-    quotes.metric("Alerts with a corrective bid", f"{repairs['orders_submitted_at_decisions']} / {repairs['guard_alerts']}")
-    fills.metric("Corrective energy filled", f"{repairs['filled_mwh']:.3f} MWh")
-    restored.metric("Alerts where fills restored the margin", repairs["restored_margin_decisions"],
-                    help="Rechecks the committed schedule after the modeled fills using the charge observed at the original decision.")
-    if repairs["worst_delta_eur"] is not None:
-        low, high = repairs["worst_delta_eur"], repairs["best_delta_eur"]
-        change = f"{low:+,.2f} €" if abs(high - low) < .01 else f"{low:+,.2f} € to {high:+,.2f} €"
-        st.caption(f"{repairs['delivered_cases']} / {repairs['cases']} cases delivered every modeled call and restored final charge. "
-                   f"Corrective profit change was {change} over the {repairs['profit_comparison_days']} paired delivery days.")
+    st.subheader("Corrective trading with a cost comparison")
+    hard, quoted, profit = st.columns(3)
+    hard.metric("Alerts that threatened delivery", f"{priced['delivery_alerts']} / {priced['guard_alerts']}")
+    quoted.metric("Alerts with cost-aware bids", priced["orders_submitted_at_decisions"])
+    low, high = priced["worst_delta_eur"], priced["best_delta_eur"]
+    change = "—" if low is None else f"{low:+,.2f} €"
+    if low is not None and abs(high - low) >= .01:
+        change = f"{low:+,.2f} € to {high:+,.2f} €"
+    profit.metric("Cost-aware profit change", change)
+    st.caption(f"{priced['delivered_cases']} / {priced['cases']} cases delivered every modeled call and restored final charge. "
+               f"Profit is compared with withholding bids on {priced['profit_comparison_days']} paired days.")
 
 
 def auction_explorer() -> None:

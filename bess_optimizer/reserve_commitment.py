@@ -52,21 +52,30 @@ class ReserveCommitment:
 
     def baseline_is_feasible(self, baseline, hours, battery, recovery_start, terminal_tolerance):
         """Check whether leaving the position unchanged still covers reserve and recovery."""
+        return self.position_status(baseline, hours, battery, recovery_start, terminal_tolerance)[0]
+
+    def position_status(self, baseline, hours, battery, recovery_start, terminal_tolerance):
+        """Distinguish the planning buffer from physical delivery and recovery limits."""
         lower, upper, loss, gain = self.protection(baseline, hours, battery)
         soc = battery.initial_soc_mwh + np.cumsum(charge_change(baseline, battery))
+        physical_lo, physical_hi = self.inventory_limits(hours, battery, loss, gain, recovery_start, None,
+                                                         planning_buffer=False)
         minimum, maximum = self.inventory_limits(hours, battery, loss, gain, recovery_start, terminal_tolerance)
         eps = 1e-7
-        return bool(np.all(baseline >= lower - eps) and np.all(baseline <= upper + eps)
-                    and np.all(soc >= minimum - eps) and np.all(soc <= maximum + eps))
+        delivery = bool(np.all(baseline >= lower - eps) and np.all(baseline <= upper + eps)
+                        and np.all(soc >= physical_lo - eps) and np.all(soc <= physical_hi + eps))
+        buffer = delivery and bool(np.all(soc >= minimum - eps) and np.all(soc <= maximum + eps))
+        return buffer, delivery
 
-    def inventory_limits(self, hours, battery, loss, gain, recovery_start, terminal_tolerance):
+    def inventory_limits(self, hours, battery, loss, gain, recovery_start, terminal_tolerance, *, planning_buffer=True):
         target = battery.initial_soc_mwh
         minimum, maximum = loss.copy(), battery.usable_mwh - gain
-        minimum[-1] = max(minimum[-1], target - self.terminal_margin_mwh + loss[-1])
-        maximum[-1] = min(maximum[-1], target + self.terminal_margin_mwh - gain[-1])
-        if terminal_tolerance is not None:
-            minimum[-1] = max(minimum[-1], target - terminal_tolerance)
-            maximum[-1] = min(maximum[-1], target + terminal_tolerance)
+        if planning_buffer:
+            minimum[-1] = max(minimum[-1], target - self.terminal_margin_mwh + loss[-1])
+            maximum[-1] = min(maximum[-1], target + self.terminal_margin_mwh - gain[-1])
+            if terminal_tolerance is not None:
+                minimum[-1] = max(minimum[-1], target - terminal_tolerance)
+                maximum[-1] = min(maximum[-1], target + terminal_tolerance)
         if recovery_start:
             t, remaining = recovery_start - 1, hours[recovery_start:].sum()
             minimum[t] = max(minimum[t], target - remaining * battery.import_mw * battery.charge_efficiency + loss[t])
