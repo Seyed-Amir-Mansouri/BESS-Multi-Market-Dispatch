@@ -152,6 +152,8 @@ Run `python -m bess_optimizer.rolling_continuous --solver highs` for the August 
 
 The comparison uses the simulated order limit as the fill price. By default, modeled fills use 1% of qualifying Spain-to-Spain volume and a €2/MWh price buffer. The public trade files contain transaction times. Independent verification requires the feed receipt times and actual order and fill records. Date-only records and ambiguous clock-change times are excluded. The run saves every order and its latest price observation in `orders.csv`. The dashboard uses the auctions-only replay for the profit comparison. Select a different replay with `--baseline` and `--archive`, or narrow the tested dates with `--start` and `--end`.
 
+Run `python -m bess_optimizer.five_market_benchmark --solver highs --time-limit 12 --fractional-lots` to compare that replay against hindsight on identical August delivery dates and the same trade archive. One benchmark keeps the replay's day-ahead schedule. The other can plan the day-ahead schedule and all later trades together. Both use the replay's quote prices, order size caps, transaction timing and trading fees. They enforce the realized schedule's power, inventory and terminal charge limits after each trading window. Hindsight can select which modeled orders to fill and time a one-direction charge correction after the last market close. It needs to handle only the realized fill outcomes. The Profit gap tab reports certified profit ceilings under these assumptions. The time limit applies to each solve. Allow more solve time for a tighter ceiling. Omit `--fractional-lots` to require the actual lot increment. With divisible lots enabled, the report's `*_feasible_eur` values describe solutions to the relaxed model.
+
 ## Balancing forecasts and physical reserve
 
 ```powershell
@@ -178,6 +180,14 @@ Normalize the operator’s order history and trade settlement for one asset into
 ```
 
 The audit compares fill and trade cash only when the submitted volume, direction, limit, auction and delivery interval match. It reports missing and different orders separately.
+
+For rolling continuous trading, use the replay's `orders.csv`. Replace the operator CSV's `market` field with `decision_utc,expiry_utc`. Use the decision timestamp recorded by the strategy and retain the expiry sent with the order. Sum all partial fills and their cash and fees into one row per order. Include zero-fill orders; the audit compares a fill only when the decision, contract, size, quote and expiry match.
+
+```powershell
+.\.venv\Scripts\python.exe -m bess_optimizer.reconcile_execution --continuous `
+  --model runs/rolling_continuous_august/orders.csv --strategy 'Continuous trading with recent prices' `
+  --orders data/operator_continuous_orders.csv --output runs/continuous_execution_audit
+```
 
 ### Verify metered charges against a settlement statement
 

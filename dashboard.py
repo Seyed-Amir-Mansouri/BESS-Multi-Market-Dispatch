@@ -439,7 +439,33 @@ def publication_audit(scores) -> None:
             })
 
 
+def five_market_hindsight() -> None:
+    paths = sorted((ROOT / "runs").glob("*/five_market_benchmark.json"))
+    if not paths:
+        return
+    reports = {path: json.loads(path.read_text(encoding="utf-8")) for path in paths}
+    st.subheader("Five-market profit gap")
+    selected = st.selectbox("Delivery dates", paths, key="five_market_hindsight",
+                            format_func=lambda path: f"{reports[path]['first']} to {reports[path]['last']}")
+    report = reports[selected]
+    labels = {"rolling_eur": "Rolling strategy", "fixed_five_market_eur": "Ceiling · same day-ahead schedule",
+              "full_five_market_eur": "Ceiling · all five markets"}
+    metrics = st.columns(len(labels))
+    for column, (key, label) in zip(metrics, labels.items(), strict=True):
+        gap = report["gaps"].get(key, {}).get("gap_fraction")
+        column.metric(label, money(report["totals"][key]), f"{gap:.1%} below ceiling" if gap is not None else None,
+                      delta_color="off")
+    st.caption("Hindsight can choose which modeled orders to fill. It uses the same quote prices and volume caps, "
+               "with extra freedom to size trades and time the final charge correction.")
+    if report["fractional_lots"]:
+        st.caption("Hindsight can split trades below the market lot size. This raises the possible profit ceiling.")
+    daily = pd.read_csv(selected.with_name("five_market_daily.csv"))
+    curves = daily.set_index("date")[list(labels)].rename(columns=labels).cumsum().reset_index()
+    chart(px.line(curves, x="date", y=list(labels.values())), y="Cumulative after-cost profit (€)")
+
+
 def profit_gap() -> None:
+    five_market_hindsight()
     path = ROOT / "runs" / "auction_gap_november" / "gap.json"
     if path.exists():
         report = json.loads(path.read_text(encoding="utf-8"))

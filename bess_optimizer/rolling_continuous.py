@@ -90,18 +90,38 @@ def price_snapshot(tape, anchor, eligible, decision, *, use_recent, market_open_
     return quantiles, np.column_stack([volume, volume]), observed_at
 
 
+def continuous_windows(timeline, tape, start, stop, anchor, share, *, use_recent, require_reopening_prints):
+    closes = pd.DatetimeIndex([continuous_gate(stamp) for stamp in timeline])
+    for decision in pd.date_range(start.ceil(STEP), stop, freq=STEP, inclusive="left"):
+        eligible = (closes > decision + LATENCY) & (timeline < decision + LOOKAHEAD)
+        quantiles, volume, observed = price_snapshot(tape, anchor, eligible, decision, use_recent=use_recent,
+                                                     market_open_since=start if require_reopening_prints else None)
+        if (volume * share >= 0.1 - 1e-8).any():
+            yield decision, quantiles, volume, observed, closes
+
+
+def fills_in_window(tape, product, decision, expiry, offered_mw, limit, share, slippage):
+    stamps, prices, mw = tape[product]
+    first, last = np.searchsorted(stamps, [(decision + LATENCY).value, expiry.value], side="left")
+    eligible_trades = zip(stamps[first:last], prices[first:last], mw[first:last], strict=True)
+    return execute_order(eligible_trades, offered_mw, limit, share, slippage)
+
+
+def reopening_time(stage, gate):
+    normal = gate + pd.Timedelta(minutes=20)
+    reported = stage[0]["ida_published_at"].max()
+    return normal if pd.isna(reported) else max(normal, reported)
+
+
 def replay_windows(schedule, cash, entries, timeline, tape, start, stop, known_at, battery, costs,
                    assumptions, solver, risk, tolerance, recovery_start, anchor, premiums, mode, slippage,
                    *, require_reopening_prints=False):
     hours = np.full(len(timeline), 0.25)
-    closes = pd.DatetimeIndex([continuous_gate(stamp) for stamp in timeline])
-    for decision in pd.date_range(start.ceil(STEP), stop, freq=STEP, inclusive="left"):
+    for decision, quantiles, volume, observed, closes in continuous_windows(
+        timeline, tape, start, stop, anchor, assumptions.opposing_volume_share, use_recent=mode == RECENT,
+        require_reopening_prints=require_reopening_prints,
+    ):
         if known_at is not None and (pd.isna(known_at) or known_at >= decision):
-            continue
-        eligible = (closes > decision + LATENCY) & (timeline < decision + LOOKAHEAD)
-        quantiles, volume, observed = price_snapshot(tape, anchor, eligible, decision, use_recent=mode == RECENT,
-                                                     market_open_since=start if require_reopening_prints else None)
-        if not (volume * assumptions.opposing_volume_share >= 0.1 - 1e-8).any():
             continue
         economics = estimate_bid_economics(anchor, quantiles, quantiles.T, volume, premiums, battery, costs, assumptions,
                                             settle_at_limit=True, execution_buffer=slippage)
@@ -110,10 +130,7 @@ def replay_windows(schedule, cash, entries, timeline, tape, start, stop, known_a
                                    risk, tolerance, recovery_start=recovery_start)
         for t in np.flatnonzero(offered):
             expiry = min(decision + STEP, stop, closes[t])
-            stamps, prices, mw = tape[t]
-            first, last = np.searchsorted(stamps, [(decision + LATENCY).value, expiry.value], side="left")
-            eligible_trades = zip(stamps[first:last], prices[first:last], mw[first:last], strict=True)
-            fill = execute_order(eligible_trades, offered[t], limits[t], assumptions.opposing_volume_share, slippage)
+            fill = fills_in_window(tape, t, decision, expiry, offered[t], limits[t], assumptions.opposing_volume_share, slippage)
             value = fill * limits[t]
             fee = abs(fill) * assumptions.fee_eur_mwh
             schedule[t] += fill
@@ -154,10 +171,7 @@ def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, c
         schedule += fill
         cash += value
         auction_ledger.update(new_ledger)
-        reopening = gate + pd.Timedelta(minutes=20)
-        results_at = stage[0]["ida_published_at"].max()
-        if pd.notna(results_at):
-            reopening = max(reopening, results_at)
+        reopening = reopening_time(stage, gate)
     if mode and pd.notna(day_ahead_known):
         replay_windows(schedule, cash, entries, timeline, tape, max(reopening, day_ahead_known), final_close, issue, battery, costs,
                        continuous_assumptions, solver, risk, tolerance, recovery_start,
