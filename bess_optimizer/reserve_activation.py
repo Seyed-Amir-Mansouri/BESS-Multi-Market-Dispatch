@@ -1,10 +1,13 @@
 """Replay daily aFRR utilization paths using public provider settlements."""
 
+from dataclasses import dataclass, field, replace
+
 import numpy as np
 import pandas as pd
 
 from .market import MADRID, Market
 from .reserve import QUARTER_HOURS
+from .reserve_commitment import ReserveCommitment, charge_change
 from .settlement import energy_settlement
 
 
@@ -73,7 +76,7 @@ def daily_profiles(stamps, volumes, public_award, rates):
 def activation_dispatch(schedule, awards, fractions, battery, recovery_start, *, export_first):
     """Follow each requested sub-interval within physical limits and record every shortfall."""
     count = len(schedule)
-    if (awards.shape != (count, 2) or fractions.shape != awards.shape or not 0 <= recovery_start < count
+    if (awards.shape != (count, 2) or fractions.shape != awards.shape or not 0 <= recovery_start <= count
             or not np.isfinite(schedule).all() or not np.isfinite(awards).all()
             or not np.isfinite(fractions).all() or (awards < 0).any() or (fractions < 0).any()
             or (fractions.sum(axis=1) > 1 + 1e-9).any() or awards[recovery_start:].any()):
@@ -120,7 +123,43 @@ def activation_dispatch(schedule, awards, fractions, battery, recovery_start, *,
     return imported, exported, end_soc, requested, delivered, lowest, highest
 
 
-def replay_profile(rows, awards, profile, battery, costs, recovery_start, *, export_first):
+@dataclass
+class ActivationObserver:
+    reserve: ReserveCommitment
+    fractions: np.ndarray
+    rates: np.ndarray
+    export_first: bool
+    records: list = field(default_factory=list, init=False)
+    result: dict = field(default_factory=dict, init=False)
+
+    def planning_position(self, schedule, timeline, decision, battery, recovery_start, tolerance, stage):
+        """Represent completed physical intervals in the planner without changing financial positions."""
+        ends = timeline + pd.Timedelta(minutes=15)
+        count = int(ends.searchsorted(decision, side="left"))
+        if count > recovery_start:
+            raise ValueError("Trading observations must precede the final charge recovery window")
+        observed = battery.initial_soc_mwh
+        scheduled = observed + charge_change(schedule[:count], battery).sum()
+        position = schedule.copy()
+        if count:
+            awards = np.column_stack((self.reserve.up_mw[:count], self.reserve.down_mw[:count]))
+            _, _, soc, _, _, _, _ = activation_dispatch(schedule[:count], awards, self.fractions[:count], battery, count,
+                                                         export_first=self.export_first)
+            observed = soc[-1]
+            change = np.diff(soc, prepend=battery.initial_soc_mwh)
+            position[:count] = np.where(change >= 0, -change / battery.charge_efficiency, -change * battery.discharge_efficiency)
+        pending = np.arange(len(schedule)) >= count
+        remaining = replace(self.reserve, up_mw=np.where(pending, self.reserve.up_mw, 0.),
+                            down_mw=np.where(pending, self.reserve.down_mw, 0.))
+        feasible = remaining.baseline_is_feasible(position, np.full(len(schedule), QUARTER_HOURS), battery, recovery_start, tolerance)
+        self.records.append({"decision_utc": decision, "stage": stage, "completed_periods": count,
+                             "soc_observed_at": ends[count - 1] if count else pd.NaT,
+                             "observed_soc_mwh": observed, "scheduled_soc_mwh": scheduled,
+                             "position_supports_reserve": feasible})
+        return position, remaining, feasible
+
+
+def activation_ledger(rows, awards, profile, battery, costs, recovery_start, *, export_first):
     fractions, rates = profile
     schedule = rows["scheduled_mwh"].to_numpy()
     imported, exported, soc, requested, delivered, lowest, highest = activation_dispatch(
@@ -131,9 +170,6 @@ def replay_profile(rows, awards, profile, battery, costs, recovery_start, *, exp
                                 rows["imbalance_down"].to_numpy(), costs, 0, imbalance_adjustment_mwh=adjustment)
     activation_cash = delivered[:, 0] * rates[:, 0] - delivered[:, 1] * rates[:, 1]
     wear = exported * costs.wear_eur_mwh_discharged
-    metered = settled["imbalance_eur"] - settled["grid_charge_eur"] - settled["energy_tax_eur"] - wear
-    nominal = rows["imbalance_eur"] - rows["grid_charge_eur"] - rows["energy_tax_eur"] - rows["wear_eur"]
-    delta = metered + activation_cash - nominal.to_numpy()
     shortfall = requested - delivered
     pre_recovery_deviation = float(np.abs(settled["deviation_mwh"][:recovery_start]).sum())
     terminal_error = float(soc[-1] - battery.initial_soc_mwh)
@@ -141,13 +177,21 @@ def replay_profile(rows, awards, profile, battery, costs, recovery_start, *, exp
                "pre_recovery_deviation_mwh": pre_recovery_deviation, "terminal_error_mwh": terminal_error,
                "minimum_soc_mwh": lowest, "maximum_soc_mwh": highest,
                "recovery_mwh": float(np.abs(settled["deviation_mwh"][recovery_start:]).sum()),
-               "activation_eur": float(activation_cash.sum()), "energy_delta_eur": float(delta.sum()),
+               "activation_eur": float(activation_cash.sum()),
                "fully_delivered": bool(shortfall.sum() < 1e-7 and pre_recovery_deviation < 1e-7 and abs(terminal_error) < 1e-7)}
     ledger = rows[["delivery_utc", "scheduled_mwh"]].assign(
         imported_mwh=imported, exported_mwh=exported, soc_mwh=soc, requested_up_mwh=requested[:, 0],
         requested_down_mwh=requested[:, 1], delivered_up_mwh=delivered[:, 0], delivered_down_mwh=delivered[:, 1],
         up_eur_mwh=rates[:, 0], down_eur_mwh=rates[:, 1], activation_eur=activation_cash,
-        recovery_period=np.arange(len(rows)) >= recovery_start, wear_eur=wear, energy_delta_eur=delta,
+        recovery_period=np.arange(len(rows)) >= recovery_start, wear_eur=wear,
         **{name: value for name, value in settled.items() if name != "final_import_fee_eur"},
     )
     return summary, ledger
+
+
+def replay_profile(rows, awards, profile, battery, costs, recovery_start, *, export_first):
+    summary, ledger = activation_ledger(rows, awards, profile, battery, costs, recovery_start, export_first=export_first)
+    fields = ["imbalance_eur", "grid_charge_eur", "energy_tax_eur", "wear_eur"]
+    difference = (ledger[fields].to_numpy() - rows[fields].to_numpy()) @ np.array([1, -1, -1, -1])
+    delta = difference + ledger["activation_eur"].to_numpy()
+    return {**summary, "energy_delta_eur": float(delta.sum())}, ledger.assign(energy_delta_eur=delta)

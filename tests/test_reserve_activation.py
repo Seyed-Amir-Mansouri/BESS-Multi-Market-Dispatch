@@ -8,7 +8,8 @@ import pandas as pd
 
 from bess_optimizer.dispatch import Battery, TradingCosts
 from bess_optimizer.market import Market
-from bess_optimizer.reserve_activation import activation_dispatch, provider_profiles, replay_profile, system_profiles
+from bess_optimizer.reserve_activation import ActivationObserver, activation_dispatch, provider_profiles, replay_profile, system_profiles
+from bess_optimizer.reserve_commitment import ReserveCommitment
 from bess_optimizer.reserve_replay import activation_comparison, replayed_awards
 
 
@@ -58,6 +59,26 @@ class ReserveActivationTest(unittest.TestCase):
         np.testing.assert_allclose(exported, [1, 0, 0])
         np.testing.assert_allclose(soc, [0, 0, .5])
         np.testing.assert_allclose(requested - delivered, [[0, 0], [1, 0], [0, 0]])
+
+    def test_planning_uses_only_completed_activation_and_keeps_original_commitments(self):
+        battery = Battery(6, 4, 4, 2, .8, .8)
+        timeline = pd.date_range("2026-08-01T12:00:00Z", periods=4, freq="15min")
+        commitment = ReserveCommitment(np.array([4., 0., 1., 0.]), np.zeros(4), 1, 2.)
+        schedule = np.zeros(4)
+        cases = [np.array([[.5, 0], [0, 0], [fraction, 0], [0, 0]]) for fraction in (0., 1.)]
+        for fractions in cases:
+            observer = ActivationObserver(commitment, fractions, np.zeros((4, 2)), True)
+            earlier, _, _ = observer.planning_position(schedule, timeline, timeline[1], battery, 3, 2., "IDA3")
+            np.testing.assert_array_equal(earlier, schedule)
+            decision = timeline[1] + pd.Timedelta(seconds=1)
+            position, future, feasible = observer.planning_position(schedule, timeline, decision, battery, 3, 2., "Continuous")
+            np.testing.assert_allclose(position, [.5, 0, 0, 0])
+            np.testing.assert_array_equal(future.up_mw, [0, 0, 1, 0])
+            self.assertTrue(feasible)
+            self.assertEqual(observer.records[-1]["observed_soc_mwh"], 1.375)
+            self.assertLess(observer.records[-1]["soc_observed_at"], decision)
+        np.testing.assert_array_equal(commitment.up_mw, [4, 0, 1, 0])
+        np.testing.assert_array_equal(schedule, np.zeros(4))
 
     def test_full_clock_change_day_and_weighted_provider_rates(self):
         day = date(2026, 10, 25)

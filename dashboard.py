@@ -254,6 +254,7 @@ def balancing_screen() -> None:
     reserve_trading_replay()
     historical_afrr_awards()
     combined_reserve_replay()
+    charge_feedback_study()
 
 
 def reserve_portfolio() -> None:
@@ -391,6 +392,36 @@ def combined_reserve_replay() -> None:
         opportunity.metric("Gap to ceiling", f"{gap:.1%}" if gap is not None else "—")
         st.caption("Hindsight starts from the same day-ahead and IDA1 positions and reserve awards. It knows later fills and activations, "
                    "and can place fractional lots. The ceiling applies to the same delivery days with a fully delivered activation profile.")
+
+
+def charge_feedback_study() -> None:
+    labels = {"August · auctions and continuous trading": "combined_reserve_feedback_august",
+              "November · auctions": "reserve_feedback_november"}
+    reports = {}
+    for label, folder in labels.items():
+        path = ROOT / "runs" / folder / "reserve_replay.json"
+        if path.exists():
+            report = json.loads(path.read_text(encoding="utf-8")).get("soc_feedback")
+            if report:
+                reports[label] = report
+    if not reports:
+        return
+    st.subheader("Trading with updated battery charge")
+    label = st.selectbox("Charge feedback study", reports)
+    feedback = reports[label]
+    delivery, blocks, profit = st.columns(3)
+    delivery.metric("Cases fully delivered with charge feedback", f"{feedback['delivered_cases']} / {feedback['cases']}")
+    blocks.metric("Trading decisions blocked by the charge check", feedback["guard_blocks"],
+                  help="The existing commitments could be at risk with the latest charge. A new order could fail to fill.")
+    change = feedback["worst_delta_eur"]
+    best = feedback["best_delta_eur"]
+    profit_change = "—" if change is None else f"{change:+,.2f} €"
+    if change is not None and abs(best - change) >= 0.01:
+        profit_change = f"{change:+,.2f} € to {best:+,.2f} €"
+    profit.metric("Profit change from charge feedback", profit_change,
+                  help="Same days, starting energy position and reserve awards. The range covers both within-quarter activation orders.")
+    st.caption(f"{feedback['tested_days']} delivery days. Public activation profiles simulate the charge observations. "
+               f"The profit comparison covers {feedback['profit_comparison_days']} days where both policies delivered every modeled call and restored charge.")
 
 
 def auction_explorer() -> None:

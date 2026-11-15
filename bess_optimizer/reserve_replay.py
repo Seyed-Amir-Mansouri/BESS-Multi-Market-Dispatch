@@ -18,7 +18,7 @@ from .ida1 import BASELINE, AuctionAssumptions, dispatch_after_fills
 from .market import continuous_gate
 from .omie import atomic_write
 from .reserve import QUARTER_HOURS, stress_margins
-from .reserve_activation import provider_profiles, replay_profile, system_profiles
+from .reserve_activation import ActivationObserver, provider_profiles, replay_profile, system_profiles
 from .reserve_commitment import ReserveCommitment
 from .rolling_continuous import RECENT, archive_days, read_tape, recovery_history, recovery_premiums, replay_day, reserve_award_time
 from .settlement import energy_settlement
@@ -132,6 +132,8 @@ def run(args):
     if args.hindsight_seconds is not None and (args.hindsight_seconds <= 0 or not args.continuous_archive
             or not (args.system_activations or args.provider_activations)):
         raise ValueError("Hindsight comparison needs a positive time limit, continuous trades and activation history")
+    if args.soc_feedback and not (args.system_activations or args.provider_activations):
+        raise ValueError("Charge feedback comparison needs activation history")
     with (ZipFile(args.continuous_archive) if args.continuous_archive else nullcontext()) as tape:
         run_replay(args, tape)
 
@@ -196,6 +198,7 @@ def run_replay(args, book):
     daily, control_intervals, unmatched_awards = [], [], []
     activation_cases, activation_intervals = [], []
     missing_tape, missing_prior, orders, combined, bounds = [], [], [], [], []
+    feedback_cases, feedback_decisions, feedback_intervals = [], [], []
     for day, booked in offers.groupby("date", sort=True):
         delivery_date = day.date().isoformat()
         if book is not None and day not in tape_names:
@@ -271,6 +274,9 @@ def run_replay(args, book):
                 continuous_changes[f"{field}_continuous_mwh"] = sum(abs(row["filled_mwh"]) for row in ledger)
                 orders.extend({**row, "strategy": label, "date": delivery_date} for row in ledger)
             direct_control, direct_protected = no_reserve, with_reserve
+        elif args.soc_feedback:
+            replay_args = (rows, day, stages, {}, np.zeros(2), battery, costs, assumptions, assumptions, solver,
+                           risk, tolerance, None, 0.)
         stress = burst_recovery_cost(direct_protected, award, battery, costs, solver, recovery)
         daily.append({"date": delivery_date, "energy_eur": float(direct_protected["net_eur"].sum()),
                       "control_energy_eur": float(direct_control["net_eur"].sum()), "control_can_deliver": safe_schedule(direct_control),
@@ -290,6 +296,23 @@ def run_replay(args, book):
                 activation_cases.append({**keys, **summary, "margin_eur": margin if summary["fully_delivered"] else None})
                 if delivery_date == profile_date:
                     activation_intervals.append(ledger.assign(**keys))
+                    if args.soc_feedback:
+                        observer = ActivationObserver(award, *profile, export_first)
+                        adjusted, adjusted_orders = replay_day(*replay_args, ida1_snapshot=snapshot, recovery_start=recovery,
+                                                               reserve=award, activation_observer=observer)
+                        feedback_profit = float(adjusted["net_eur"].sum() + receipts)
+                        fixed_profit = float(daily[-1]["energy_eur"] + receipts + summary["energy_delta_eur"])
+                        change = adjusted["scheduled_mwh"].to_numpy() - direct_protected["scheduled_mwh"].to_numpy()
+                        records = pd.DataFrame(observer.records)
+                        blocked = int((~records["position_supports_reserve"]).sum()) if len(records) else 0
+                        feedback_cases.append({**keys, **observer.result, "protected_fully_delivered": summary["fully_delivered"],
+                                               "protected_eur": fixed_profit, "feedback_eur": feedback_profit,
+                                               "changed_schedule_mwh": float(np.abs(change).sum()),
+                                               "continuous_filled_mwh": sum(abs(row["filled_mwh"]) for row in adjusted_orders),
+                                               "guard_blocks": blocked})
+                        if len(records):
+                            feedback_decisions.append(records.assign(**keys))
+                        feedback_intervals.append(adjusted.assign(**keys))
                     correction = ledger.loc[ledger["recovery_period"], "deviation_mwh"].to_numpy()
                     one_direction = not ((correction > 1e-8).any() and (correction < -1e-8).any())
                     if hindsight is not None and export_first and summary["fully_delivered"] and one_direction:
@@ -362,6 +385,26 @@ def run_replay(args, book):
                                             "gap_upper_fraction": (totals["upper_eur"] - totals["replay_eur"]) / totals["upper_eur"]
                                             if totals["upper_eur"] > 0 else None}
         atomic_write(args.output / "fixed_award_hindsight.csv", gap.to_csv(index=False).encode("utf-8"))
+    if args.soc_feedback:
+        if not feedback_cases:
+            raise ValueError("Charge feedback requires at least one matched same-day activation path")
+        cases = pd.DataFrame(feedback_cases)
+        delivered = cases.loc[cases["fully_delivered"] & cases["protected_fully_delivered"]]
+        matched_orders = delivered.groupby("date")["export_first"].nunique()
+        paired = delivered.loc[delivered["date"].isin(matched_orders.index[matched_orders.eq(2)])]
+        decision_data = pd.concat(feedback_decisions, ignore_index=True) if feedback_decisions else pd.DataFrame()
+        totals = paired.groupby("export_first")[["protected_eur", "feedback_eur"]].sum()
+        report["soc_feedback"] = {"tested_days": cases["date"].nunique(), "cases": len(cases),
+                                  "continuous_enabled": book is not None,
+                                  "delivered_cases": int(cases["fully_delivered"].sum()), "profit_comparison_days": paired["date"].nunique(),
+                                  "cases_with_changed_schedule": int(cases["changed_schedule_mwh"].gt(1e-7).sum()),
+                                  "guard_blocks": int(cases["guard_blocks"].sum()), "decisions": len(decision_data),
+                                  "best_delta_eur": float((totals["feedback_eur"] - totals["protected_eur"]).max()) if len(paired) else None,
+                                  "worst_delta_eur": float((totals["feedback_eur"] - totals["protected_eur"]).min()) if len(paired) else None}
+        atomic_write(args.output / "soc_feedback_cases.csv", cases.to_csv(index=False).encode("utf-8"))
+        atomic_write(args.output / "soc_feedback_decisions.csv", decision_data.to_csv(index=False).encode("utf-8"))
+        intervals = pd.concat(feedback_intervals)
+        atomic_write(args.output / "soc_feedback_intervals.csv", intervals.to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "reserve_replay_daily.csv", data.to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "energy_only_control.csv", pd.concat(control_intervals).to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "reserve_replay.json", json.dumps(report, indent=2, allow_nan=False).encode("utf-8"))
@@ -384,6 +427,7 @@ def main():
     parser.add_argument("--continuous-archive", type=Path, help="Replay timestamped trades with both energy strategies")
     parser.add_argument("--continuous-policy", type=Path, help="Directory with the recorded rolling continuous run settings")
     parser.add_argument("--hindsight-seconds", type=int, help="Time per day for the fixed day-ahead, IDA1 and reserve hindsight ceiling")
+    parser.add_argument("--soc-feedback", action="store_true", help="Compare trading with simulated charge observations at each decision")
     parser.add_argument("--solver", choices=("auto", "gurobi", "highs"), default="auto")
     run(parser.parse_args())
 

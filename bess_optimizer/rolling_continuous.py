@@ -20,6 +20,7 @@ from .forecast import QUANTILES
 from .ida1 import AuctionAssumptions, BASELINE, estimate_bid_economics, make_bids, scheduled_dispatch
 from .market import MADRID, Market, continuous_gate
 from .omie import atomic_write
+from .reserve_activation import activation_ledger
 
 RECENT = "Continuous trading with recent prices"
 ANCHOR = "Continuous trading with day-ahead prices"
@@ -142,7 +143,7 @@ def reserve_award_time(day):
 
 def replay_windows(schedule, cash, entries, timeline, tape, start, stop, known_at, battery, costs,
                    assumptions, solver, risk, tolerance, recovery_start, anchor, premiums, mode, slippage,
-                   *, require_reopening_prints=False, reserve=None):
+                   *, require_reopening_prints=False, reserve=None, activation_observer=None):
     hours = np.full(len(timeline), 0.25)
     for decision, quantiles, volume, observed, closes in continuous_windows(
         timeline, tape, start, stop, anchor, assumptions.opposing_volume_share, use_recent=mode == RECENT,
@@ -150,11 +151,18 @@ def replay_windows(schedule, cash, entries, timeline, tape, start, stop, known_a
     ):
         if known_at is not None and (pd.isna(known_at) or known_at >= decision):
             continue
+        position, active_reserve = schedule, reserve
+        if activation_observer is not None:
+            position, active_reserve, feasible = activation_observer.planning_position(
+                schedule, timeline, decision, battery, recovery_start, tolerance, "Continuous",
+            )
+            if not feasible:
+                continue
         economics = estimate_bid_economics(anchor, quantiles, quantiles.T, volume, premiums, battery, costs, assumptions,
                                             settle_at_limit=True, execution_buffer=slippage)
-        planned = scheduled_dispatch(schedule, hours, battery, solver)
+        planned = scheduled_dispatch(position, hours, battery, solver)
         offered, limits = make_bids(planned, hours, quantiles, battery, costs, assumptions, solver, economics,
-                                   risk, tolerance, recovery_start=recovery_start, reserve=reserve)
+                                   risk, tolerance, recovery_start=recovery_start, reserve=active_reserve)
         for t in np.flatnonzero(offered):
             expiry = min(decision + STEP, stop, closes[t])
             fill = fills_in_window(tape, t, decision, expiry, offered[t], limits[t], assumptions.opposing_volume_share, slippage)
@@ -170,7 +178,7 @@ def replay_windows(schedule, cash, entries, timeline, tape, start, stop, known_a
 
 def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, continuous_assumptions, solver,
                risk, tolerance, mode, slippage, *, reserve=None, reserve_known_at=None, ida1_snapshot=None,
-               recovery_start=0):
+               recovery_start=None, activation_observer=None):
     timeline = pd.DatetimeIndex(rows["delivery_utc"])
     if not timeline.equals(pd.DatetimeIndex(Market.DAY_AHEAD.periods(day.date()))):
         raise ValueError(f"Incomplete delivery schedule for {day:%Y-%m-%d}")
@@ -183,7 +191,12 @@ def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, c
     cash = np.zeros(len(schedule))
     final_close = pd.Timestamp(continuous_gate(timeline[-1]))
     ordinary_recovery = timeline.searchsorted(final_close)
-    recovery_start = max(ordinary_recovery, recovery_start)
+    if recovery_start is None:
+        recovery_start = ordinary_recovery
+    elif mode:
+        recovery_start = max(ordinary_recovery, recovery_start)
+    if activation_observer is not None and (reserve is None or activation_observer.reserve is not reserve):
+        raise ValueError("The charge observer requires the cleared reserve used by the replay")
     if reserve is not None:
         recovery_start = max(recovery_start, reserve.recovery_start)
         if reserve_known_at is None:
@@ -201,7 +214,8 @@ def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, c
             start = max(reopening, day_ahead_known, reserve_known_at) if reserve is not None else max(reopening, day_ahead_known)
             replay_windows(schedule, cash, entries, timeline, tape, start, gate, issue, battery, costs,
                            continuous_assumptions, solver, risk, tolerance, recovery_start,
-                           anchor, premiums, mode, slippage, require_reopening_prints=True, reserve=reserve)
+                           anchor, premiums, mode, slippage, require_reopening_prints=True, reserve=reserve,
+                           activation_observer=activation_observer)
         stage = stages[market][day]
         if market == Market.IDA1 and ida1_snapshot is not None:
             fill, value, new_ledger, issue = recorded_ida1(timeline, da, ida1_snapshot)
@@ -210,6 +224,7 @@ def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, c
                 market, stage, timeline, schedule, battery, costs, assumptions, solver, risk, issue, tolerance,
                 recovery_start=ordinary_recovery if market == Market.IDA1 else recovery_start,
                 reserve=reserve if market != Market.IDA1 else None,
+                activation_observer=activation_observer if market != Market.IDA1 else None,
             )
         schedule += fill
         cash += value
@@ -218,8 +233,20 @@ def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, c
     if mode and pd.notna(day_ahead_known):
         replay_windows(schedule, cash, entries, timeline, tape, max(reopening, day_ahead_known), final_close, issue, battery, costs,
                        continuous_assumptions, solver, risk, tolerance, recovery_start,
-                       anchor, premiums, mode, slippage, require_reopening_prints=True, reserve=reserve)
-    physical = settle(rows, da, schedule, cash, battery, costs, assumptions, solver, recovery_start)
+                       anchor, premiums, mode, slippage, require_reopening_prints=True, reserve=reserve,
+                       activation_observer=activation_observer)
+    if activation_observer is None:
+        physical = settle(rows, da, schedule, cash, battery, costs, assumptions, solver, recovery_start)
+    else:
+        awards = np.column_stack((reserve.up_mw, reserve.down_mw))
+        profile = (activation_observer.fractions, activation_observer.rates)
+        activation_observer.result, activated = activation_ledger(rows.assign(scheduled_mwh=schedule), awards, profile, battery,
+                                                                 costs, recovery_start, export_first=activation_observer.export_first)
+        activated["final_import_fee_eur"] = np.maximum(-schedule, 0) * assumptions.final_import_fee_eur_mwh
+        activated["da_trade_eur"] = da * anchor
+        activated["net_eur"] = (activated["da_trade_eur"] + cash + activated["activation_eur"] + activated["imbalance_eur"]
+                              - activated[["final_import_fee_eur", "grid_charge_eur", "energy_tax_eur", "wear_eur"]].sum(axis=1))
+        physical = activated.drop(columns="delivery_utc")
     labels = {"bid_mw": "continuous_bid_mw", "filled_mwh": "continuous_filled_mwh", "trade_eur": "continuous_trade_eur",
               "fee_eur": "continuous_fee_eur"}
     data = rows.assign(**physical, **auction_ledger, strategy=mode or STACK_LABELS[-1])

@@ -154,7 +154,8 @@ def auction_order(stage, timeline, schedule, battery, costs, assumptions, solver
 
 
 def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, solver, risk_weight, prior_issue,
-                max_terminal_error_mwh=None, *, acceptance_quantile=None, order_policy=None, recovery_start=None, reserve=None):
+                max_terminal_error_mwh=None, *, acceptance_quantile=None, order_policy=None, recovery_start=None, reserve=None,
+                activation_observer=None):
     rows, _, inputs = stage
     positions = timeline.get_indexer(rows.index)
     if (positions < 0).any():
@@ -169,16 +170,24 @@ def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, 
     if prior_issue is not None and (pd.isna(prior_issue) or prior_issue >= gate):
         reason = "Previous auction fill publication unverified at gate"
     elif inputs is not None:
-        offered, limits = auction_order(stage, timeline, schedule, battery, costs, assumptions, solver, risk_weight,
-                                        max_terminal_error_mwh, acceptance_quantile=acceptance_quantile, recovery_start=recovery_start,
-                                        reserve=reserve)
-        if order_policy is not None:
-            proposed, limits = order_policy(market, timeline, schedule, offered, limits)
-            if reserve is not None:
-                proposed = np.where(proposed * offered > 0, np.sign(offered) * np.minimum(np.abs(proposed), np.abs(offered)), 0)
-                limits = np.where(proposed != 0, limits, np.nan)
-            offered = proposed
-        reason = "Bids submitted" if np.any(offered) else "No bids selected"
+        position, feasible = schedule, True
+        if activation_observer is not None:
+            position, reserve, feasible = activation_observer.planning_position(
+                schedule, timeline, gate, battery, recovery_start, max_terminal_error_mwh, market.value,
+            )
+        if feasible:
+            offered, limits = auction_order(stage, timeline, position, battery, costs, assumptions, solver, risk_weight,
+                                            max_terminal_error_mwh, acceptance_quantile=acceptance_quantile,
+                                            recovery_start=recovery_start, reserve=reserve)
+            if order_policy is not None:
+                proposed, limits = order_policy(market, timeline, schedule, offered, limits)
+                if reserve is not None:
+                    proposed = np.where(proposed * offered > 0, np.sign(offered) * np.minimum(np.abs(proposed), np.abs(offered)), 0)
+                    limits = np.where(proposed != 0, limits, np.nan)
+                offered = proposed
+            reason = "Bids submitted" if np.any(offered) else "No bids selected"
+        else:
+            reason = "Observed charge cannot protect existing commitments"
     fills = np.zeros(len(timeline))
     fills[positions] = clear_bids(offered[positions], limits[positions], prices[positions],
                                  rows["ida_buy_volume"].to_numpy(), rows["ida_sell_volume"].to_numpy(),
