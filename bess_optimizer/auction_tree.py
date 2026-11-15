@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import numpy as np
 import pyomo.environ as pyo
 
-from .dispatch import load_solution
+from .dispatch import battery_model, load_solution
 from .ida1 import bid_limits, price_fill_fraction
 
 PLANNING_PATHS = 8
@@ -23,22 +23,37 @@ class AuctionPaths:
     sell_cap_mwh: np.ndarray
 
 
-def decision_nodes(auctions):
+@dataclass(frozen=True)
+class DayAheadPlan:
+    schedule_mwh: np.ndarray
+    status: str
+
+
+def decision_nodes(auctions, day_ahead_prices=None):
     """Branch on the observed auction's average price within each preceding node."""
     path_count = len(auctions[0].prices)
     nodes = np.zeros((len(auctions), path_count), dtype=int)
-    for step, auction in enumerate(auctions[:-1], start=1):
-        observed = auction.prices.mean(axis=1)
-        for parent in np.unique(nodes[step - 1]):
-            members = nodes[step - 1] == parent
+    observations = [auction.prices for auction in auctions[:-1]]
+    previous = np.zeros(path_count, dtype=int)
+    minimum = 1
+    if day_ahead_prices is not None:
+        observations.insert(0, day_ahead_prices)
+        minimum = 2
+    for step, prices in enumerate(observations, start=len(auctions) - len(observations)):
+        observed = prices.mean(axis=1)
+        for parent in np.unique(previous):
+            members = previous == parent
             threshold = np.median(observed[members])
-            nodes[step, members] = 2 * parent + (observed[members] > threshold)
+            high = observed[members] > threshold
+            split = min(int(high.sum()), int((~high).sum())) >= minimum
+            nodes[step, members] = 2 * parent + (high if split else 0)
+        previous = nodes[step]
     return nodes
 
 
 def solve_auction_tree(schedule, auctions, battery, costs, assumptions, solver, risk_weight, terminal_tolerance,
-                       *, deficit_eur_soc, surplus_eur_soc):
-    """Return the executable root order. Each future node shares one order across its paths."""
+                       *, deficit_eur_soc, surplus_eur_soc, day_ahead_prices=None):
+    """Return the current gate's decision. Each later node shares orders across its paths."""
     schedule = np.asarray(schedule, dtype=float)
     if (schedule.ndim != 1 or not len(schedule) or not np.isfinite(schedule).all() or not auctions
             or not 0 <= risk_weight <= 1
@@ -53,7 +68,11 @@ def solve_auction_tree(schedule, auctions, battery, costs, assumptions, solver, 
                        for values in (auction.median, auction.buy_cap_mwh, auction.sell_cap_mwh))
                 or (auction.buy_cap_mwh < 0).any() or (auction.sell_cap_mwh < 0).any()):
             raise ValueError("Each auction needs aligned price paths and nonnegative delivery caps")
-    nodes = decision_nodes(auctions)
+    if day_ahead_prices is not None:
+        day_ahead_prices = np.asarray(day_ahead_prices, dtype=float)
+        if day_ahead_prices.shape != (path_count, len(schedule)) or not np.isfinite(day_ahead_prices).all():
+            raise ValueError("Day-ahead prices must align with the auction scenario paths")
+    nodes = decision_nodes(auctions, day_ahead_prices)
     stages, paths = nodes.shape
     periods = len(schedule)
     buy_limit = np.array([bid_limits(a.median, -1, assumptions) for a in auctions])
@@ -70,7 +89,9 @@ def solve_auction_tree(schedule, auctions, battery, costs, assumptions, solver, 
             for t in np.flatnonzero((buy_cap > 0) | (sell_cap > 0)):
                 limits[k, int(node), int(t)] = (buy_cap[t], sell_cap[t])
 
-    if not any(k == 0 for k, _, _ in limits):
+    if day_ahead_prices is not None and not limits:
+        return DayAheadPlan(schedule, "No intraday opportunities")
+    if day_ahead_prices is None and not any(k == 0 for k, _, _ in limits):
         return np.zeros(periods), np.full(periods, np.nan)
     model = pyo.ConcreteModel()
     model.orders = pyo.Set(dimen=3, initialize=list(limits))
@@ -85,6 +106,12 @@ def solve_auction_tree(schedule, auctions, battery, costs, assumptions, solver, 
     model.path = pyo.RangeSet(0, paths - 1)
     model.state = pyo.RangeSet(0, stages)
     model.period = pyo.RangeSet(0, periods - 1)
+    if day_ahead_prices is None:
+        day_ahead = schedule
+    else:
+        model.day_ahead = pyo.Block(concrete=True)
+        model.day_ahead.transfer_attributes_from(battery_model(np.full(periods, 0.25), battery))
+        day_ahead = [model.day_ahead.discharge[t] - model.day_ahead.charge[t] for t in model.period]
 
     def submitted(k, s, t):
         if k == stages:
@@ -94,7 +121,7 @@ def solve_auction_tree(schedule, auctions, battery, costs, assumptions, solver, 
 
     def position(m, s, k, t):
         if k == 0:
-            return float(schedule[t])
+            return day_ahead[t]
         buy, sell = submitted(k - 1, s, t)
         return m.position[s, k - 1, t] + sell_fraction[k - 1, s, t] * sell - buy_fraction[k - 1, s, t] * buy
 
@@ -141,8 +168,8 @@ def solve_auction_tree(schedule, auctions, battery, costs, assumptions, solver, 
 
         model.add_component(name, pyo.Constraint(model.path, model.state, model.period, rule=lower_bound))
 
-    # The line through the known position bounds the highest possible SOC safely
-    # when a trade reverses the battery's direction. No future price is used here.
+    # The supporting line selected by the reference schedule bounds SOC above,
+    # even if the optimized day-ahead decision or a later fill reverses direction.
     tangent = np.where(np.asarray(schedule) <= 0, slopes[0], slopes[1])
     model.upper_soc = pyo.Constraint(model.path, model.state, model.period, rule=lambda m, s, k, t:
                                     m.soc_high[s, k, t] == start_soc(m.soc_high, s, k, t)
@@ -168,6 +195,8 @@ def solve_auction_tree(schedule, auctions, battery, costs, assumptions, solver, 
         )
         expenses = sum((costs.marginal_import_eur_mwh + assumptions.final_import_fee_eur_mwh) * m.imported[s, t]
                        + costs.marginal_export_eur_mwh * m.exported[s, t] for t in m.period)
+        if day_ahead_prices is not None:
+            cash += sum(day_ahead_prices[s, t] * day_ahead[t] for t in m.period)
         return cash - expenses - m.recovery[s]
 
     model.profit = pyo.Expression(model.path, rule=profit)
@@ -182,6 +211,24 @@ def solve_auction_tree(schedule, auctions, battery, costs, assumptions, solver, 
     # Prefer smaller submissions when price scenarios leave the economic objective tied.
     gross_orders = sum(model.buy.values()) + sum(model.sell.values())
     model.objective = pyo.Objective(expr=objective - gross_orders * 1e-5, sense=pyo.maximize)
+    if day_ahead_prices is not None:
+        result = solver[1].solve(model, load_solutions=False)
+        condition = result.solver.termination_condition
+        if condition == pyo.TerminationCondition.maxTimeLimit and not len(result.solution):
+            return DayAheadPlan(schedule, "Fallback after time limit")
+        if condition not in (pyo.TerminationCondition.optimal, pyo.TerminationCondition.maxTimeLimit):
+            raise RuntimeError(f"{solver[0]} returned {condition} for the day-ahead plan")
+        model.solutions.load_from(result)
+        expenses = ((costs.marginal_import_eur_mwh + assumptions.final_import_fee_eur_mwh) * np.maximum(-schedule, 0).sum()
+                    + costs.marginal_export_eur_mwh * np.maximum(schedule, 0).sum())
+        fixed_profit = day_ahead_prices @ schedule - expenses
+        weights = np.clip(paths * TAIL_MASS - np.arange(paths), 0, 1)
+        fixed_tail = np.dot(weights, np.sort(fixed_profit)) / weights.sum()
+        fixed_objective = (1 - risk_weight) * fixed_profit.mean() + risk_weight * fixed_tail
+        if pyo.value(model.objective) <= fixed_objective + 0.01:
+            return DayAheadPlan(schedule, "Kept day-ahead control")
+        status = "Optimal" if condition == pyo.TerminationCondition.optimal else "Feasible at time limit"
+        return DayAheadPlan(np.array([pyo.value(net) for net in day_ahead]), status)
     load_solution(model, solver)
     net_mwh = np.array([pyo.value(sell - buy) for t in model.period for buy, sell in (submitted(0, 0, t),)])
     offered = np.sign(net_mwh) * np.floor(np.abs(net_mwh) / LOT_MWH + 1e-7) / 10

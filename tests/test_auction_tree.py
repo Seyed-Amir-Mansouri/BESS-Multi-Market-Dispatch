@@ -9,6 +9,28 @@ from bess_optimizer.ida1 import AuctionAssumptions
 
 
 class AuctionTreeTest(unittest.TestCase):
+    def test_day_ahead_branch_uses_only_already_observed_prices(self):
+        caps = np.ones(2)
+        prices = np.array([[20, 20], [1000, 1000], [30, 30], [-40, -40]])
+        first = AuctionPaths(prices, caps, caps, caps)
+        second = AuctionPaths(-prices, caps, caps, caps)
+        day_ahead = np.array([[10, 10], [10, 10], [40, 40], [40, 40]])
+        nodes = decision_nodes([first, second], day_ahead)
+        np.testing.assert_array_equal(nodes, [[0, 0, 1, 1], [0, 0, 2, 2]])
+
+    def test_day_ahead_schedule_can_leave_power_for_a_later_sale(self):
+        battery = Battery(import_mw=8, export_mw=8, usable_mwh=4, initial_soc_mwh=2,
+                          charge_efficiency=1, discharge_efficiency=1)
+        costs = TradingCosts(wear_eur_mwh_discharged=0)
+        assumptions = AuctionAssumptions(fee_eur_mwh=0, final_import_fee_eur_mwh=0)
+        day_ahead = np.tile([0., 30., 25.], (4, 1))
+        later = AuctionPaths(np.tile([2., 120., 2.], (4, 1)), np.array([20., 95., 20.]),
+                             np.array([0., 0., 1.]), np.array([0., 2., 0.]))
+        result = solve_auction_tree(np.array([-2., 2., 0.]), [later], battery, costs, assumptions, make_solver("highs"),
+                                    0.10, 1., deficit_eur_soc=80, surplus_eur_soc=80, day_ahead_prices=day_ahead)
+        self.assertEqual(result.status, "Optimal")
+        np.testing.assert_allclose(result.schedule_mwh, [-2., 1., 1.])
+
     def test_path_decisions_share_prior_information(self):
         caps = np.ones(2)
         first = AuctionPaths(np.array([[20, 20], [20, 20], [40, 40], [40, 40]]), caps, caps, caps)

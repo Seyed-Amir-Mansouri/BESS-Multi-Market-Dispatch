@@ -503,7 +503,7 @@ def profit_gap() -> None:
         st.info("Run the auction gap study to see the effect of price information and coordinated planning.")
 
     paths = list((ROOT / "runs").glob("*/coordination.json"))
-    for name in ("inventory", "tree", "calibration"):
+    for name in ("inventory", "tree", "day_ahead_tree", "calibration"):
         paths.extend((ROOT / "runs" / "fresh_validation").glob(f"*/{name}/coordination.json"))
     if paths:
         st.subheader("Trading changes tested with forecasts")
@@ -513,7 +513,8 @@ def profit_gap() -> None:
         def label(item):
             entry = reports[item]
             name = {"quotes": "Price limits", "curve": "Order curve stress test", "recourse": "Plan bids for the next auction",
-                    "tree": "Joint auction bid sizing", "calibration": "Recent price calibration"}.get(
+                    "tree": "Joint auction bid sizing", "day-ahead-tree": "Intraday planning at day-ahead",
+                    "calibration": "Recent price calibration"}.get(
                 entry.get("test"), "Plan for later auctions",
             )
             if entry.get("test") == "inventory":
@@ -547,6 +548,11 @@ def profit_gap() -> None:
             st.caption("Both policies start from the same day-ahead schedule. The new policy sizes bids at IDA1 and IDA2 "
                        "using correlated forecasts for the remaining auctions. The same-schedule hindsight case uses "
                        "realized prices and volume and ends the day without imbalance.")
+        elif result.get("test") == "day-ahead-tree":
+            st.caption("Both scenario-based schedules use the same day-ahead prices and risk settings. One also models future "
+                       "intraday trades. Every replay resizes its orders at the actual auction gates.")
+            status = " · ".join(f"{name} {count}" for name, count in result["solve_status"].items())
+            st.caption(f"{result['planning_seconds']:g} seconds per planning solve · {status}")
         elif result.get("test") == "calibration":
             st.caption(f"The same price models and bidding rules run both ways. Recent calibration uses the last "
                        f"{result['calibration_window_days']} days and checks each auction’s publication time.")
@@ -577,6 +583,8 @@ def profit_gap() -> None:
                 columns.append("imbalance_mwh")
             if "fixed_schedule_oracle_gap_eur" in summary:
                 columns.extend(("fixed_schedule_oracle_gap_eur", "fixed_schedule_oracle_capture"))
+            if result.get("test") == "day-ahead-tree" and not result.get("stressed_liquidity"):
+                columns.append("capture")
             st.dataframe(summary[columns], width="stretch", column_config={
                 "profit_eur": st.column_config.NumberColumn("Net profit", format="€%.2f"),
                 "gain_eur": st.column_config.NumberColumn("Change vs current schedule", format="€%.2f"),
@@ -584,6 +592,7 @@ def profit_gap() -> None:
                 "imbalance_mwh": st.column_config.NumberColumn("Total imbalance (MWh)", format="%.2f"),
                 "fixed_schedule_oracle_gap_eur": st.column_config.NumberColumn("Same-schedule hindsight gap", format="€%.2f"),
                 "fixed_schedule_oracle_capture": st.column_config.NumberColumn("Share of same-schedule hindsight", format="percent"),
+                "capture": st.column_config.NumberColumn("Share of balanced hindsight", format="percent"),
             })
         if result.get("test") in ("inventory", "curve"):
             daily = pd.read_csv(selected.with_name("daily.csv"))

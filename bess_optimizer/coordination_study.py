@@ -17,8 +17,10 @@ from .auction_stack import (
     recalibrate_auction, replay_auction_day, solve_auction_plan,
 )
 from .auction_curves import executable_volume_caps
+from .auction_tree import solve_auction_tree
+from .day_ahead_lookahead import forecast_horizon
 from .day_ahead_study import BASELINE as BASELINE_LABEL, REFERENCE, summarize
-from .dispatch import Battery, TradingCosts, make_solver
+from .dispatch import Battery, TradingCosts, make_solver, solve_dispatch
 from .forecast import FUNDAMENTALS, QUANTILES, feature_frame
 from .gap_study import FIXED as FIXED_DAY_AHEAD_ORACLE
 from .ida1 import AuctionAssumptions, BASELINE as DAY_AHEAD_STAGE, scheduled_dispatch
@@ -33,6 +35,8 @@ COORDINATED = "Plan for later auctions"
 QUANTILE_QUOTES = "Limits from the forecast range"
 RECOURSE = "Plan bids for the next auction"
 AUCTION_TREE = "Joint auction bid sizing"
+JOINT_DAY_AHEAD = "Day-ahead with intraday planning"
+DAY_AHEAD_CONTROL = "Day-ahead scenarios alone"
 RECENT_CALIBRATION = "Recent price calibration"
 
 
@@ -144,8 +148,14 @@ def run(args):
     tolerance = args.terminal_error if args.test in ("inventory", "curve") else base_tolerance
     quote_quantile = 0.75 if args.test == "quotes" else None
     forecasts = forward_inputs(*inputs, settings, battery, assumptions) if args.test == "lookahead" else None
+    if args.test == "day-ahead-tree":
+        forward, audit = forecast_horizon(inputs, archive, settings, battery, assumptions)
+        planning_solver = make_solver(solver[0])
+        planning_solver[1].options["TimeLimit" if solver[0] == "gurobi" else "time_limit"] = args.planning_seconds
+        auction_costs = replace(costs, import_eur_mwh=costs.import_eur_mwh + assumptions.final_import_fee_eur_mwh)
+        schedules = []
     label = {"lookahead": COORDINATED, "quotes": QUANTILE_QUOTES, "recourse": RECOURSE, "tree": AUCTION_TREE,
-             "calibration": RECENT_CALIBRATION,
+             "calibration": RECENT_CALIBRATION, "day-ahead-tree": JOINT_DAY_AHEAD,
              "curve": f"{tolerance:g} MWh charge tolerance",
              "inventory": f"{tolerance:g} MWh charge tolerance"}[args.test]
 
@@ -157,6 +167,30 @@ def run(args):
         _, _, _, current = replay_auction_day(rows, stages, day, battery, costs, assumptions, solver,
                                               metadata["risk_weight"], base_tolerance)
         current_net, current_imbalance = current["net_eur"].sum(), current["deviation_mwh"].abs().sum()
+        if args.test == "day-ahead-tree":
+            horizon = forward[day]
+            if not horizon.timeline.equals(pd.DatetimeIndex(rows["delivery_utc"])):
+                raise ValueError(f"{day:%Y-%m-%d}: day-ahead paths and execution tape do not align")
+            hours = np.full(len(rows), 0.25)
+            risk = metadata["risk_weight"]
+            control = solve_dispatch(horizon.prices, hours, battery, auction_costs, solver, risk_weight=risk)
+            entry = rows.assign(imported_mwh=control.imported_mwh, exported_mwh=control.exported_mwh)
+            control_da, _, _, control_final = replay_auction_day(entry, stages, day, battery, costs, assumptions, solver,
+                                                                risk, tolerance)
+            buy, sell = horizon.recovery_premiums
+            plan = solve_auction_tree(
+                control.exported_mwh - control.imported_mwh, horizon.auctions, battery, costs, assumptions, planning_solver,
+                risk, tolerance, day_ahead_prices=horizon.prices,
+                deficit_eur_soc=(horizon.late_price + buy + costs.marginal_import_eur_mwh) / battery.charge_efficiency,
+                surplus_eur_soc=(horizon.late_price + sell + costs.marginal_export_eur_mwh) * battery.discharge_efficiency,
+            )
+            dispatch = scheduled_dispatch(plan.schedule_mwh, hours, battery, solver)
+            if not np.isclose(dispatch.soc_mwh[-1], battery.initial_soc_mwh, rtol=0, atol=1e-6):
+                raise ValueError(f"{day:%Y-%m-%d}: the day-ahead plan must restore starting charge")
+            schedules.append(rows[["delivery_utc"]].assign(date=day, status=plan.status,
+                             day_ahead_control_mwh=control.exported_mwh - control.imported_mwh,
+                             planned_day_ahead_mwh=plan.schedule_mwh, planned_soc_mwh=dispatch.soc_mwh))
+            rows = rows.assign(imported_mwh=dispatch.imported_mwh, exported_mwh=dispatch.exported_mwh)
         if forecasts is not None:
             timeline = pd.DatetimeIndex(rows["delivery_utc"])
             da_prices = group["forecast_eur_mwh"].to_numpy()
@@ -188,8 +222,15 @@ def run(args):
         window = group["window"].iat[0]
         cases = [(BASELINE_LABEL, current_net, group["net_eur"].sum(), current_imbalance),
                  (label, final["net_eur"].sum(), da["net_eur"].sum(), final["deviation_mwh"].abs().sum())]
+        if args.test == "day-ahead-tree":
+            cases.append((DAY_AHEAD_CONTROL, control_final["net_eur"].sum(), control_da["net_eur"].sum(),
+                          control_final["deviation_mwh"].abs().sum()))
         if not stress:
-            cases.append((REFERENCE, benchmark.at[day, "all_auctions_eur"], benchmark.at[day, "day_ahead_eur"], 0.0))
+            hindsight = benchmark.at[day, "all_auctions_eur"]
+            if args.test == "day-ahead-tree":
+                hindsight = auction_oracle(rows["price_eur_mwh"].to_numpy(), horizon.timeline, stages, day, battery,
+                                          costs, assumptions, solver, inventory_tolerance=tolerance)
+            cases.append((REFERENCE, hindsight, benchmark.at[day, "day_ahead_eur"], 0.0))
         if same_schedule_benchmark:
             initial = rows["exported_mwh"].to_numpy() - rows["imported_mwh"].to_numpy()
             perfect = auction_oracle(rows["price_eur_mwh"].to_numpy(), pd.DatetimeIndex(rows["delivery_utc"]),
@@ -199,8 +240,9 @@ def run(args):
         daily.extend({"date": day, "window": window, "strategy": name, "net_eur": net,
                       "day_ahead_eur": standalone, "imbalance_mwh": imbalance}
                      for name, net, standalone, imbalance in cases)
-        if args.test == "tree" or day_count % 10 == 0 or day.strftime("%Y-%m-%d") == last:
-            print(f"Tested through {day:%Y-%m-%d} ({day_count} days)", flush=True)
+        if args.test in ("tree", "day-ahead-tree") or day_count % 10 == 0 or day.strftime("%Y-%m-%d") == last:
+            progress = f" · {plan.status}" if args.test == "day-ahead-tree" else ""
+            print(f"Tested through {day:%Y-%m-%d} ({day_count} days){progress}", flush=True)
     results = pd.DataFrame(daily)
     if results.empty or results["date"].nunique() != len(pd.date_range(first, last)):
         raise ValueError("The source replay does not cover every requested date")
@@ -220,6 +262,12 @@ def run(args):
         report.update(planning_paths=PLANNING_PATHS, minimum_expected_gain_eur=MIN_EXPECTED_GAIN_EUR)
     elif args.test == "tree":
         report.update(planning_paths=TREE_PATHS, planned_at=["IDA1", "IDA2"], risk_weight=metadata["risk_weight"])
+    elif args.test == "day-ahead-tree":
+        ledger = pd.concat(schedules, ignore_index=True)
+        counts = ledger.drop_duplicates("date")["status"].value_counts().to_dict()
+        report.update(planning_paths=TREE_PATHS, planned_at=["DA"], risk_weight=metadata["risk_weight"],
+                      planning_seconds=args.planning_seconds, solve_status=counts, forecast_history=audit)
+        atomic_write(args.output / "day_ahead_schedules.csv", ledger.to_csv(index=False).encode("utf-8"))
     elif args.test == "calibration":
         report.update(forecast_scores=scores, calibration_window_days=WINDOW_DAYS, minimum_days=MINIMUM_DAYS,
                       recent_weight=RECENT_WEIGHT, minimum_width_eur_mwh=MINIMUM_WIDTH_EUR_MWH)
@@ -247,8 +295,9 @@ def main():
     parser.add_argument("--start")
     parser.add_argument("--end")
     parser.add_argument("--solver", default="auto", choices=("auto", "highs", "gurobi"))
-    parser.add_argument("--test", choices=("lookahead", "quotes", "inventory", "recourse", "tree", "calibration", "curve"),
+    parser.add_argument("--test", choices=("lookahead", "quotes", "inventory", "recourse", "tree", "day-ahead-tree", "calibration", "curve"),
                         default="lookahead")
+    parser.add_argument("--planning-seconds", type=float, default=12.0, help="Time limit for each day-ahead tree solve")
     parser.add_argument("--curve-data", type=Path, help="Apply the same observed order-curve volume caps to both policies")
     parser.add_argument("--terminal-error", type=float, default=4.0, help="MWh from the target for the inventory test")
     parser.add_argument("--volume-share", type=float, help="Apply a different liquidity assumption to both policies")
@@ -257,6 +306,8 @@ def main():
         parser.error("Use separate input and output folders")
     if not np.isfinite(args.terminal_error) or args.terminal_error < 0:
         parser.error("The charge tolerance must be finite and nonnegative")
+    if not np.isfinite(args.planning_seconds) or args.planning_seconds <= 0:
+        parser.error("The planning time limit must be finite and positive")
     if args.volume_share is not None and not 0 <= args.volume_share <= 1:
         parser.error("The liquidity share must be between zero and one")
     run(args)
