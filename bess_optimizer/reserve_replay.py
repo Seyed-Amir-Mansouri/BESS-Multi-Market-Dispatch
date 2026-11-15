@@ -80,6 +80,25 @@ def capacity_comparison(offers, daily, prices):
             "modeled_margin_eur_under_stress": paid - float(threshold.sum()) if receipts else None}
 
 
+def replayed_awards(auction, booked):
+    fields = ["offer_mw", "simulated_award_mw", "simulated_capacity_eur"]
+    rows = auction.loc[auction["delivery_utc"].isin(booked["delivery_utc"]) & auction["matched"]]
+    if rows.empty:
+        return None
+    aligned = rows.pivot(index="delivery_utc", columns="direction", values=fields).reindex(booked["delivery_utc"])
+    columns = pd.MultiIndex.from_product([fields, ["up", "down"]])
+    aligned = aligned.reindex(columns=columns)
+    if not np.isfinite(aligned.to_numpy()).all():
+        return None
+    volumes = booked[["reserve_up_mw", "reserve_down_mw"]].to_numpy()
+    if not np.allclose(aligned["offer_mw"].to_numpy(), volumes, atol=1e-7, rtol=0):
+        raise ValueError("The replayed capacity bids must match the prepared reserve offers")
+    filled = aligned["simulated_award_mw"].to_numpy()
+    if (filled < 0).any() or (filled > volumes + 1e-7).any():
+        raise ValueError("A simulated capacity award must be within the offered bounds")
+    return filled, float(aligned["simulated_capacity_eur"].to_numpy().sum())
+
+
 def run(args):
     settings = json.loads((args.baseline / "run.json").read_text(encoding="utf-8"))
     screen = json.loads((args.reserve / "reserve_screen.json").read_text(encoding="utf-8"))
@@ -102,15 +121,27 @@ def run(args):
     for frame in (dispatch, offers):
         frame["delivery_utc"] = pd.to_datetime(frame["delivery_utc"], utc=True, format="mixed")
     offers = offers.loc[offers["duration_minutes"].eq(args.minutes)].sort_values("delivery_utc")
+    simulated = None
+    if args.capacity_awards is not None:
+        simulated = pd.read_csv(args.capacity_awards)
+        simulated["delivery_utc"] = pd.to_datetime(simulated["delivery_utc"], utc=True, format="mixed")
     names = ["delivery_utc", "duration_minutes", "price_eur_mwh", "imbalance_up", "imbalance_down", "imported_mwh", "exported_mwh"]
     baseline = dispatch.loc[dispatch["strategy"].eq(BASELINE)].sort_values("delivery_utc")
     ida1 = dispatch.loc[dispatch["strategy"].eq(STACK_LABELS[0])].sort_values("delivery_utc")
-    daily, control_intervals = [], []
+    daily, control_intervals, unmatched_awards = [], [], []
     for day, booked in offers.groupby("date", sort=True):
         rows = baseline.loc[baseline["date"].eq(day), names].reset_index(drop=True)
         if not pd.DatetimeIndex(rows["delivery_utc"]).equals(pd.DatetimeIndex(booked["delivery_utc"])):
             raise ValueError(f"{day:%Y-%m-%d}: energy schedule and reserve intervals do not align")
-        award = ReserveCommitment(booked["reserve_up_mw"].to_numpy(), booked["reserve_down_mw"].to_numpy(), args.minutes // 15,
+        sizes = booked[["reserve_up_mw", "reserve_down_mw"]].to_numpy()
+        awarded, receipts = sizes, None
+        if simulated is not None:
+            priced = replayed_awards(simulated, booked)
+            if priced is None:
+                unmatched_awards.append(day.date().isoformat())
+                continue
+            awarded, receipts = priced
+        award = ReserveCommitment(awarded[:, 0], awarded[:, 1], args.minutes // 15,
                                   screen["terminal_margin_mwh"], screen["allow_mode_switch"])
         recovery = len(rows) - recovery_quarters
         if award.recovery_start > recovery:
@@ -142,6 +173,9 @@ def run(args):
         daily.append({"date": day.date().isoformat(), "energy_eur": float(protected[-1]["net_eur"].sum()),
                       "control_energy_eur": float(control[-1]["net_eur"].sum()), "control_can_deliver": control_safe,
                       **vars(stress)})
+        if receipts is not None:
+            daily[-1].update(simulated_capacity_eur=receipts, offered_mw_intervals=float(sizes.sum()),
+                             awarded_mw_intervals=float(awarded.sum()))
         control_intervals.append(control[-1][["delivery_utc", "net_eur"]])
         print(f"Replayed {day:%Y-%m-%d} with reserve protection and {stress.activation_cases} activation starts", flush=True)
     if not daily:
@@ -155,6 +189,11 @@ def run(args):
               "activation_cases": int(data["activation_cases"].sum())}
     if args.market_prices is not None:
         report["capacity_scenario"] = capacity_comparison(offers, data, args.market_prices)
+    if simulated is not None:
+        totals = {key: float(data[key].sum()) for key in ("simulated_capacity_eur", "offered_mw_intervals", "awarded_mw_intervals")}
+        report["curve_award_replay"] = {**totals, "excluded_days": unmatched_awards,
+                                      "modeled_margin_eur_under_stress": totals["simulated_capacity_eur"]
+                                      + report["energy_eur"] - report["control_energy_eur"] - data["worst_additional_cost_eur"].sum()}
     atomic_write(args.output / "reserve_replay_daily.csv", data.to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "energy_only_control.csv", pd.concat(control_intervals).to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "reserve_replay.json", json.dumps(report, indent=2, allow_nan=False).encode("utf-8"))
@@ -168,7 +207,9 @@ def main():
                       "esios": "data/fresh/esios_combined.csv", "gas": "data/fresh/mibgas_combined.csv"}.items():
         parser.add_argument(f"--{key}", type=Path, default=Path(path))
     parser.add_argument("--minutes", type=int, choices=(15, 30, 60), default=60)
-    parser.add_argument("--market-prices", type=Path, help="Historical public capacity prices for a full-award sensitivity")
+    awards = parser.add_mutually_exclusive_group()
+    awards.add_argument("--market-prices", type=Path, help="Historical public capacity prices for a full-award sensitivity")
+    awards.add_argument("--capacity-awards", type=Path, help="Modeled capacity awards from the public offer curve replay")
     parser.add_argument("--solver", choices=("auto", "gurobi", "highs"), default="auto")
     run(parser.parse_args())
 

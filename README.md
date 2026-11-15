@@ -180,6 +180,29 @@ This test treats every modeled reserve offer as an award. It compares energy pro
 
 With `--market-prices`, the report also values full modeled reserve awards at the public up and down capacity prices. It tests the most costly modeled activation on each matched day and assumes zero activation payment. The break-even receipts include lost energy trading profit and the increase in metered expenses and imbalance cash cost relative to the protected schedule's dispatch with no activation. The report lists excluded dates when public reserve prices are incomplete. The comparison is conditional on modeled awards and carries no unit settlement evidence. `energy_only_control.csv` stores the interval-level control used in the replay.
 
+### Replay capacity awards against public offer curves
+
+Install `.[analysis,afrr]` for the legacy Red Eléctrica XLS files. With `ESIOS_API_KEY` available, run:
+
+```powershell
+python -m bess_optimizer.afrr_public download --start 2026-08-01 --end 2026-08-16
+$afrrData = 'data/fresh/day_ahead_study'
+python -m bess_optimizer.balancing forecast --baseline runs/auction_stack_development_inventory_cap --start 2026-08-01 --end 2026-08-16 --output runs/balancing_august `
+  --auctions "$afrrData/omie_combined.csv" --esios "$afrrData/esios_combined.csv" --gas "$afrrData/mibgas_combined.csv"
+python -m bess_optimizer.reserve --solver highs --baseline runs/auction_stack_development_inventory_cap --forecast runs/balancing_august `
+  --auctions "$afrrData/omie_combined.csv" --recovery-quarters 5 --output runs/reserve_recovery_august
+$afrrCurveFiles = @(Get-ChildItem data/afrr_public -Filter 'afrr_curves_*.xls' | Select-Object -ExpandProperty FullName)
+$afrrClosingFiles = @(Get-ChildItem data/afrr_public -Filter 'afrr_closing_*.xml' | Select-Object -ExpandProperty FullName)
+python -m bess_optimizer.afrr_public replay --curves $afrrCurveFiles --closing $afrrClosingFiles --offers runs/reserve_recovery_august/reserve_intervals.csv --forecast runs/balancing_august/intervals.csv
+python -m bess_optimizer.reserve_replay --solver highs --baseline runs/auction_stack_development_inventory_cap --reserve runs/reserve_recovery_august `
+  --capacity-awards runs/afrr_public_august/capacity_awards.csv --output runs/reserve_replay_august `
+  --auctions "$afrrData/omie_combined.csv" --esios "$afrrData/esios_combined.csv" --gas "$afrrData/mibgas_combined.csv"
+```
+
+The capacity replay reconstructs the observed historical marginal price from public offers and assigned MW before inserting the reference battery's divisible bid. The bid uses a price forecast available before the reserve deadline. The simulator holds total awarded MW fixed, shares tied offers in proportion to volume, and recalculates the marginal price. This represents a small entrant under the observed awarded volume. The system operator can change the assigned total within its procurement rules. Intervals with conflicting clears, missing public records or offer flags are excluded from the comparison. The later energy replay protects only the simulated awards and tests charge recovery with zero activation payment. [Red Eléctrica reserve allocation method](https://api.esios.ree.es/documents/2399/download?locale=en)
+
+The closing importer preserves the issue time, activated energy and effective directional energy prices by provider. `activation_by_provider.csv` computes pre-penalty activation cash and the report compares aggregated provider quantities with the public system indicators. Provider records describe an aggregate participant. Unit meter and settlement data are needed for asset-level profit verification. [Red Eléctrica archive catalog](https://api.esios.ree.es/doc/archive/getting_a_list_of_archives_by_date.html)
+
 ## Commercial validation
 
 The public ESIOS terms expressly prohibit commercial use of the site data and services. Before selling or operating the product commercially, verify whether a separate agreement covers the intended use or substitute an appropriately licensed feed. The replay commands accept local input files through `--auctions`, `--esios`, `--gas`, and the balancing command's `--data`. Keep downloaded archives, forecasts trained on research data, and research results out of customer distributions until the applicable rights are confirmed. OMIE's public information terms condition use on preservation of the original content. Review MIBGAS's terms separately for any gas feed used in the product. [ESIOS terms](https://www.esios.ree.es/es/aviso-legal-y-politica-de-privacidad) · [OMIE terms](https://www.omie.es/index.php/es/aviso-legal) · [MIBGAS terms](https://www.mibgas.es/en/cccontent/legal-notice)

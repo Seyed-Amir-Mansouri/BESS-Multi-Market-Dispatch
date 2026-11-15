@@ -252,6 +252,7 @@ def balancing_screen() -> None:
                   x="delivery_utc", y=["Upward", "Downward"]), y="Available power (MW)")
     reserve_portfolio()
     reserve_trading_replay()
+    historical_afrr_awards()
 
 
 def reserve_portfolio() -> None:
@@ -305,6 +306,24 @@ def reserve_trading_replay() -> None:
         margin.metric("Modeled margin after stress", money(scenario["modeled_margin_eur_under_stress"]))
         st.caption(f"{scenario['matched_days']} days with complete public reserve prices. The test uses the most costly modeled "
                    "activation each day and assumes zero activation payment.")
+
+
+def historical_afrr_awards() -> None:
+    path = ROOT / "runs" / "reserve_replay_august" / "reserve_replay.json"
+    if not path.exists():
+        return
+    report = json.loads(path.read_text(encoding="utf-8"))
+    awards = report.get("curve_award_replay")
+    if not awards:
+        return
+    st.subheader("Reserve awards against historical bids")
+    offer, receipts, margin = st.columns(3)
+    fraction = awards["awarded_mw_intervals"] / awards["offered_mw_intervals"] if awards["offered_mw_intervals"] > 0 else 0.
+    offer.metric("Share of modeled offers awarded", f"{fraction:.1%}")
+    receipts.metric("Modeled capacity receipts", money(awards["simulated_capacity_eur"]))
+    margin.metric("Margin after activation stress", money(awards["modeled_margin_eur_under_stress"]))
+    st.caption(f"{report['first']} to {report['last']} · {report['days']} matched delivery days. Reserve bids use the forecast price. "
+               "The replay uses later offer curves and assumes zero activation payment.")
 
 
 def auction_explorer() -> None:

@@ -52,12 +52,15 @@ def reserve_headroom(net_mw, starting_soc, battery, duration):
 
 def forecast(args):
     source = json.loads((args.baseline / "run.json").read_text(encoding="utf-8"))
+    first, last = args.start or source["test_start"], args.end or source["test_end"]
+    if not source["test_start"] <= first <= last <= source["test_end"]:
+        raise ValueError("The balancing forecast window must be inside the energy replay")
     battery = Battery(**source["battery"])
     market = pd.read_csv(args.data, parse_dates=["delivery_utc"]).set_index("delivery_utc").sort_index()
     market.index = pd.to_datetime(market.index, utc=True)
     features = feature_frame(pd.read_csv(args.auctions), pd.read_csv(args.esios), pd.read_csv(args.gas), as_of=Market.DAY_AHEAD)
     frame = features.join(market, on="delivery_utc", validate="one_to_one")
-    test = frame.loc[frame["date"].between(source["test_start"], source["test_end"])].reset_index(drop=True)
+    test = frame.loc[frame["date"].between(first, last)].reset_index(drop=True)
     if test.empty:
         raise ValueError("No matching forecast dates")
     output = test[["date", "delivery_utc"]].copy()
@@ -95,7 +98,7 @@ def forecast(args):
     output = output.merge(headroom, on="delivery_utc", validate="one_to_one")
     if len(output) != len(test):
         raise ValueError("Balancing and battery delivery periods differ")
-    details = {"test_start": source["test_start"], "test_end": source["test_end"], "series": SERIES,
+    details = {"test_start": first, "test_end": last, "series": SERIES,
                "train_end": source["train_end"], "calibration_end": source["calibration_end"],
                "price_feature_cutoff": Market.DAY_AHEAD.value,
                "forecast_scores": scores, "capacity_duration_minutes": 15,
@@ -120,6 +123,8 @@ def main():
         "baseline": "runs/auction_stack_november", "output": "runs/balancing_november",
     }.items():
         screen.add_argument(f"--{name}", type=Path, default=Path(path))
+    screen.add_argument("--start", type=lambda text: date.fromisoformat(text).isoformat())
+    screen.add_argument("--end", type=lambda text: date.fromisoformat(text).isoformat())
     args = parser.parse_args()
     if args.command == "download":
         if args.start > args.end:
