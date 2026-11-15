@@ -250,6 +250,30 @@ def balancing_screen() -> None:
     chart(figure, y=unit)
     chart(px.line(data.rename(columns={"reserve_up_mw": "Upward", "reserve_down_mw": "Downward"}),
                   x="delivery_utc", y=["Upward", "Downward"]), y="Available power (MW)")
+    reserve_portfolio()
+
+
+def reserve_portfolio() -> None:
+    path = ROOT / "runs" / "reserve_november" / "reserve_screen.json"
+    if not path.exists():
+        return
+    report = json.loads(path.read_text(encoding="utf-8"))
+    st.subheader("Reserve through consecutive activations")
+    duration = st.selectbox("Full activation duration", list(report["capacity"]),
+                            format_func=lambda minutes: f"{minutes} minutes")
+    summary = report["capacity"][duration]
+    upward, downward = st.columns(2)
+    upward.metric("Average upward offer", f"{summary['reserve_up_mw']:.1f} MW")
+    downward.metric("Average downward offer", f"{summary['reserve_down_mw']:.1f} MW")
+    st.caption(f"{report['first']} to {report['last']} · {summary['days']} verified energy schedules · "
+               f"{report['terminal_margin_mwh']:g} MWh end-of-day charge margin. "
+               "Each test applies one activation burst while following the existing energy schedule.")
+    intervals = path.with_name("reserve_intervals.csv")
+    data = read_csv(intervals, intervals.stat().st_mtime_ns)
+    data = data.loc[data["duration_minutes"].eq(int(duration))].rename(columns={
+        "reserve_up_mw": "Upward", "reserve_down_mw": "Downward",
+    })
+    chart(px.line(data, x="delivery_utc", y=["Upward", "Downward"]), y="Joint reserve offers (MW)")
 
 
 def auction_explorer() -> None:

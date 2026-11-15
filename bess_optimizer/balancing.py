@@ -14,7 +14,7 @@ from .auction_stack import STACK_LABELS
 from .dispatch import Battery
 from .forecast import QUANTILES, feature_frame, fit_forecast
 from .fundamentals import esios_series, monthly_ranges
-from .market import MADRID
+from .market import Market
 from .omie import atomic_write
 
 SERIES = {
@@ -55,7 +55,7 @@ def forecast(args):
     battery = Battery(**source["battery"])
     market = pd.read_csv(args.data, parse_dates=["delivery_utc"]).set_index("delivery_utc").sort_index()
     market.index = pd.to_datetime(market.index, utc=True)
-    features = feature_frame(pd.read_csv(args.auctions), pd.read_csv(args.esios), pd.read_csv(args.gas))
+    features = feature_frame(pd.read_csv(args.auctions), pd.read_csv(args.esios), pd.read_csv(args.gas), as_of=Market.DAY_AHEAD)
     frame = features.join(market, on="delivery_utc", validate="one_to_one")
     test = frame.loc[frame["date"].between(source["test_start"], source["test_end"])].reset_index(drop=True)
     if test.empty:
@@ -96,6 +96,8 @@ def forecast(args):
     if len(output) != len(test):
         raise ValueError("Balancing and battery delivery periods differ")
     details = {"test_start": source["test_start"], "test_end": source["test_end"], "series": SERIES,
+               "train_end": source["train_end"], "calibration_end": source["calibration_end"],
+               "price_feature_cutoff": Market.DAY_AHEAD.value,
                "forecast_scores": scores, "capacity_duration_minutes": 15,
                "reserve_up_mw_median": float(np.median(up)), "reserve_down_mw_median": float(np.median(down))}
     atomic_write(args.output / "intervals.csv", output.to_csv(index=False).encode("utf-8"))
