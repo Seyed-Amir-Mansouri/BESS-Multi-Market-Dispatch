@@ -337,10 +337,14 @@ def weather_experiment() -> None:
 
 
 def day_ahead_study() -> None:
-    path = ROOT / "runs" / "day_ahead_study" / "study.json"
-    if not path.exists():
+    choices = {"Monthly refits": ROOT / "runs" / "day_ahead_refits" / "study.json",
+               "Price shape": ROOT / "runs" / "day_ahead_study" / "study.json"}
+    choices = {label: path for label, path in choices.items() if path.exists()}
+    if not choices:
         st.info("Run the day-ahead study to compare the current forecast with a forecast of within-day price changes.")
         return
+    study = st.selectbox("Forecast comparison", list(choices)) if len(choices) > 1 else next(iter(choices))
+    path = choices[study]
     report = json.loads(path.read_text(encoding="utf-8"))
     windows = report["summary"]
     window = st.selectbox("Test period", list(windows), index=len(windows) - 1, key="day_ahead_study_window")
@@ -356,6 +360,13 @@ def day_ahead_study() -> None:
         "capture": st.column_config.NumberColumn("Share of perfect foresight", format="percent"),
         "price_error_eur_mwh": st.column_config.NumberColumn("Average price error (€/MWh)", format="%.2f"),
     })
+    if "refits" in report:
+        st.subheader("Probabilistic forecast scores")
+        scores = pd.DataFrame.from_dict(report["refits"]["forecast_scores"][window], orient="index")
+        st.dataframe(scores, width="stretch", column_config={
+            "pinball_eur_mwh": st.column_config.NumberColumn("Quantile loss (€/MWh)", format="%.2f"),
+            "q10_q90_coverage": st.column_config.NumberColumn("80% interval coverage", format="percent"),
+        })
     attribution = pd.read_csv(path.with_name("attribution.csv"))
     dates = attribution.loc[attribution["window"].eq(window)].copy()
     dates["gap_eur"] = dates["perfect_eur"] - dates["current_eur"]
@@ -371,10 +382,13 @@ def day_ahead_study() -> None:
     rows = dispatch.loc[dispatch["date"].eq(day)].copy()
     rows["time"] = local_times(rows)
     rows["net_mw"] = (rows["exported_mwh"] - rows["imported_mwh"]) * 60 / rows["duration_minutes"]
-    selected = rows.loc[rows["strategy"].isin({DAY_AHEAD_CURRENT, DAY_AHEAD_PERFECT, chosen})]
+    defaults = list(dict.fromkeys([DAY_AHEAD_CURRENT, chosen, DAY_AHEAD_PERFECT]))
+    strategies = (st.multiselect("Show strategies", list(summary.index), default=defaults, key="day_ahead_refit_plot")
+                  if "refits" in report else defaults)
+    selected = rows.loc[rows["strategy"].isin(strategies)]
     selection = px.line(selected, x="time", y="forecast_eur_mwh", color="strategy")
     selection.update_xaxes(type="category", nticks=12)
-    chart(selection, y="Price used to plan (€/MWh)", height=290)
+    chart(selection, y="Median forecast or realized price (€/MWh)", height=290)
     schedule = px.line(selected, x="time", y="net_mw", color="strategy", line_shape="hv")
     schedule.update_xaxes(type="category", nticks=12)
     chart(schedule, y="Discharge (+) or charge (−) in MW", height=290, x="Madrid local time")

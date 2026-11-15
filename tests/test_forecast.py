@@ -1,9 +1,12 @@
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
 
+from bess_optimizer.day_ahead_study import confirmed_prices, fit_published_forecast
 from bess_optimizer.forecast import Forecast, QUANTILES
+from bess_optimizer.market import Market
 
 
 class ConstantModel:
@@ -12,6 +15,29 @@ class ConstantModel:
 
 
 class ForecastTest(unittest.TestCase):
+    def test_day_ahead_refit_excludes_late_and_incomplete_results(self):
+        days = pd.date_range("2026-06-26", "2026-07-04")
+        first, end = pd.Timestamp("2026-07-01"), pd.Timestamp("2026-07-04")
+        train_cutoff, score_cutoff = (pd.Timestamp(Market.DAY_AHEAD.auction_gate(day.date())) for day in (first, end))
+        frames = []
+        for day in days:
+            gate = pd.Timestamp(Market.DAY_AHEAD.auction_gate(day.date()))
+            frames.append(pd.DataFrame({"date": day, "status": "cleared", "price_eur_mwh": 50.0,
+                                        "delivery_utc": Market.DAY_AHEAD.periods(day.date()),
+                                        "volume_report_issued_at": (gate + pd.Timedelta(hours=1)).isoformat()}))
+        frames[1].loc[0, "volume_report_issued_at"] = train_cutoff.isoformat()
+        frames[2].loc[0, "volume_report_issued_at"] = ""
+        frames[3] = frames[3].iloc[:-1]
+        frames[-2].loc[0, "volume_report_issued_at"] = score_cutoff.isoformat()
+        history = pd.concat(frames, ignore_index=True)
+        history["known_at"] = confirmed_prices(history)
+        with patch("bess_optimizer.day_ahead_study.fit_forecast") as fit:
+            _, calibration, audit = fit_published_forecast(history, first, end)
+        training, _ = fit.call_args.args
+        self.assertEqual(training["date"].unique().tolist(), [days[0], days[4]])
+        self.assertEqual(calibration["date"].unique().tolist(), [days[5], days[6]])
+        self.assertEqual(audit["training_days"], 2)
+
     def test_rolling_calibration_cannot_see_current_or_future_outcomes(self):
         calibration = pd.DataFrame({
             "date": pd.date_range("2026-07-22", periods=10).repeat(96),
