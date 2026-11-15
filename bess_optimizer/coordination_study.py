@@ -11,8 +11,9 @@ import numpy as np
 import pandas as pd
 
 from .auction_calibration import MINIMUM_DAYS, MINIMUM_WIDTH_EUR_MWH, RECENT_WEIGHT, WINDOW_DAYS
+from .auction_history import confirmed_issues, gate_times, intraday_fit_history
 from .auction_stack import (
-    AUCTIONS, STACK_LABELS, auction_oracle, fit_auction, make_auction_stages, prepare_auction_forecast,
+    AUCTIONS, auction_oracle, fit_auction, make_auction_stages, prepare_auction_forecast,
     recalibrate_auction, replay_auction_day, solve_auction_plan,
 )
 from .auction_curves import executable_volume_caps
@@ -37,7 +38,7 @@ RECENT_CALIBRATION = "Recent price calibration"
 
 def forecast_evidence(prepared, market, method):
     _, test, estimates, _, _ = prepared
-    fields = ["date", "delivery_utc", "gate", "ida_issued_at", "ida_status", "da_known", "ida_price"]
+    fields = ["date", "delivery_utc", "gate", "ida_issued_at", "ida_published_at", "ida_status", "da_known", "ida_price"]
     rows = test[fields].reset_index(drop=True)
     values = pd.DataFrame(estimates, columns=[f"q{q * 100:02.0f}_eur_mwh" for q in QUANTILES])
     return rows.join(values).assign(market=market, calibration=method)
@@ -45,14 +46,21 @@ def forecast_evidence(prepared, market, method):
 
 def forward_inputs(auctions, esios, gas, settings, battery, assumptions):
     """Predict later price spreads using features available before day-ahead clears."""
-    frame = feature_frame(auctions, esios, gas)[["delivery_utc", "date", "price_eur_mwh", *FORWARD_FEATURES]]
+    fields = ["delivery_utc", "date", "price_eur_mwh", "volume_report_issued_at", *FORWARD_FEATURES]
+    frame = feature_frame(auctions, esios, gas, as_of=Market.DAY_AHEAD)[fields]
     frame = frame.rename(columns={"price_eur_mwh": "da_price"})
     inputs = {}
     for market in AUCTIONS:
         observed = auctions.loc[auctions["market"].eq(market) & auctions["status"].eq("cleared"),
-                                ["delivery_utc", "price_eur_mwh", "cleared_buy_mw", "cleared_sell_mw"]]
+                                ["delivery_utc", "price_eur_mwh", "cleared_buy_mw", "cleared_sell_mw", "volume_report_issued_at"]]
+        observed = observed.rename(columns={"volume_report_issued_at": "ida_issued_at"})
         history = frame.merge(observed, on="delivery_utc", validate="one_to_one")
-        training = history.loc[history["date"].le(settings["train_end"])]
+        da_issued = confirmed_issues(history["volume_report_issued_at"], gate_times(history["date"], Market.DAY_AHEAD))
+        ida_issued = confirmed_issues(history["ida_issued_at"], gate_times(history["date"], market))
+        history = history.assign(da_known=da_issued.notna(), ida_status="cleared",
+                                 ida_issued_at=pd.concat([ida_issued, da_issued], axis=1).max(axis=1).where(ida_issued.notna()))
+        training, calibration, _ = intraday_fit_history(history, market, Market.DAY_AHEAD,
+                                                        settings["train_end"], settings["calibration_end"])
         if training.empty:
             raise ValueError(f"Missing training data for pre-day-ahead {market} spreads")
         model = lgb.train({"objective": "quantile", "alpha": 0.5, "learning_rate": 0.045,
@@ -60,8 +68,6 @@ def forward_inputs(auctions, esios, gas, settings, battery, assumptions):
                            "seed": 2026, "deterministic": True, "force_col_wise": True},
                           lgb.Dataset(training[list(FORWARD_FEATURES)], label=training["price_eur_mwh"] - training["da_price"]),
                           num_boost_round=220)
-        calibration = history.loc[history["date"].gt(settings["train_end"])
-                                  & history["date"].le(settings["calibration_end"])]
         if calibration.empty:
             raise ValueError(f"Missing calibration liquidity for {market}")
         volume = calibration.groupby("quarter")[["cleared_sell_mw", "cleared_buy_mw"]].median()
@@ -96,9 +102,6 @@ def run(args):
     data = data.loc[data["strategy"].eq(chosen) & data["date"].between(first, last)].copy()
     data["delivery_utc"] = pd.to_datetime(data["delivery_utc"], utc=True, format="mixed")
     baseline = data.loc[data["stage"].eq(DAY_AHEAD_STAGE)].sort_values("delivery_utc")
-    originals = data.loc[data["stage"].eq(STACK_LABELS[-1])].groupby("date").agg(
-        profit=("net_eur", "sum"), imbalance=("deviation_mwh", lambda x: x.abs().sum()),
-    )
     benchmark = pd.read_csv(args.stack / "benchmark.csv", parse_dates=["date"]).set_index("date")
 
     battery = Battery(**metadata.get("battery", {}))
@@ -151,12 +154,9 @@ def run(args):
     for day_count, (day, group) in enumerate(baseline.groupby("date", sort=True), start=1):
         rows = group[["delivery_utc", "duration_minutes", "price_eur_mwh", "imbalance_up", "imbalance_down",
                       "imported_mwh", "exported_mwh"]].reset_index(drop=True)
-        current_net = originals.at[day, "profit"]
-        current_imbalance = originals.at[day, "imbalance"]
-        if stress or args.test == "calibration":
-            *_, current = replay_auction_day(rows, stages, day, battery, costs, assumptions, solver,
-                                             metadata["risk_weight"], base_tolerance)
-            current_net, current_imbalance = current["net_eur"].sum(), current["deviation_mwh"].abs().sum()
+        _, _, _, current = replay_auction_day(rows, stages, day, battery, costs, assumptions, solver,
+                                              metadata["risk_weight"], base_tolerance)
+        current_net, current_imbalance = current["net_eur"].sum(), current["deviation_mwh"].abs().sum()
         if forecasts is not None:
             timeline = pd.DatetimeIndex(rows["delivery_utc"])
             da_prices = group["forecast_eur_mwh"].to_numpy()

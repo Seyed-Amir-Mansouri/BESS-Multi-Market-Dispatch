@@ -37,6 +37,11 @@ class Market(StrEnum):
             if self is not Market.IDA3 or stamp.astimezone(MADRID).hour >= 12
         }
 
+    def auction_gate(self, day: date) -> datetime:
+        if self is Market.DAY_AHEAD:
+            return datetime.combine(day - timedelta(days=1), time(12), MADRID)
+        return self.intraday_gate(day)
+
     def intraday_gate(self, day: date) -> datetime:
         if self is Market.IDA3:
             return datetime.combine(day, time(10), MADRID)

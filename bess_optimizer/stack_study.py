@@ -56,9 +56,10 @@ def run(args):
         "final_import_fee_eur_mwh": study.get("import_fee_eur_mwh", AuctionAssumptions.final_import_fee_eur_mwh),
     }))
     solver = make_solver(args.solver)
-    stages = {}
+    stages, forecast_scores = {}, {}
     for auction in AUCTIONS:
         stages[auction], scores = fit_auction(auctions, esios, gas, auction, archive, settings)
+        forecast_scores[auction] = scores
         print(f"{auction} fitted on {scores['training_days']} days", flush=True)
 
     records, benchmarks = [], []
@@ -94,6 +95,7 @@ def run(args):
         summaries[stage] = summarize(observed)
 
     output = {**settings, "selection": chosen, "summary": summaries, "solver": solver[0],
+              "forecast_scores": forecast_scores,
               "battery": asdict(battery), "costs": asdict(costs), "auction_assumptions": asdict(assumptions),
               "risk_weight": risk_weight, "max_terminal_error_mwh": terminal_error_mwh}
     for name, table in (("dispatch.csv", data), ("daily.csv", daily), ("benchmark.csv", benchmark)):

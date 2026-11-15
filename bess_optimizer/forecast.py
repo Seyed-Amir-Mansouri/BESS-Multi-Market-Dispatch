@@ -6,7 +6,8 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 
-from .market import MADRID
+from .auction_history import confirmed_issues, gate_times
+from .market import MADRID, Market
 
 QUANTILES = np.array([0.01, 0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.99])
 FUNDAMENTALS = ["demand_d1", "wind_d1", "solar_d1"]
@@ -18,7 +19,27 @@ FEATURES = [
 GAS_FEATURES = ["gas_eur_mwh", "gas_change"]
 
 
-def feature_frame(auctions: pd.DataFrame, fundamentals: pd.DataFrame, gas: pd.DataFrame) -> pd.DataFrame:
+def verified_day_ahead_lags(frame, decision):
+    gate = gate_times(frame["date"], decision).reset_index(drop=True)
+    settled = frame.loc[frame["status"].eq("cleared"), ["date", "quarter", "price_eur_mwh", "volume_report_issued_at"]].copy()
+    settled["published"] = confirmed_issues(settled["volume_report_issued_at"], gate_times(settled["date"], Market.DAY_AHEAD))
+    settled = settled.dropna(subset=["published", "price_eur_mwh"])
+    per_period = settled.groupby(["date", "quarter"]).agg(price=("price_eur_mwh", "mean"), published=("published", "max"))
+    per_day = settled.groupby("date").agg(price=("price_eur_mwh", "mean"), published=("published", "max"))
+
+    def published_values(history, keys):
+        records = history.reindex(keys).reset_index(drop=True)
+        return records["price"].where(records["published"].lt(gate))
+
+    dates = frame["date"]
+    lags = {f"lag_{days}d": published_values(per_period, pd.MultiIndex.from_arrays(
+        [dates - pd.Timedelta(days=days), frame["quarter"]],
+    )).to_numpy() for days in (1, 2, 7, 14)}
+    week = pd.concat([published_values(per_day, dates - pd.Timedelta(days=days)) for days in range(1, 8)], axis=1)
+    return {**lags, "previous_daily_mean": week.iloc[:, 0].to_numpy(), "previous_week_mean": week.mean(axis=1).to_numpy()}
+
+
+def feature_frame(auctions: pd.DataFrame, fundamentals: pd.DataFrame, gas: pd.DataFrame, *, as_of=None) -> pd.DataFrame:
     frame = auctions.loc[auctions["market"].eq("DA")].sort_values("delivery_utc").copy()
     frame["delivery_utc"] = pd.to_datetime(frame["delivery_utc"], utc=True)
     local = frame["delivery_utc"].dt.tz_convert(MADRID)
@@ -27,15 +48,18 @@ def feature_frame(auctions: pd.DataFrame, fundamentals: pd.DataFrame, gas: pd.Da
     frame["weekday"] = local.dt.dayofweek
     phase = local.dt.dayofyear * (2 * np.pi / 365.25)
     frame["year_sin"], frame["year_cos"] = np.sin(phase), np.cos(phase)
-    actual = frame.loc[frame["status"].eq("cleared"), ["date", "quarter", "price_eur_mwh"]]
-    wall_prices = actual.groupby(["date", "quarter"])["price_eur_mwh"].mean()
-    for days in (1, 2, 7, 14):
-        keys = pd.MultiIndex.from_arrays([frame["date"] - pd.Timedelta(days=days), frame["quarter"]])
-        frame[f"lag_{days}d"] = wall_prices.reindex(keys).to_numpy()
-    daily_mean = actual.groupby("date")["price_eur_mwh"].mean()
     previous_day = frame["date"] - pd.Timedelta(days=1)
-    frame["previous_daily_mean"] = previous_day.map(daily_mean)
-    frame["previous_week_mean"] = previous_day.map(daily_mean.rolling(7, min_periods=1).mean())
+    if as_of is None:
+        actual = frame.loc[frame["status"].eq("cleared"), ["date", "quarter", "price_eur_mwh"]]
+        wall_prices = actual.groupby(["date", "quarter"])["price_eur_mwh"].mean()
+        for days in (1, 2, 7, 14):
+            keys = pd.MultiIndex.from_arrays([frame["date"] - pd.Timedelta(days=days), frame["quarter"]])
+            frame[f"lag_{days}d"] = wall_prices.reindex(keys).to_numpy()
+        daily_mean = actual.groupby("date")["price_eur_mwh"].mean()
+        frame["previous_daily_mean"] = previous_day.map(daily_mean)
+        frame["previous_week_mean"] = previous_day.map(daily_mean.rolling(7, min_periods=1).mean())
+    else:
+        frame = frame.assign(**verified_day_ahead_lags(frame, as_of))
     frame["price_anchor"] = frame["previous_daily_mean"].fillna(frame["previous_week_mean"]).fillna(0.0)
 
     fundamentals = fundamentals.set_index(pd.to_datetime(fundamentals["delivery_utc"], utc=True))

@@ -10,6 +10,7 @@ import numpy as np
 import pandas as pd
 import pyomo.environ as pyo
 
+from .auction_history import confirmed_issues, gate_times, intraday_fit_history
 from .dispatch import Battery, Dispatch, TradingCosts, battery_model, load_solution, make_solver
 from .forecast import QUANTILES, feature_frame, fit_forecast
 from .market import Market
@@ -46,27 +47,29 @@ def gate_for_delivery(delivery_date):
 
 
 def spread_frame(auctions, esios, gas, market=Market.IDA1, *, as_of=None):
-    da = feature_frame(auctions, esios, gas).rename(columns={"price_eur_mwh": "da_price", "status": "da_status"})
+    decision = market if as_of is None else as_of
+    da = feature_frame(auctions, esios, gas, as_of=decision).rename(columns={"price_eur_mwh": "da_price", "status": "da_status"})
     ida = auctions.loc[auctions["market"].eq(market), [
         "delivery_utc", "price_eur_mwh", "status", "volume_report_issued_at", "cleared_buy_mw", "cleared_sell_mw",
     ]].rename(columns={"price_eur_mwh": "ida_price", "status": "ida_status", "volume_report_issued_at": "ida_issued_at",
                        "cleared_buy_mw": "ida_buy_volume", "cleared_sell_mw": "ida_sell_volume"})
     ida["delivery_utc"] = pd.to_datetime(ida["delivery_utc"], utc=True)
     frame = da.merge(ida, on="delivery_utc", how="left", validate="one_to_one")
-    decision = market if as_of is None else as_of
-    frame["gate"] = pd.to_datetime(frame["date"].map(lambda day: decision.intraday_gate(day.date())), utc=True)
-    issued = pd.to_datetime(frame["volume_report_issued_at"], utc=True)
-    frame["da_known"] = issued.notna() & issued.lt(frame["gate"]) & frame["da_status"].eq("cleared")
-    frame["da_daily_mean"] = frame.groupby("date")["da_price"].transform("mean")
+    frame["gate"] = gate_times(frame["date"], decision)
+    da_issued = confirmed_issues(frame["volume_report_issued_at"], gate_times(frame["date"], Market.DAY_AHEAD))
+    frame["da_known"] = da_issued.lt(frame["gate"]) & frame["da_status"].eq("cleared")
+    frame["ida_published_at"] = confirmed_issues(frame["ida_issued_at"], gate_times(frame["date"], market))
+    frame["da_daily_mean"] = frame["da_price"].where(frame["da_known"]).groupby(frame["date"]).transform("mean")
     frame["da_vs_daily_mean"] = frame["da_price"] - frame["da_daily_mean"]
     frame["price_eur_mwh"] = frame["ida_price"] - frame["da_price"]
-    prior = frame.loc[frame["ida_status"].eq("cleared"), ["date", "quarter", "price_eur_mwh", "ida_issued_at"]].copy()
-    prior["ida_issued_at"] = pd.to_datetime(prior["ida_issued_at"], utc=True)
-    prior = prior.groupby(["date", "quarter"]).agg({"price_eur_mwh": "mean", "ida_issued_at": "max"})
+    prior = frame.loc[frame["ida_status"].eq("cleared") & frame["ida_published_at"].notna()
+                      & da_issued.notna(), ["date", "quarter", "price_eur_mwh", "ida_published_at"]].copy()
+    prior["spread_published_at"] = pd.concat([prior["ida_published_at"], da_issued.loc[prior.index]], axis=1).max(axis=1)
+    prior = prior.groupby(["date", "quarter"]).agg({"price_eur_mwh": "mean", "spread_published_at": "max"})
     for days in (1, 7):
         keys = pd.MultiIndex.from_arrays([frame["date"] - pd.Timedelta(days=days), frame["quarter"]])
         earlier = prior.reindex(keys).reset_index(drop=True)
-        frame[f"ida_spread_lag_{days}d"] = earlier["price_eur_mwh"].where(earlier["ida_issued_at"].lt(frame["gate"]))
+        frame[f"ida_spread_lag_{days}d"] = earlier["price_eur_mwh"].where(earlier["spread_published_at"].lt(frame["gate"]))
     return frame
 
 
@@ -329,8 +332,7 @@ def replay_day(rows, baseline, estimate, battery, costs, assumptions, solver, ec
 
 def recovery_inputs(frame, day, gate, quarters):
     recent = frame.loc[frame["date"].between(day - pd.Timedelta(days=31), day - pd.Timedelta(days=1))]
-    liquidity = recent.loc[recent["ida_status"].eq("cleared")
-                           & pd.to_datetime(recent["ida_issued_at"], utc=True).lt(gate)]
+    liquidity = recent.loc[recent["ida_status"].eq("cleared") & recent["ida_published_at"].lt(gate)]
     # A sale depends on market purchases and a buy depends on market sales.
     volume = (liquidity.groupby("quarter")[["ida_sell_volume", "ida_buy_volume"]]
               .median().reindex(quarters).fillna(0).clip(lower=0).to_numpy())
@@ -364,9 +366,7 @@ def run(args):
     train_end, calibration_end, test_start, test_end = (
         source_metadata[key] for key in ("train_end", "calibration_end", "test_start", "test_end")
     )
-    available = frame.loc[frame["da_known"] & frame["ida_status"].eq("cleared")]
-    train = available.loc[available["date"].le(train_end)]
-    calibration = available.loc[available["date"].gt(train_end) & available["date"].le(calibration_end)]
+    train, calibration, history = intraday_fit_history(frame, Market.IDA1, Market.IDA1, train_end, calibration_end)
     test = frame.loc[frame["date"].between(test_start, test_end)].reset_index(drop=True)
     if train.empty or calibration.empty:
         raise ValueError("IDA1 training and calibration both require matched auction results")
@@ -385,7 +385,7 @@ def run(args):
     scores = {
         "pinball_eur_mwh": float(np.maximum(QUANTILES * error, (QUANTILES - 1) * error).mean()),
         "median_mae_eur_mwh": float(np.abs(error[:, 4]).mean()),
-        "q10_q90_coverage": float(((error[:, 2] >= 0) & (error[:, 6] <= 0)).mean()),
+        "q10_q90_coverage": float(((error[:, 2] >= 0) & (error[:, 6] <= 0)).mean()), "published_history": history,
     }
     baseline = pd.read_csv(args.baseline / "dispatch.csv").query("strategy == 'Median forecast'").copy()
     baseline["delivery_utc"] = pd.to_datetime(baseline["delivery_utc"], utc=True)

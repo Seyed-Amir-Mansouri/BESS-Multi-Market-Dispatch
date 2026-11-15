@@ -3,8 +3,8 @@
 import numpy as np
 import pandas as pd
 
+from .auction_history import confirmed_issues, gate_times
 from .forecast import QUANTILES, quantile_offsets
-from .market import Market
 
 WINDOW_DAYS = 28
 MINIMUM_DAYS = 10
@@ -18,10 +18,8 @@ def rolling_quantiles(model, history, test, market, *, train_end):
     earlier = history.loc[history["date"].ge(first) & history["date"].lt(test["date"].max())
                           & history["date"].gt(pd.Timestamp(train_end)) & history["da_known"]
                           & history["ida_status"].eq("cleared")].copy()
-    issued = pd.to_datetime(earlier["ida_issued_at"], utc=True, format="mixed")
-    auction_gates = pd.to_datetime(earlier["date"].map(lambda day: market.intraday_gate(day.date())), utc=True)
-    earlier = earlier.loc[issued.ge(auction_gates) & np.isfinite(earlier["price_eur_mwh"])].copy()
-    earlier["issued"] = issued.loc[earlier.index]
+    earlier["issued"] = confirmed_issues(earlier["ida_issued_at"], gate_times(earlier["date"], market))
+    earlier = earlier.loc[earlier["issued"].notna() & np.isfinite(earlier["price_eur_mwh"])].copy()
 
     # Confirm that each retained date has the right products, including on clock changes.
     complete = []

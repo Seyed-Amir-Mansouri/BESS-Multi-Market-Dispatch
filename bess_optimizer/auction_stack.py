@@ -3,7 +3,6 @@
 import argparse
 import json
 from dataclasses import asdict, replace
-from datetime import datetime, time, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -11,13 +10,14 @@ import pandas as pd
 import pyomo.environ as pyo
 
 from .auction_calibration import rolling_quantiles
+from .auction_history import confirmed_issues, gate_times, intraday_fit_history
 from .dispatch import Battery, TradingCosts, battery_model, load_solution, make_solver, solve_dispatch
 from .forecast import QUANTILES, fit_forecast
 from .ida1 import (
     BASELINE, SPREAD_FEATURES, AuctionAssumptions, clear_bids, dispatch_after_fills,
     estimate_bid_economics, make_bids, recovery_inputs, scheduled_dispatch, spread_frame,
 )
-from .market import MADRID, Market
+from .market import Market
 from .omie import atomic_write
 from .settlement import energy_settlement
 from .weather import WEATHER_COLUMNS, weather_features
@@ -35,11 +35,6 @@ def prepare_auction_forecast(auctions, esios, gas, market, archive, settings, *,
     frame = spread_frame(auctions, esios, gas, market, as_of=decision).join(archive, on="delivery_utc", validate="one_to_one")
     eligible = frame["quarter"].ge(48 if market == Market.IDA3 else 0)
     frame = frame.loc[eligible].reset_index(drop=True)
-    da_gate = pd.to_datetime(frame["date"].map(
-        lambda d: datetime.combine(d.date() - timedelta(days=1), time(12), MADRID),
-    ), utc=True)
-    da_issue = pd.to_datetime(frame["volume_report_issued_at"], utc=True, format="mixed")
-    frame["da_known"] &= da_issue.ge(da_gate)
     extra = list(SPREAD_FEATURES)
     if weather is not None:
         if market != Market.IDA1:
@@ -49,17 +44,13 @@ def prepare_auction_forecast(auctions, esios, gas, market, archive, settings, *,
     for earlier in AUCTIONS[:AUCTIONS.index(decision)]:
         price = auctions.loc[auctions["market"].eq(earlier)].set_index("delivery_utc")
         snapshot = price.reindex(frame["delivery_utc"])
-        issue = pd.to_datetime(snapshot["volume_report_issued_at"], utc=True, format="mixed").reset_index(drop=True)
-        prior_gate = pd.to_datetime(frame["date"].map(lambda d: earlier.intraday_gate(d.date())), utc=True)
-        known = issue.ge(prior_gate) & issue.lt(frame["gate"]) & snapshot["status"].reset_index(drop=True).eq("cleared")
+        issue = confirmed_issues(snapshot["volume_report_issued_at"].reset_index(drop=True), gate_times(frame["date"], earlier))
+        known = issue.lt(frame["gate"]) & snapshot["status"].reset_index(drop=True).eq("cleared")
         col = f"{earlier.lower()}_known_spread"
         frame[col] = snapshot["price_eur_mwh"].reset_index(drop=True).where(known) - frame["da_price"]
         extra.append(col)
 
-    available = frame.loc[frame["da_known"] & frame["ida_status"].eq("cleared")]
-    train = available.loc[available["date"].le(settings["train_end"])]
-    calibration = available.loc[available["date"].gt(settings["train_end"])
-                                & available["date"].le(settings["calibration_end"])]
+    train, calibration, history = intraday_fit_history(frame, market, decision, settings["train_end"], settings["calibration_end"])
     test = frame.loc[frame["date"].between(settings["test_start"], settings["test_end"])].copy()
     if test.empty or not test["ida_status"].isin(["cleared", "cancelled"]).all():
         raise ValueError(f"{market} has missing auction outcomes in the replay window")
@@ -68,8 +59,8 @@ def prepare_auction_forecast(auctions, esios, gas, market, archive, settings, *,
     quantiles = np.full((len(test), len(QUANTILES)), np.nan)
     ready = test["da_known"].to_numpy()
     quantiles[ready] = model.predict(test.loc[ready], calibration) + test.loc[ready, "da_price"].to_numpy()[:, None]
-    metrics = {**score_auction_forecast(test, quantiles), "training_days": int(train["date"].nunique()),
-               "calibration_days": int(calibration["date"].nunique())}
+    metrics = {**score_auction_forecast(test, quantiles), "training_days": history["training"]["used_days"],
+               "calibration_days": history["calibration"]["used_days"], "published_history": history}
     return frame, test, quantiles, model, metrics
 
 
@@ -182,9 +173,8 @@ def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, 
                                  rows["ida_buy_volume"].to_numpy(), rows["ida_sell_volume"].to_numpy(),
                                  hours[positions], assumptions)
     if np.any(offered):
-        issue = pd.to_datetime(rows["ida_issued_at"], utc=True, format="mixed")
-        # An impossible clock stamp cannot establish availability of a submitted order's result.
-        prior_issue = issue.max() if issue.notna().all() and issue.ge(gate).all() else pd.NaT
+        issue = rows["ida_published_at"]
+        prior_issue = issue.max() if issue.notna().all() else pd.NaT
     if rows["ida_status"].eq("cancelled").all():
         reason = "Auction cancelled"
     trade = fills * np.where(fills != 0, prices, 0)

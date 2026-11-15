@@ -413,6 +413,18 @@ def stack_study() -> None:
     chart(figure, y="Daily change vs current forecast (€)", height=280)
 
 
+def publication_audit(scores) -> None:
+    rows = [{"Auction": market, "Period": period.title(), **counts}
+            for market, metrics in scores.items() for period, counts in metrics.get("published_history", {}).items()]
+    if rows:
+        with st.expander("Auction reports used for training and calibration"):
+            st.dataframe(pd.DataFrame(rows), hide_index=True, width="stretch", column_config={
+                "cutoff_utc": "Model cutoff (UTC)", "used_periods": "Intervals used", "used_days": "Days used",
+                "missing_issue_time_periods": "Unknown issue time", "before_auction_gate_periods": "Dated before auction close",
+                "at_or_after_fit_cutoff_periods": "At or after model cutoff",
+            })
+
+
 def profit_gap() -> None:
     path = ROOT / "runs" / "auction_gap_november" / "gap.json"
     if path.exists():
@@ -458,6 +470,9 @@ def profit_gap() -> None:
                 name += f" · €{entry['price_band_eur_mwh']:g}/MWh order curve band"
             if entry.get("stressed_liquidity"):
                 name += f" · {entry['volume_share']:.2%} volume cap"
+            if any("published_history" in item.get("Fixed calibration", {})
+                   for item in entry.get("forecast_scores", {}).values()):
+                name += " · Checked report times"
             return f"{name} · {entry['test_start']} to {entry['test_end']}"
 
         selected = st.selectbox("Trading test", paths, format_func=label)
@@ -493,6 +508,7 @@ def profit_gap() -> None:
                 "median_mae_eur_mwh": st.column_config.NumberColumn("Median forecast MAE (€/MWh)", format="%.2f"),
                 "pinball_eur_mwh": st.column_config.NumberColumn("Quantile loss (€/MWh)", format="%.2f"),
             })
+            publication_audit({market: methods["Fixed calibration"] for market, methods in result["forecast_scores"].items()})
         elif result.get("test") == "quotes":
             st.caption("Both policies start with the same day-ahead schedule. The new policy sets buy and sell limits "
                        "from the forecast range. Actual fills depend on the market outcome.")
@@ -592,7 +608,9 @@ def main() -> None:
             dispatch_day(data, strategy, metadata)
         with settings_tab:
             st.subheader("Forecast scores")
-            scores = pd.DataFrame.from_dict(metadata["forecast_scores"], orient="index").rename(index={
+            scores = pd.DataFrame.from_dict(metadata["forecast_scores"], orient="index").drop(
+                columns="published_history", errors="ignore",
+            ).rename(index={
                 "without_gas": "Without gas", "with_gas": "With gas",
             })
             st.dataframe(scores, width="stretch", column_config={
@@ -600,6 +618,7 @@ def main() -> None:
                 "median_mae_eur_mwh": st.column_config.NumberColumn("Median forecast MAE (€/MWh)", format="%.2f"),
                 "q10_q90_coverage": st.column_config.NumberColumn("80% interval coverage", format="percent"),
             })
+            publication_audit(metadata["forecast_scores"])
             st.subheader("Battery and costs")
             fields = ("battery", "costs", "solver", "forecast_mode")
             fields += (("auction_stack", "continuous_recovery") if stack else
