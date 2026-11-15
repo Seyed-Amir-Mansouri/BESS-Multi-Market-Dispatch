@@ -94,6 +94,7 @@ class BidEconomics:
     surplus_eur_per_soc_mwh: float
     buy_limit: np.ndarray
     sell_limit: np.ndarray
+    settle_at_limit: bool = False
 
 
 def bid_limits(median, side, assumptions):
@@ -106,7 +107,7 @@ def price_fill_fraction(improvement, marginal_fill):
 
 
 def estimate_bid_economics(da_prices, quantiles, price_paths, volume, recovery_premiums, battery, costs, assumptions,
-                           *, acceptance_quantile=None):
+                           *, acceptance_quantile=None, settle_at_limit=False, execution_buffer=0.0):
     median = quantiles[:, 4]
     if acceptance_quantile is None:
         buy_limit, sell_limit = bid_limits(median, -1, assumptions), bid_limits(median, 1, assumptions)
@@ -117,22 +118,24 @@ def estimate_bid_economics(da_prices, quantiles, price_paths, volume, recovery_p
             raise ValueError("The desired acceptance level requires matching price quantiles")
         buy_limit = np.clip(np.round(quantiles[:, buy_index[0]], 2), PRICE_FLOOR, PRICE_CEILING)
         sell_limit = np.clip(np.round(quantiles[:, sell_index[0]], 2), PRICE_FLOOR, PRICE_CEILING)
-    buys = price_fill_fraction(buy_limit - price_paths, assumptions.marginal_fill)
-    sells = price_fill_fraction(price_paths - sell_limit, assumptions.marginal_fill)
+    buys = price_fill_fraction(buy_limit - price_paths - execution_buffer, assumptions.marginal_fill)
+    sells = price_fill_fraction(price_paths - sell_limit - execution_buffer, assumptions.marginal_fill)
     # Cap orders using historical liquidity, before simulating price acceptance.
     caps = np.floor(volume * assumptions.opposing_volume_share * 10 + 1e-7) / 10
     # Value a late correction using known DA prices and adverse historical imbalance premiums.
     late_price = float(np.abs(da_prices[-4:]).mean())
     deficit = (late_price + recovery_premiums[0] + costs.marginal_import_eur_mwh) / battery.charge_efficiency
     surplus = (late_price + recovery_premiums[1] + costs.marginal_export_eur_mwh) * battery.discharge_efficiency
+    buy_price = buy_limit if settle_at_limit else price_paths
+    sell_price = sell_limit if settle_at_limit else price_paths
     return BidEconomics(caps[:, 0], caps[:, 1], buys.mean(axis=0), sells.mean(axis=0),
-                        (-buys * (price_paths + assumptions.fee_eur_mwh)).mean(axis=0),
-                        (sells * (price_paths - assumptions.fee_eur_mwh)).mean(axis=0),
-                        buys, sells, price_paths, deficit, surplus, buy_limit, sell_limit)
+                        (-buys * (buy_price + assumptions.fee_eur_mwh)).mean(axis=0),
+                        (sells * (sell_price - assumptions.fee_eur_mwh)).mean(axis=0),
+                        buys, sells, price_paths, deficit, surplus, buy_limit, sell_limit, settle_at_limit)
 
 
 def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, economics=None, risk_weight=0.0,
-              max_terminal_error_mwh=None):
+              max_terminal_error_mwh=None, *, recovery_start=None):
     """Choose incremental positions using the forecast, with feasible power and SOC under any fills."""
     hours = np.asarray(hours, dtype=float)
     base_net = baseline.exported_mwh - baseline.imported_mwh
@@ -144,6 +147,10 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
         for t in model.period:
             model.buy[t].setub(min(model.buy[t].ub, economics.buy_cap[t] * hours[t]))
             model.sell[t].setub(min(model.sell[t].ub, economics.sell_cap[t] * hours[t]))
+            if model.buy[t].ub == 0 and model.sell[t].ub == 0:
+                model.charge[t].fix(baseline.imported_mwh[t])
+                model.discharge[t].fix(baseline.exported_mwh[t])
+                model.charging[t].fix(int(baseline.imported_mwh[t] > 0))
     buy_fill = np.ones(len(hours)) if economics is None else economics.buy_fill
     sell_fill = np.ones(len(hours)) if economics is None else economics.sell_fill
     model.position = pyo.Constraint(
@@ -175,6 +182,15 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
         # Satisfy the terminal tolerance even if every buy or every sell clears independently.
         model.soc_low[last].setlb(max(0, battery.initial_soc_mwh - max_terminal_error_mwh))
         model.soc_high[last].setub(min(battery.usable_mwh, battery.initial_soc_mwh + max_terminal_error_mwh))
+    if recovery_start:
+        # Reserve enough physical time after the final trading close to reach the daily target.
+        remaining = hours[recovery_start:].sum()
+        model.soc_low[recovery_start - 1].setlb(max(
+            0, battery.initial_soc_mwh - remaining * battery.import_mw * battery.charge_efficiency,
+        ))
+        model.soc_high[recovery_start - 1].setub(min(
+            battery.usable_mwh, battery.initial_soc_mwh + remaining * battery.export_mw / battery.discharge_efficiency,
+        ))
     model.buy_power = pyo.Constraint(
         model.period, rule=lambda m, t: m.buy[t] <= max(0, base_net[t] + battery.import_mw * hours[t])
     )
@@ -191,6 +207,11 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
         # Conditional execution prices can make two opposite offers look profitable.
         # The replay submits at most one order per period, so enforce that in sizing.
         model.buy_side = pyo.Var(model.period, domain=pyo.Binary)
+        for t in model.period:
+            if model.buy[t].ub == 0:
+                model.buy_side[t].fix(0)
+            elif model.sell[t].ub == 0:
+                model.buy_side[t].fix(1)
         model.bid_buy_only = pyo.Constraint(model.period, rule=lambda m, t: m.buy[t] <= m.buy[t].ub * m.buy_side[t])
         model.bid_sell_only = pyo.Constraint(model.period, rule=lambda m, t: m.sell[t] <= m.sell[t].ub * (1 - m.buy_side[t]))
         model.path = pyo.RangeSet(0, len(economics.buy_paths) - 1)
@@ -224,8 +245,10 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
 
         def path_shortfall(m, s):
             price = economics.price_paths[s]
-            cash = sum(economics.sell_paths[s, t] * (price[t] - assumptions.fee_eur_mwh) * m.sell[t]
-                       - economics.buy_paths[s, t] * (price[t] + assumptions.fee_eur_mwh) * m.buy[t] for t in m.period)
+            buy_price = economics.buy_limit if economics.settle_at_limit else price
+            sell_price = economics.sell_limit if economics.settle_at_limit else price
+            cash = sum(economics.sell_paths[s, t] * (sell_price[t] - assumptions.fee_eur_mwh) * m.sell[t]
+                       - economics.buy_paths[s, t] * (buy_price[t] + assumptions.fee_eur_mwh) * m.buy[t] for t in m.period)
             return m.tail_shortfall[s] >= m.tail_threshold - cash + m.recovery_cost[s]
 
         model.tail = pyo.Constraint(model.path, rule=path_shortfall)

@@ -126,7 +126,7 @@ def fit_auction(auctions, esios, gas, market, archive, settings, *, weather=None
 
 
 def auction_order(stage, timeline, schedule, battery, costs, assumptions, solver, risk_weight,
-                  max_terminal_error_mwh=None, *, acceptance_quantile=None):
+                  max_terminal_error_mwh=None, *, acceptance_quantile=None, recovery_start=None):
     rows, estimate, (volume, premium, paths) = stage
     positions = timeline.get_indexer(rows.index)
     if (positions < 0).any():
@@ -144,11 +144,11 @@ def auction_order(stage, timeline, schedule, battery, costs, assumptions, solver
                                       full_volume, premium, battery, costs, assumptions,
                                       acceptance_quantile=acceptance_quantile)
     return make_bids(current, hours, full_estimate, battery, costs, assumptions, solver,
-                     economics, risk_weight, max_terminal_error_mwh)
+                     economics, risk_weight, max_terminal_error_mwh, recovery_start=recovery_start)
 
 
 def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, solver, risk_weight, prior_issue,
-                max_terminal_error_mwh=None, *, acceptance_quantile=None, order_policy=None):
+                max_terminal_error_mwh=None, *, acceptance_quantile=None, order_policy=None, recovery_start=None):
     rows, _, inputs = stage
     positions = timeline.get_indexer(rows.index)
     if (positions < 0).any():
@@ -164,7 +164,7 @@ def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, 
         reason = "Previous auction fill publication unverified at gate"
     elif inputs is not None:
         offered, limits = auction_order(stage, timeline, schedule, battery, costs, assumptions, solver, risk_weight,
-                                        max_terminal_error_mwh, acceptance_quantile=acceptance_quantile)
+                                        max_terminal_error_mwh, acceptance_quantile=acceptance_quantile, recovery_start=recovery_start)
         if order_policy is not None:
             offered, limits = order_policy(market, timeline, schedule, offered, limits)
         reason = "Bids submitted" if np.any(offered) else "No bids selected"

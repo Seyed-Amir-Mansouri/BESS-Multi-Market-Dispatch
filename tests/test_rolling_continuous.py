@@ -1,0 +1,68 @@
+import unittest
+from io import BytesIO
+from zipfile import ZipFile
+
+import numpy as np
+import pandas as pd
+
+from bess_optimizer.dispatch import Battery, TradingCosts, make_solver
+from bess_optimizer.ida1 import AuctionAssumptions, scheduled_dispatch
+from bess_optimizer.rolling_continuous import RECENT, price_snapshot, read_tape, replay_windows
+
+
+class RollingContinuousTest(unittest.TestCase):
+    def setUp(self):
+        self.decision = pd.Timestamp("2026-08-16T19:00:00Z")
+
+    def test_forecast_excludes_trades_at_or_after_the_decision(self):
+        time = pd.to_datetime(["2026-08-16T18:10:00Z", "2026-08-16T18:55:00Z", "2026-08-16T19:00:00Z",
+                               "2026-08-16T19:02:00Z"]).as_unit("ns").asi8
+        tape = {0: (time, np.array([15., 25., 700., 900.]), np.full(4, 10.))}
+        recent, volume, cutoffs = price_snapshot(tape, np.array([100.]), [True], self.decision, use_recent=True)
+        anchor, _, _ = price_snapshot(tape, np.array([100.]), [True], self.decision, use_recent=False)
+        self.assertEqual(recent[0, 4], 20.)
+        self.assertEqual(anchor[0, 4], 100.)
+        self.assertEqual(volume[0, 0], 10.)
+        self.assertLess(cutoffs[0], self.decision)
+        _, _, reopened = price_snapshot(tape, np.array([100.]), [True], self.decision, use_recent=True,
+                                        market_open_since=self.decision - pd.Timedelta(minutes=20))
+        self.assertEqual(reopened, {})
+
+    def test_omits_trade_with_no_timestamp_from_archive(self):
+        timeline = pd.date_range("2026-08-16T21:00:00Z", periods=2, freq="15min")
+        heading = "Fecha;Contrato;AgenteC;UnidadC;ZonaC;AgenteV;UnidadV;ZonaV;Precio;Cantidad;Momento casacion;"
+        fields = "16/08/2026;20260816 23:00-20260816 23:15;;;10YES-REE------0;;;10YES-REE------0;75,50;0,25;"
+        raw = f"OMIE\n\n{heading}\n{fields}16/08/2026 21:01:10;\n{fields}16/08/2026;\n*\n"
+        with ZipFile(BytesIO(), mode="w") as book:
+            book.writestr("trades_20260816.1", raw)
+            tape, omitted = read_tape(book, "trades_20260816.1", timeline)
+        self.assertEqual(omitted, 1)
+        stamps, prices, volumes = tape[0]
+        self.assertEqual(pd.Timestamp(stamps[0], unit="ns", tz="UTC"), pd.Timestamp("2026-08-16T19:01:10Z"))
+        np.testing.assert_array_equal(prices, [75.5])
+        np.testing.assert_array_equal(volumes, [.25])
+
+    def test_rolling_replay_can_buy_and_sell_and_only_fills_while_orders_are_open(self):
+        timeline = pd.date_range("2026-08-16T21:00:00Z", periods=4, freq="15min")
+        stop = self.decision + pd.Timedelta(minutes=30)
+        stamps = pd.DatetimeIndex([self.decision - pd.Timedelta(minutes=30), self.decision - pd.Timedelta(minutes=10),
+                                  self.decision, self.decision + pd.Timedelta(seconds=3), stop]).as_unit("ns").asi8
+        tape = {0: (stamps, np.full(5, 10.), np.array([20., 20., 100., 1., 100.])),
+                1: (stamps, np.full(5, 100.), np.array([20., 20., 100., 1., 100.]))}
+        schedule, cash, entries = np.zeros(4), np.zeros(4), []
+        battery = Battery(charge_efficiency=1., discharge_efficiency=1.)
+        assumed = AuctionAssumptions(fee_eur_mwh=.1, opposing_volume_share=.5, quote_buffer_eur_mwh=3,
+                                    final_import_fee_eur_mwh=0)
+        costs, solver = TradingCosts(wear_eur_mwh_discharged=0), make_solver("highs")
+        replay_windows(schedule, cash, entries, timeline, tape, self.decision, stop, None, battery, costs,
+                       assumed, solver, 0., 2., 0, np.full(4, 50.), np.array([10., 10.]), RECENT, 2.)
+        self.assertEqual(len(entries), 2)
+        np.testing.assert_allclose(schedule[:2], [-.125, .125])
+        self.assertGreater(cash.sum(), 0.)
+        physical = scheduled_dispatch(schedule, np.full(4, .25), battery, solver)
+        self.assertAlmostEqual(physical.soc_mwh[-1], battery.initial_soc_mwh)
+
+        blocked = []
+        replay_windows(np.zeros(4), np.zeros(4), blocked, timeline, tape, self.decision, stop, self.decision,
+                       battery, costs, assumed, solver, 0., 2., 0, np.full(4, 50.), np.array([10., 10.]), RECENT, 2.)
+        self.assertEqual(blocked, [])

@@ -14,6 +14,7 @@ from bess_optimizer.day_ahead_study import BASELINE as DAY_AHEAD_CURRENT, REFERE
 from bess_optimizer.gap_study import COORDINATED as COORDINATED_ORACLE, CURRENT as GAP_CURRENT, IDEAL as GAP_IDEAL
 from bess_optimizer.ida1 import BASELINE, RECOVERY, REPLAY
 from bess_optimizer.market import MADRID
+from bess_optimizer.rolling_continuous import ANCHOR, RECENT
 
 ROOT = Path(__file__).resolve().parent
 COLORS = {
@@ -21,6 +22,7 @@ COLORS = {
     "Stochastic": "#167d70", "Stochastic + gas": "#6652bf",
     BASELINE: "#6278b0", REPLAY: "#bd7b38", RECOVERY: "#167d70",
     STACK_LABELS[1]: "#6652bf", STACK_LABELS[2]: "#167d70", CONTINUOUS: "#315e43",
+    ANCHOR: "#bd7b38", RECENT: "#6652bf",
 }
 MARKETS = ["DA", "IDA1", "IDA2", "IDA3"]
 
@@ -55,10 +57,13 @@ def chart(figure, *, y: str, height: int = 350, x: str = "") -> None:
     st.plotly_chart(figure, width="stretch", config={"displaylogo": False})
 
 
-def performance(data: pd.DataFrame, strategy: str, intraday: bool, stack=None, benchmarks=None) -> None:
+def performance(data: pd.DataFrame, strategy: str, intraday: bool, stack=None, benchmarks=None, *, rolling=False) -> None:
     daily = data.groupby(["date", "strategy"], sort=True, as_index=False)["net_eur"].sum()
     chosen = daily.loc[daily["strategy"].eq(strategy), "net_eur"]
     reference_name = BASELINE if intraday else "Perfect foresight"
+    if rolling:
+        reference_name = STACK_LABELS[-1]
+    reference_label = "auctions only" if rolling else "day-ahead only"
     reference = daily.loc[daily["strategy"].eq(reference_name), "net_eur"]
     reference_total = reference.sum()
     total = chosen.sum()
@@ -66,7 +71,7 @@ def performance(data: pd.DataFrame, strategy: str, intraday: bool, stack=None, b
     metrics[0].metric("Net trading P&L", money(total))
     metrics[1].metric(reference_name, money(reference_total))
     if intraday:
-        metrics[2].metric("Change vs day-ahead only", money(total - reference_total),
+        metrics[2].metric(f"Change vs {reference_label}", money(total - reference_total),
                           f"{(total - reference_total) / reference_total:+.2%}" if reference_total > 0 else None)
     else:
         metrics[2].metric("Oracle capture", f"{total / reference_total:.1%}" if reference_total > 0 else "—")
@@ -85,8 +90,8 @@ def performance(data: pd.DataFrame, strategy: str, intraday: bool, stack=None, b
         summary["imbalance_eur"] = data.groupby("strategy")["imbalance_eur"].sum()
         comparison = daily.pivot(index="date", columns="strategy", values="net_eur")
         policy = next(name for name in (strategy, *(stack or [RECOVERY, REPLAY]))
-                      if name != BASELINE and name in comparison)
-        change = comparison[policy] - comparison[BASELINE]
+                      if name != reference_name and name in comparison)
+        change = comparison[policy] - comparison[reference_name]
     else:
         summary["oracle_capture"] = summary["net_eur"] / reference_total if reference_total > 0 else None
     st.dataframe(summary, width="stretch", column_config={
@@ -95,7 +100,7 @@ def performance(data: pd.DataFrame, strategy: str, intraday: bool, stack=None, b
         "cvar_eur": st.column_config.NumberColumn("Daily CVaR · 10%", format="€%.0f"),
         "exported_mwh": st.column_config.NumberColumn("Discharged MWh", format="%.1f"),
         "oracle_capture": st.column_config.NumberColumn("Oracle capture", format="percent"),
-        "change_eur": st.column_config.NumberColumn("Change vs day-ahead only", format="€%.0f"),
+        "change_eur": st.column_config.NumberColumn(f"Change vs {reference_label}", format="€%.0f"),
         "imbalance_eur": st.column_config.NumberColumn("Imbalance cash flow", format="€%.0f"),
     })
     if intraday:
@@ -106,7 +111,7 @@ def performance(data: pd.DataFrame, strategy: str, intraday: bool, stack=None, b
         changes["outcome"] = changes["change_eur"].ge(0).map({True: "Gain", False: "Loss"})
         figure = px.bar(changes, x="date", y="change_eur", color="outcome",
                         color_discrete_map={"Gain": "#167d70", "Loss": "#a4454d"})
-        chart(figure, y="Change vs day-ahead only (€)", height=280)
+        chart(figure, y=f"Change vs {reference_label} (€)", height=280)
     if stack:
         day_ahead_oracle = benchmarks.get("day_ahead_oracle_eur")
         auction_oracle = benchmarks.get("auction_oracle_eur")
@@ -133,7 +138,7 @@ def performance(data: pd.DataFrame, strategy: str, intraday: bool, stack=None, b
     st.download_button("Download dispatch and P&L", data.to_csv(index=False), "auction_dispatch.csv", "text/csv")
 
 
-def dispatch_day(data: pd.DataFrame, strategy: str, metadata: dict) -> None:
+def dispatch_day(data: pd.DataFrame, strategy: str, metadata: dict, orders=None) -> None:
     rows = data.loc[data["strategy"].eq(strategy)].copy()
     day = st.selectbox("Delivery date", sorted(rows["date"].unique(), reverse=True), key="dispatch_date")
     rows = rows.loc[rows["date"].eq(day)].sort_values("delivery_utc")
@@ -192,6 +197,15 @@ def dispatch_day(data: pd.DataFrame, strategy: str, metadata: dict) -> None:
                      if f"{key}_bid_mw" in rows and rows[f"{key}_bid_mw"].notna().any()]
         if available:
             market = st.selectbox("Trading stage", available, format_func=str.upper)
+            if market == "continuous" and orders is not None:
+                detail = orders.loc[orders["strategy"].eq(strategy) & orders["delivery_utc"].isin(rows["delivery_utc"])]
+                st.dataframe(detail.drop(columns="strategy"), hide_index=True, width="stretch", column_config={
+                    "delivery_utc": "Delivery (UTC)", "decision_utc": "Submitted (UTC)", "expiry_utc": "Expiry (UTC)",
+                    "last_observation_utc": "Latest price input (UTC)", "forecast_eur_mwh": "Price estimate (€/MWh)",
+                    "bid_mw": "Order (MW)", "limit_eur_mwh": "Limit (€/MWh)", "filled_mwh": "Simulated fill (MWh)",
+                    "trade_eur": "Trade cash flow (€)", "fee_eur": "Trading fee (€)",
+                })
+                return
             status = f"{market}_status"
             if status in rows:
                 st.caption(f"{market.upper()} · {rows[status].iloc[0]}")
@@ -580,13 +594,16 @@ def main() -> None:
                       "auction_stack_development_inventory_cap": "All auctions · August–October with 2 MWh inventory tolerance",
                       "continuous_august": "Continuous recovery · August transaction replay",
                       "continuous_recovery_july": "Continuous recovery · July afternoon orders",
-                      "continuous_recovery_july_near_gate": "Continuous recovery · July near market close"}
+                      "continuous_recovery_july_near_gate": "Continuous recovery · July near market close",
+                      "rolling_continuous_july": "Rolling continuous trading · July",
+                      "rolling_continuous_august": "Rolling continuous trading · August 1–16"}
             indices = {path.parent.name: i for i, path in enumerate(options)}
             preferred = next((indices[key] for key in ("auction_stack_november", "ida1_recovery_november", "ida1")
                               if key in indices), 0)
             selected = st.selectbox("Backtest", options, index=preferred, key="backtest",
                                     format_func=lambda path: labels.get(path.parent.name, path.parent.name))
         metadata = json.loads(selected.read_text(encoding="utf-8"))
+        rolling = "rolling_continuous" in metadata
         stack = metadata.get("auction_stack", {}).get("strategies")
         intraday = stack is not None or "ida1_assumptions" in metadata
         strategies = (stack or [*metadata.get("ida1_bid_policies", [REPLAY]), BASELINE]) if intraday else (
@@ -597,7 +614,9 @@ def main() -> None:
         with results_tab:
             st.caption(f"{metadata['market']} · {metadata['test_start']} to {metadata['test_end']} · "
                        f"{metadata['battery']['export_mw']:g} MW / {metadata['battery']['usable_mwh']:g} MWh")
-            if stack:
+            if rolling:
+                st.caption("Orders are replayed against historical trades. Continuous prices and liquidity use earlier trade prints.")
+            elif stack:
                 st.caption("Simulated fills. P&L includes modeled wear, fees and residual imbalance settlement.")
             elif intraday:
                 st.caption("Simulated IDA1 fills. P&L includes modeled wear, trading fees and imbalance settlement. "
@@ -605,9 +624,11 @@ def main() -> None:
             else:
                 st.caption("Price-taker replay. P&L includes modeled wear and configured fees. "
                            "Asset-specific taxes and settlement charges still need validation.")
-            performance(data, strategy, intraday, stack, metadata.get("auction_stack"))
+            performance(data, strategy, intraday, stack, metadata.get("auction_stack"), rolling=rolling)
         with dispatch_tab:
-            dispatch_day(data, strategy, metadata)
+            order_file = selected.with_name("orders.csv")
+            orders = read_csv(order_file, order_file.stat().st_mtime_ns) if rolling else None
+            dispatch_day(data, strategy, metadata, orders)
         with settings_tab:
             st.subheader("Forecast scores")
             scores = pd.DataFrame.from_dict(metadata["forecast_scores"], orient="index").drop(
@@ -623,7 +644,7 @@ def main() -> None:
             publication_audit(metadata["forecast_scores"])
             st.subheader("Battery and costs")
             fields = ("battery", "costs", "solver", "forecast_mode")
-            fields += (("auction_stack", "continuous_recovery") if stack else
+            fields += (("auction_stack", "continuous_recovery", "rolling_continuous") if stack else
                        ("ida1_assumptions", "ida1_recovery_model") if intraday else ("scenarios", "risk_weight"))
             st.json({key: metadata[key] for key in fields if key in metadata})
             st.caption("State of charge returns to the initial level at the end of each delivery day.")
