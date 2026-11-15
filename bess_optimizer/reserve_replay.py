@@ -13,6 +13,7 @@ from .dispatch import Battery, TradingCosts, make_solver
 from .ida1 import BASELINE, AuctionAssumptions, dispatch_after_fills
 from .omie import atomic_write
 from .reserve import QUARTER_HOURS, stress_margins
+from .reserve_activation import provider_profiles, replay_profile, system_profiles
 from .reserve_commitment import ReserveCommitment
 from .settlement import energy_settlement
 
@@ -81,22 +82,42 @@ def capacity_comparison(offers, daily, prices):
 
 
 def replayed_awards(auction, booked):
-    fields = ["offer_mw", "simulated_award_mw", "simulated_capacity_eur"]
-    rows = auction.loc[auction["delivery_utc"].isin(booked["delivery_utc"]) & auction["matched"]]
-    if rows.empty:
-        return None
+    fields = ["matched", "offer_mw", "simulated_award_mw", "simulated_capacity_eur"]
+    rows = auction.loc[auction["delivery_utc"].isin(booked["delivery_utc"])]
     aligned = rows.pivot(index="delivery_utc", columns="direction", values=fields).reindex(booked["delivery_utc"])
     columns = pd.MultiIndex.from_product([fields, ["up", "down"]])
     aligned = aligned.reindex(columns=columns)
-    if not np.isfinite(aligned.to_numpy()).all():
-        return None
     volumes = booked[["reserve_up_mw", "reserve_down_mw"]].to_numpy()
-    if not np.allclose(aligned["offer_mw"].to_numpy(), volumes, atol=1e-7, rtol=0):
+    seen_offers = aligned["offer_mw"].to_numpy(dtype=float)
+    known = np.isfinite(seen_offers)
+    if not np.allclose(seen_offers[known], volumes[known], atol=1e-7, rtol=0):
         raise ValueError("The replayed capacity bids must match the prepared reserve offers")
-    filled = aligned["simulated_award_mw"].to_numpy()
+    filled = aligned["simulated_award_mw"].to_numpy(dtype=float)
+    cash = aligned["simulated_capacity_eur"].to_numpy(dtype=float)
+    verified = aligned["matched"].eq(True).to_numpy() & known & np.isfinite(filled) & np.isfinite(cash)
+    if ((volumes > 0) & ~verified).any():
+        return None
+    filled = np.where(verified, filled, 0.)
     if (filled < 0).any() or (filled > volumes + 1e-7).any():
         raise ValueError("A simulated capacity award must be within the offered bounds")
-    return filled, float(aligned["simulated_capacity_eur"].to_numpy().sum())
+    return filled, float(np.where(verified & (volumes > 0), cash, 0.).sum())
+
+
+def activation_comparison(cases, days):
+    matched = cases.loc[cases["date"].eq(cases["profile_date"])]
+    complete = cases.loc[cases["fully_delivered"]]
+    matched_coverage = sorted(matched["date"].unique())
+    matched_complete = bool(matched_coverage) and bool(matched["fully_delivered"].all())
+    return {"cases": len(cases), "profile_days": cases["profile_date"].nunique(),
+            "delivery_days": cases["date"].nunique(), "failed_cases": len(cases) - len(complete),
+            "days_with_failed_paths": cases.loc[~cases["fully_delivered"], "date"].nunique(),
+            "worst_missed_mwh": float(cases["missed_mwh"].max()),
+            "worst_terminal_error_mwh": float(cases["terminal_error_mwh"].abs().max()),
+            "matched_profile_days": matched_coverage,
+            "matched_profile_failed_days": matched.loc[~matched["fully_delivered"], "date"].nunique(),
+            "matched_profile_margin_eur": float(matched.groupby("date")["margin_eur"].min().sum()) if matched_complete else None,
+            "worst_case_by_delivery_day_margin_eur": float(cases.groupby("date")["margin_eur"].min().sum())
+            if len(complete) == len(cases) and cases["date"].nunique() == days else None}
 
 
 def run(args):
@@ -125,11 +146,23 @@ def run(args):
     if args.capacity_awards is not None:
         simulated = pd.read_csv(args.capacity_awards)
         simulated["delivery_utc"] = pd.to_datetime(simulated["delivery_utc"], utc=True, format="mixed")
+    profiles = {}
+    if (args.provider_activations is not None or args.system_activations is not None) and simulated is None:
+        raise ValueError("Historical activation scenarios require --capacity-awards for modeled awards")
+    if args.provider_activations is not None:
+        profiles, excluded_profiles, compressed = provider_profiles(args.provider_activations, simulated)
+        profile_source = "provider settlements"
+    if args.system_activations is not None:
+        profiles, excluded_profiles, compressed = system_profiles(args.system_activations, offers["date"].min().date(),
+                                                                  offers["date"].max().date())
+        profile_source = "public system indicators"
     names = ["delivery_utc", "duration_minutes", "price_eur_mwh", "imbalance_up", "imbalance_down", "imported_mwh", "exported_mwh"]
     baseline = dispatch.loc[dispatch["strategy"].eq(BASELINE)].sort_values("delivery_utc")
     ida1 = dispatch.loc[dispatch["strategy"].eq(STACK_LABELS[0])].sort_values("delivery_utc")
     daily, control_intervals, unmatched_awards = [], [], []
+    activation_cases, activation_intervals = [], []
     for day, booked in offers.groupby("date", sort=True):
+        delivery_date = day.date().isoformat()
         rows = baseline.loc[baseline["date"].eq(day), names].reset_index(drop=True)
         if not pd.DatetimeIndex(rows["delivery_utc"]).equals(pd.DatetimeIndex(booked["delivery_utc"])):
             raise ValueError(f"{day:%Y-%m-%d}: energy schedule and reserve intervals do not align")
@@ -138,7 +171,7 @@ def run(args):
         if simulated is not None:
             priced = replayed_awards(simulated, booked)
             if priced is None:
-                unmatched_awards.append(day.date().isoformat())
+                unmatched_awards.append(delivery_date)
                 continue
             awarded, receipts = priced
         award = ReserveCommitment(awarded[:, 0], awarded[:, 1], args.minutes // 15,
@@ -170,12 +203,23 @@ def run(args):
         if not all(safe_schedule(replay) for replay in protected[1:]):
             raise RuntimeError(f"{day:%Y-%m-%d}: a filled order reduced protected reserve feasibility")
         stress = burst_recovery_cost(protected[-1], award, battery, costs, solver, recovery)
-        daily.append({"date": day.date().isoformat(), "energy_eur": float(protected[-1]["net_eur"].sum()),
+        daily.append({"date": delivery_date, "energy_eur": float(protected[-1]["net_eur"].sum()),
                       "control_energy_eur": float(control[-1]["net_eur"].sum()), "control_can_deliver": control_safe,
                       **vars(stress)})
         if receipts is not None:
             daily[-1].update(simulated_capacity_eur=receipts, offered_mw_intervals=float(sizes.sum()),
                              awarded_mw_intervals=float(awarded.sum()))
+        for profile_date, profile in profiles.items():
+            if len(profile[0]) != len(rows):
+                continue
+            for export_first in (True, False):
+                summary, ledger = replay_profile(protected[-1], awarded, profile, battery, costs, recovery,
+                                                 export_first=export_first)
+                keys = {"date": delivery_date, "profile_date": profile_date, "export_first": export_first}
+                margin = receipts + daily[-1]["energy_eur"] - daily[-1]["control_energy_eur"] + summary["energy_delta_eur"]
+                activation_cases.append({**keys, **summary, "margin_eur": margin if summary["fully_delivered"] else None})
+                if delivery_date == profile_date:
+                    activation_intervals.append(ledger.assign(**keys))
         control_intervals.append(control[-1][["delivery_utc", "net_eur"]])
         print(f"Replayed {day:%Y-%m-%d} with reserve protection and {stress.activation_cases} activation starts", flush=True)
     if not daily:
@@ -194,6 +238,17 @@ def run(args):
         report["curve_award_replay"] = {**totals, "excluded_days": unmatched_awards,
                                       "modeled_margin_eur_under_stress": totals["simulated_capacity_eur"]
                                       + report["energy_eur"] - report["control_energy_eur"] - data["worst_additional_cost_eur"].sum()}
+    if profiles:
+        if not activation_cases:
+            raise ValueError("No complete activation profile shares a delivery day length with the replay")
+        cases = pd.DataFrame(activation_cases)
+        report["activation_replay"] = {**activation_comparison(cases, len(data)), "profile_source": profile_source,
+                                                "excluded_profile_dates": excluded_profiles,
+                                                "compressed_profile_intervals": compressed}
+        atomic_write(args.output / "activation_replay_cases.csv", cases.to_csv(index=False).encode("utf-8"))
+        if activation_intervals:
+            ledger = pd.concat(activation_intervals)
+            atomic_write(args.output / "activation_replay_intervals.csv", ledger.to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "reserve_replay_daily.csv", data.to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "energy_only_control.csv", pd.concat(control_intervals).to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "reserve_replay.json", json.dumps(report, indent=2, allow_nan=False).encode("utf-8"))
@@ -210,6 +265,9 @@ def main():
     awards = parser.add_mutually_exclusive_group()
     awards.add_argument("--market-prices", type=Path, help="Historical public capacity prices for a full-award sensitivity")
     awards.add_argument("--capacity-awards", type=Path, help="Modeled capacity awards from the public offer curve replay")
+    activations = parser.add_mutually_exclusive_group()
+    activations.add_argument("--provider-activations", type=Path, help="Replay historical activation paths from provider closing records")
+    activations.add_argument("--system-activations", type=Path, help="Replay system activation paths from balancing indicators")
     parser.add_argument("--solver", choices=("auto", "gurobi", "highs"), default="auto")
     run(parser.parse_args())
 

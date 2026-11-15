@@ -309,21 +309,58 @@ def reserve_trading_replay() -> None:
 
 
 def historical_afrr_awards() -> None:
-    path = ROOT / "runs" / "reserve_replay_august" / "reserve_replay.json"
-    if not path.exists():
+    runs = ROOT / "runs"
+    available = {}
+    for month, durations in {"August": (60, 30, 15), "November": (15,)}.items():
+        paths = {}
+        for duration in durations:
+            suffix = "" if duration == 60 else f"_{duration}m"
+            path = runs / f"reserve_replay_{month.lower()}{suffix}" / "reserve_replay.json"
+            if path.exists():
+                paths[duration] = path
+        if paths:
+            available[month] = paths
+    if not available:
         return
+    st.subheader("Reserve awards against historical bids")
+    month = st.selectbox("Balancing study month", available)
+    paths = available[month]
+    minutes = st.selectbox("Reserve sizing assumption", paths, format_func=lambda value: f"{value}-minute full call")
+    path = paths[minutes]
     report = json.loads(path.read_text(encoding="utf-8"))
     awards = report.get("curve_award_replay")
     if not awards:
         return
-    st.subheader("Reserve awards against historical bids")
     offer, receipts, margin = st.columns(3)
     fraction = awards["awarded_mw_intervals"] / awards["offered_mw_intervals"] if awards["offered_mw_intervals"] > 0 else 0.
     offer.metric("Share of modeled offers awarded", f"{fraction:.1%}")
     receipts.metric("Modeled capacity receipts", money(awards["simulated_capacity_eur"]))
-    margin.metric("Margin after activation stress", money(awards["modeled_margin_eur_under_stress"]))
-    st.caption(f"{report['first']} to {report['last']} · {report['days']} matched delivery days. Reserve bids use the forecast price. "
-               "The replay uses later offer curves and assumes zero activation payment.")
+    margin.metric("Margin after single-call stress", money(awards["modeled_margin_eur_under_stress"]))
+    st.caption(f"{report['first']} to {report['last']} · {report['days']} days with a verified clear for each simulated bid. Reserve bids use the forecast price. "
+               "The single-call stress test assumes zero activation payment.")
+
+    activation = report.get("activation_replay")
+    if not activation:
+        return
+    st.subheader("Repeated balancing calls")
+    reliability, same_day, stress = st.columns(3)
+    reliability.metric("Cases fully delivered", f"{activation['cases'] - activation['failed_cases']} / {activation['cases']}")
+    observed = activation["matched_profile_margin_eur"]
+    floor = activation["worst_case_by_delivery_day_margin_eur"]
+    same_day.metric("Margin using same-day patterns", money(observed) if observed is not None else "—",
+                    help=f"Uses {len(activation['matched_profile_days'])} delivery days with same-day activation data.")
+    stress.metric("Margin under worst tested paths", money(floor) if floor is not None else "—",
+                  help="The sum of each delivery day's lowest simulated margin. Available when all tested requests and recovery targets were met.")
+    if activation["failed_cases"]:
+        st.warning(f"{activation['days_with_failed_paths']} delivery days had a path with missed energy or incomplete recovery. "
+                   f"Largest missed call volume was {activation['worst_missed_mwh']:.2f} MWh per day.")
+    st.caption(f"{activation['profile_days']} daily profiles from {activation['profile_source']} applied after bidding. "
+               "Margins are relative to energy trading alone "
+               "and include modeled capacity, activation, charge recovery, wear, and variable charges. "
+               "Actual unit instructions, metering, and penalties require site records.")
+    cases = path.with_name("activation_replay_cases.csv")
+    if cases.exists():
+        st.download_button("Download activation cases", cases.read_bytes(), file_name=cases.name, mime="text/csv")
 
 
 def auction_explorer() -> None:
@@ -784,4 +821,5 @@ def main() -> None:
         profit_gap()
 
 
-main()
+if __name__ == "__main__":
+    main()
