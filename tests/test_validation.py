@@ -1,5 +1,7 @@
 import unittest
 from datetime import date
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import numpy as np
@@ -7,6 +9,7 @@ import pandas as pd
 
 from bess_optimizer.auction_curves import near_price_volume
 from bess_optimizer.dispatch import Battery, TradingCosts
+from bess_optimizer.extend_data import extend
 from bess_optimizer.forecast import FUNDAMENTALS
 from bess_optimizer.fresh_validation import readiness
 from bess_optimizer.ida1 import AuctionAssumptions
@@ -15,6 +18,24 @@ from bess_optimizer.market import Market
 
 
 class ValidationTest(unittest.TestCase):
+    def test_archive_refresh_replaces_only_the_requested_madrid_delivery_dates(self):
+        with TemporaryDirectory() as directory:
+            previous = Path(directory) / "previous.csv"
+            recent = Path(directory) / "recent.csv"
+            before = "2026-11-12T22:45:00Z"
+            midnight = "2026-11-12T23:00:00Z"
+            final = "2026-11-13T22:45:00Z"
+            pd.DataFrame({"delivery_utc": [before, midnight, final], "demand": [1, 2, 3]}).to_csv(previous, index=False)
+            updated = pd.DataFrame({"delivery_utc": [midnight, final], "demand": [4, 5]})
+            updated.to_csv(recent, index=False)
+            with self.assertRaisesRegex(ValueError, "duplicate delivery keys"):
+                extend("esios", previous, recent)
+            merged = extend("esios", previous, recent, replace_from=date(2026, 11, 13))
+            self.assertEqual(merged["demand"].tolist(), [1, 4, 5])
+            updated.iloc[:1].to_csv(recent, index=False)
+            with self.assertRaisesRegex(ValueError, "ends before"):
+                extend("esios", previous, recent, replace_from=date(2026, 11, 13))
+
     def test_repeated_hour_requires_all_settlement_intervals(self):
         day = date(2026, 10, 25)
         timeline = pd.DatetimeIndex(Market.DAY_AHEAD.periods(day))
