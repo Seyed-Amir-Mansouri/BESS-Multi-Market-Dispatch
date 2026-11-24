@@ -10,9 +10,10 @@ import numpy as np
 import pandas as pd
 
 from .auction_history import confirmed_issues, gate_times
+from .auction_calibration import MINIMUM_DAYS, RECENT_WEIGHT, WINDOW_DAYS
 from .auction_stack import bid_at_gate, fit_auction, settle
 from .dispatch import Battery, TradingCosts, make_solver, solve_dispatch
-from .forecast import FEATURES, FUNDAMENTALS, QUANTILES, calibrate_paths, feature_frame, fit_forecast
+from .forecast import FEATURES, FUNDAMENTALS, QUANTILES, calibrate_paths, feature_frame, fit_forecast, quantile_offsets
 from .ida1 import AuctionAssumptions
 from .market import Market
 from .omie import atomic_write
@@ -29,6 +30,8 @@ MONTHLY_RISK = "Monthly refits with CVaR"
 PUBLISHED_SHAPE = "Verified-history daily shape"
 SHAPE_RISK = "Daily-shape scenarios with CVaR"
 SHAPE_RELATIVE_RISK = "Daily-shape scenarios with relative CVaR"
+RECENT_SHAPE = "Daily shape with recent calibration"
+RECENT_SHAPE_RISK = "Recently calibrated scenarios with CVaR"
 DAY_AHEAD_RISK = 0.10
 SCENARIOS = 32
 
@@ -91,7 +94,30 @@ def fit_published_forecast(history, calibration_start, evaluation_start):
     return forecast, calibration, audit
 
 
-def compare_shape_risk(inputs, test, train_end, calibration_end):
+def recently_calibrated_prices(raw, history, fixed_offsets, evaluation_start):
+    """Update an unchanged model using complete price results published before each gate."""
+    evaluation = history.iloc[evaluation_start:]
+    error = history["price_eur_mwh"].to_numpy()[:, None] - raw
+    dates, issues = history["date"], history["known_at"]
+    result = np.empty((len(evaluation), len(QUANTILES)))
+    records = []
+    for day, indices in evaluation.groupby("date", sort=True).indices.items():
+        gate = pd.Timestamp(Market.DAY_AHEAD.auction_gate(day.date()))
+        first = day - pd.Timedelta(days=WINDOW_DAYS)
+        known = dates.ge(first) & dates.lt(day) & issues.lt(gate)
+        count = int(dates[known].nunique())
+        offsets = fixed_offsets
+        if count >= MINIMUM_DAYS:
+            offsets = (1 - RECENT_WEIGHT) * fixed_offsets + RECENT_WEIGHT * quantile_offsets(error[known])
+        result[indices] = np.sort(raw[evaluation_start + indices] + offsets, axis=1)
+        records.append({"date": day.date().isoformat(), "gate_utc": gate.tz_convert("UTC").isoformat(),
+                        "available_days": count, "updated": count >= MINIMUM_DAYS,
+                        "latest_issue_utc": issues[known].max().isoformat() if count else None,
+                        "median_offset_eur_mwh": float(offsets[4])})
+    return result, records
+
+
+def compare_shape_risk(inputs, test, train_end, calibration_end, *, recent=False):
     history, features = shape_features(feature_frame(*inputs, as_of=Market.DAY_AHEAD))
     history["known_at"] = confirmed_prices(history)
     one_day = pd.Timedelta(days=1)
@@ -105,11 +131,15 @@ def compare_shape_risk(inputs, test, train_end, calibration_end):
     shifted = raw + (0.5 * (shape - median))[:, None]
     offsets, ranks, dates = calibrate_paths(shifted[:len(calibration)], calibration)
     calibrated = replace(forecast, offsets=offsets, residual_paths=ranks, residual_dates=dates)
-    estimates = np.sort(shifted[len(calibration):] + offsets, axis=1)
-    paths = {day: calibrated.scenarios(estimates[rows.index], rows["quarter"].to_numpy(),
-                                      SCENARIOS, int(day.strftime("%Y%m%d")))
-             for day, rows in evaluation.groupby("date", sort=True)}
-    return estimates, paths, {**audit, "complete_rank_paths": len(dates), "daily_shape_weight": 0.5}
+    estimates = {PUBLISHED_SHAPE: np.sort(shifted[len(calibration):] + offsets, axis=1)}
+    recent_audit = []
+    if recent:
+        estimates[RECENT_SHAPE], recent_audit = recently_calibrated_prices(shifted, combined, offsets, len(calibration))
+    paths = {name: {day: calibrated.scenarios(values[rows.index], rows["quarter"].to_numpy(),
+                                            SCENARIOS, int(day.strftime("%Y%m%d")))
+                    for day, rows in evaluation.groupby("date", sort=True)}
+             for name, values in estimates.items()}
+    return estimates, paths, {**audit, "complete_rank_paths": len(dates), "daily_shape_weight": 0.5}, recent_audit
 
 
 def compare_refits(inputs, test, train_end, calibration_end):
@@ -299,11 +329,17 @@ def run(args, *, asset=None):
         quantiles, paths, folds = compare_refits(inputs, test, train_end, calibration_end)
         candidates.update({strategy: estimates[:, 4] for strategy, estimates in quantiles.items()})
     shape_candidates = ()
-    if getattr(args, "compare_shape_risk", False):
-        estimates, shape_paths, audit = compare_shape_risk(inputs, test, train_end, calibration_end)
+    recent_shape = getattr(args, "compare_recent_shape", False)
+    if getattr(args, "compare_shape_risk", False) or recent_shape:
+        shape_estimates, shape_paths, audit, recent_audit = compare_shape_risk(inputs, test, train_end, calibration_end,
+                                                                              recent=recent_shape)
         shape_candidates = (PUBLISHED_SHAPE, SHAPE_RISK, SHAPE_RELATIVE_RISK)
-        candidates.update({name: estimates[:, 4] for name in shape_candidates})
-        paths.update({name: shape_paths for name in (SHAPE_RISK, SHAPE_RELATIVE_RISK)})
+        candidates.update({name: shape_estimates[PUBLISHED_SHAPE][:, 4] for name in shape_candidates})
+        paths.update({name: shape_paths[PUBLISHED_SHAPE] for name in (SHAPE_RISK, SHAPE_RELATIVE_RISK)})
+        if recent_shape:
+            shape_candidates += (RECENT_SHAPE, RECENT_SHAPE_RISK)
+            candidates.update({name: shape_estimates[RECENT_SHAPE][:, 4] for name in (RECENT_SHAPE, RECENT_SHAPE_RISK)})
+            paths[RECENT_SHAPE_RISK] = shape_paths[RECENT_SHAPE]
     asset = {} if asset is None else asset
     battery = Battery(**asset.get("battery", {}))
     costs = TradingCosts(**asset.get("costs", {
@@ -327,7 +363,10 @@ def run(args, *, asset=None):
                             "forecast_scores": score_quantiles(test, quantiles, settings)}
     if shape_candidates:
         report["shape_risk"] = {"scenarios": SCENARIOS, "risk_weight": DAY_AHEAD_RISK, "verified_history": audit,
-                                "forecast_scores": score_quantiles(test, {PUBLISHED_SHAPE: estimates}, settings)}
+                                "forecast_scores": score_quantiles(test, shape_estimates, settings)}
+        if recent_shape:
+            report["shape_risk"]["recent_calibration"] = {"window_days": WINDOW_DAYS, "minimum_days": MINIMUM_DAYS,
+                                                          "recent_weight": RECENT_WEIGHT, "decisions": recent_audit}
     if args.check_ida1:
         print("Checking the selected day-ahead forecast with the existing IDA1 policy", flush=True)
         report["ida1_check"] = check_ida1(inputs, data, settings, chosen, battery, costs, assumptions, solver)
@@ -356,6 +395,8 @@ def main():
     parser.add_argument("--compare-refits", action="store_true", help="Compare fixed and monthly quantile models with verified auction history")
     parser.add_argument("--compare-shape-risk", action="store_true",
                         help="Compare verified-history shape schedules and two downside objectives")
+    parser.add_argument("--compare-recent-shape", action="store_true",
+                        help="Also test updating day-ahead quantiles using recently published results")
     args = parser.parse_args()
     asset = json.loads(args.asset_config.read_text(encoding="utf-8")) if args.asset_config else None
     if args.asset_config and (not isinstance(asset, dict) or set(asset) - {"battery", "costs", "auction_assumptions"}):

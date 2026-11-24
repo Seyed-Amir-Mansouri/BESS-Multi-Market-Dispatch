@@ -110,6 +110,8 @@ Run `python -m bess_optimizer.stack_study --solver highs` to replay the selected
 
 For a paired comparison of any two recorded schedules, pass `--study runs/day_ahead_shape_risk --control "50% daily shape" --challenger "Verified-history daily shape"` (or choose a named risk policy) and write to a separate output folder. Use the same auction, gas and settlement files for both schedules.
 
+Use `--compare-recent-shape --output runs/day_ahead_shape_recent` to test rolling recalibration of the same price model. Each decision uses up to 28 previous calendar days, with a minimum of ten complete cleared days confirmed before the gate. The offsets use 85% recent errors and 15% fixed calibration. With fewer than ten days, the fixed quantiles apply. Both policies sample identical daily rank patterns, so the scenario comparison isolates the change in calibration. The report records the actual issue cutoff and number of eligible prior days for every decision.
+
 ## Profit gap and coordination tests
 
 Create the November paired comparison with `python -m bess_optimizer.stack_study --test-start 2026-11-01 --output runs/day_ahead_stack_november --solver highs`, then run:

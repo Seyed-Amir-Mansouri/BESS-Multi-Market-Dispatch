@@ -548,7 +548,8 @@ def weather_experiment() -> None:
 
 
 def day_ahead_study() -> None:
-    choices = {"Verified price shape and downside": ROOT / "runs" / "day_ahead_shape_risk" / "study.json",
+    choices = {"Recent price calibration": ROOT / "runs" / "day_ahead_shape_recent" / "study.json",
+               "Verified price shape and downside": ROOT / "runs" / "day_ahead_shape_risk" / "study.json",
                "Monthly refits": ROOT / "runs" / "day_ahead_refits" / "study.json",
                "Price shape": ROOT / "runs" / "day_ahead_study" / "study.json"}
     choices = {label: path for label, path in choices.items() if path.exists()}

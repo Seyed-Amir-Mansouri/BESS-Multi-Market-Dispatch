@@ -4,7 +4,7 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
-from bess_optimizer.day_ahead_study import confirmed_prices, fit_published_forecast
+from bess_optimizer.day_ahead_study import confirmed_prices, fit_published_forecast, recently_calibrated_prices
 from bess_optimizer.forecast import Forecast, QUANTILES
 from bess_optimizer.market import Market
 
@@ -54,3 +54,16 @@ class ForecastTest(unittest.TestCase):
         revised = forecast.predict(test, calibration)
         np.testing.assert_array_equal(original[:96], revised[:96])
         self.assertGreater(revised[96, -1], original[96, -1])
+
+    def test_recent_shape_calibration_waits_for_the_previous_days_clearing_report(self):
+        days = pd.date_range("2026-07-14", periods=13)
+        gates = pd.to_datetime([Market.DAY_AHEAD.auction_gate(day.date()) for day in days], utc=True)
+        history = pd.DataFrame({"date": days, "known_at": gates + pd.Timedelta(hours=1), "price_eur_mwh": 10.})
+        history.loc[10:11, "known_at"] = gates[11:13].to_numpy()
+        history.loc[10:, "price_eur_mwh"] = [80., 1000., 2000.]
+        raw = np.zeros((len(days), len(QUANTILES)))
+        adjusted, audit = recently_calibrated_prices(raw, history, np.zeros(len(QUANTILES)), 11)
+        np.testing.assert_allclose(adjusted[0], 8.5)
+        self.assertGreater(adjusted[1, -1], 8.5)
+        self.assertLess(adjusted[1, -1], 80.)
+        self.assertEqual([row["available_days"] for row in audit], [10, 11])
