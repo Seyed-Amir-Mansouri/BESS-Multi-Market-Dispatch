@@ -4,7 +4,9 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
-from bess_optimizer.day_ahead_study import confirmed_prices, fit_published_forecast, recently_calibrated_prices
+from bess_optimizer.day_ahead_study import (
+    RECENT_SHAPE, SCALED_SHAPE, confirmed_prices, fit_published_forecast, recently_calibrated_prices,
+)
 from bess_optimizer.forecast import Forecast, QUANTILES
 from bess_optimizer.market import Market
 
@@ -63,7 +65,21 @@ class ForecastTest(unittest.TestCase):
         history.loc[10:, "price_eur_mwh"] = [80., 1000., 2000.]
         raw = np.zeros((len(days), len(QUANTILES)))
         adjusted, audit = recently_calibrated_prices(raw, history, np.zeros(len(QUANTILES)), 11)
-        np.testing.assert_allclose(adjusted[0], 8.5)
-        self.assertGreater(adjusted[1, -1], 8.5)
-        self.assertLess(adjusted[1, -1], 80.)
+        recent = adjusted[RECENT_SHAPE]
+        np.testing.assert_allclose(recent[0], 8.5)
+        self.assertGreater(recent[1, -1], 8.5)
+        self.assertLess(recent[1, -1], 80.)
         self.assertEqual([row["available_days"] for row in audit], [10, 11])
+
+    def test_spread_correction_preserves_the_daily_median_and_uses_only_older_prices(self):
+        days = pd.date_range("2026-07-14", periods=11).repeat(2)
+        gates = pd.to_datetime([Market.DAY_AHEAD.auction_gate(day.date()) for day in days], utc=True)
+        prices = np.tile([0., 20.], 11)
+        prices[-2:] = [0., 1000.]
+        history = pd.DataFrame({"date": days, "known_at": gates + pd.Timedelta(hours=1), "price_eur_mwh": prices})
+        raw = np.tile([[0.] * len(QUANTILES), [10.] * len(QUANTILES)], (11, 1))
+        adjusted, audit = recently_calibrated_prices(raw, history, np.zeros(len(QUANTILES)), 20, scale_spreads=True)
+        recent, scaled = (adjusted[name][:, 4] for name in (RECENT_SHAPE, SCALED_SHAPE))
+        self.assertAlmostEqual(np.median(recent), np.median(scaled))
+        self.assertAlmostEqual(np.ptp(scaled), 1.85 * np.ptp(recent))
+        self.assertAlmostEqual(audit[0]["spread_multiplier"], 1.85)

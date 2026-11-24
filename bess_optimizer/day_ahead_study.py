@@ -10,7 +10,7 @@ import numpy as np
 import pandas as pd
 
 from .auction_history import confirmed_issues, gate_times
-from .auction_calibration import MINIMUM_DAYS, RECENT_WEIGHT, WINDOW_DAYS
+from .auction_calibration import MINIMUM_DAYS, MINIMUM_WIDTH_EUR_MWH, RECENT_WEIGHT, WINDOW_DAYS
 from .auction_stack import bid_at_gate, fit_auction, settle
 from .dispatch import Battery, TradingCosts, make_solver, solve_dispatch
 from .forecast import FEATURES, FUNDAMENTALS, QUANTILES, calibrate_paths, feature_frame, fit_forecast, quantile_offsets
@@ -32,6 +32,8 @@ SHAPE_RISK = "Daily-shape scenarios with CVaR"
 SHAPE_RELATIVE_RISK = "Daily-shape scenarios with relative CVaR"
 RECENT_SHAPE = "Daily shape with recent calibration"
 RECENT_SHAPE_RISK = "Recently calibrated scenarios with CVaR"
+SCALED_SHAPE = "Recently calibrated price spreads"
+SPREAD_SCALE_LIMITS = (0.75, 2.5)
 DAY_AHEAD_RISK = 0.10
 SCENARIOS = 32
 
@@ -94,12 +96,18 @@ def fit_published_forecast(history, calibration_start, evaluation_start):
     return forecast, calibration, audit
 
 
-def recently_calibrated_prices(raw, history, fixed_offsets, evaluation_start):
+def recently_calibrated_prices(raw, history, fixed_offsets, evaluation_start, *, scale_spreads=False):
     """Update an unchanged model using complete price results published before each gate."""
     evaluation = history.iloc[evaluation_start:]
     error = history["price_eur_mwh"].to_numpy()[:, None] - raw
     dates, issues = history["date"], history["known_at"]
-    result = np.empty((len(evaluation), len(QUANTILES)))
+    result = {RECENT_SHAPE: np.empty((len(evaluation), len(QUANTILES)))}
+    if scale_spreads:
+        result[SCALED_SHAPE] = np.empty_like(result[RECENT_SHAPE])
+        median = np.sort(raw + fixed_offsets, axis=1)[:, 4]
+        daily = history[["date", "price_eur_mwh"]].assign(forecast=median).groupby("date")[["price_eur_mwh", "forecast"]]
+        widths = daily.quantile(0.90) - daily.quantile(0.10)
+        ratios = widths["price_eur_mwh"] / widths["forecast"].clip(lower=MINIMUM_WIDTH_EUR_MWH)
     records = []
     for day, indices in evaluation.groupby("date", sort=True).indices.items():
         gate = pd.Timestamp(Market.DAY_AHEAD.auction_gate(day.date()))
@@ -109,15 +117,25 @@ def recently_calibrated_prices(raw, history, fixed_offsets, evaluation_start):
         offsets = fixed_offsets
         if count >= MINIMUM_DAYS:
             offsets = (1 - RECENT_WEIGHT) * fixed_offsets + RECENT_WEIGHT * quantile_offsets(error[known])
-        result[indices] = np.sort(raw[evaluation_start + indices] + offsets, axis=1)
-        records.append({"date": day.date().isoformat(), "gate_utc": gate.tz_convert("UTC").isoformat(),
-                        "available_days": count, "updated": count >= MINIMUM_DAYS,
-                        "latest_issue_utc": issues[known].max().isoformat() if count else None,
-                        "median_offset_eur_mwh": float(offsets[4])})
+        estimates = np.sort(raw[evaluation_start + indices] + offsets, axis=1)
+        result[RECENT_SHAPE][indices] = estimates
+        record = {"date": day.date().isoformat(), "gate_utc": gate.tz_convert("UTC").isoformat(),
+                  "available_days": count, "updated": count >= MINIMUM_DAYS,
+                  "latest_issue_utc": issues[known].max().isoformat() if count else None,
+                  "median_offset_eur_mwh": float(offsets[4])}
+        if scale_spreads:
+            multiplier = 1.
+            if count >= MINIMUM_DAYS:
+                ratio = np.clip(ratios.loc[dates[known].unique()].median(), *SPREAD_SCALE_LIMITS)
+                multiplier += RECENT_WEIGHT * (ratio - 1)
+            median = estimates[:, 4]
+            result[SCALED_SHAPE][indices] = estimates + ((multiplier - 1) * (median - np.median(median)))[:, None]
+            record["spread_multiplier"] = float(multiplier)
+        records.append(record)
     return result, records
 
 
-def compare_shape_risk(inputs, test, train_end, calibration_end, *, recent=False):
+def compare_shape_risk(inputs, test, train_end, calibration_end, *, recent=False, scale_spreads=False):
     history, features = shape_features(feature_frame(*inputs, as_of=Market.DAY_AHEAD))
     history["known_at"] = confirmed_prices(history)
     one_day = pd.Timedelta(days=1)
@@ -134,11 +152,12 @@ def compare_shape_risk(inputs, test, train_end, calibration_end, *, recent=False
     estimates = {PUBLISHED_SHAPE: np.sort(shifted[len(calibration):] + offsets, axis=1)}
     recent_audit = []
     if recent:
-        estimates[RECENT_SHAPE], recent_audit = recently_calibrated_prices(shifted, combined, offsets, len(calibration))
+        updated, recent_audit = recently_calibrated_prices(shifted, combined, offsets, len(calibration), scale_spreads=scale_spreads)
+        estimates.update(updated)
     paths = {name: {day: calibrated.scenarios(values[rows.index], rows["quarter"].to_numpy(),
                                             SCENARIOS, int(day.strftime("%Y%m%d")))
                     for day, rows in evaluation.groupby("date", sort=True)}
-             for name, values in estimates.items()}
+             for name, values in estimates.items() if name != SCALED_SHAPE}
     return estimates, paths, {**audit, "complete_rank_paths": len(dates), "daily_shape_weight": 0.5}, recent_audit
 
 
@@ -329,10 +348,11 @@ def run(args, *, asset=None):
         quantiles, paths, folds = compare_refits(inputs, test, train_end, calibration_end)
         candidates.update({strategy: estimates[:, 4] for strategy, estimates in quantiles.items()})
     shape_candidates = ()
-    recent_shape = getattr(args, "compare_recent_shape", False)
+    spread_scale = getattr(args, "compare_spread_scale", False)
+    recent_shape = getattr(args, "compare_recent_shape", False) or spread_scale
     if getattr(args, "compare_shape_risk", False) or recent_shape:
         shape_estimates, shape_paths, audit, recent_audit = compare_shape_risk(inputs, test, train_end, calibration_end,
-                                                                              recent=recent_shape)
+                                                                              recent=recent_shape, scale_spreads=spread_scale)
         shape_candidates = (PUBLISHED_SHAPE, SHAPE_RISK, SHAPE_RELATIVE_RISK)
         candidates.update({name: shape_estimates[PUBLISHED_SHAPE][:, 4] for name in shape_candidates})
         paths.update({name: shape_paths[PUBLISHED_SHAPE] for name in (SHAPE_RISK, SHAPE_RELATIVE_RISK)})
@@ -340,6 +360,9 @@ def run(args, *, asset=None):
             shape_candidates += (RECENT_SHAPE, RECENT_SHAPE_RISK)
             candidates.update({name: shape_estimates[RECENT_SHAPE][:, 4] for name in (RECENT_SHAPE, RECENT_SHAPE_RISK)})
             paths[RECENT_SHAPE_RISK] = shape_paths[RECENT_SHAPE]
+        if spread_scale:
+            shape_candidates += (SCALED_SHAPE,)
+            candidates[SCALED_SHAPE] = shape_estimates[SCALED_SHAPE][:, 4]
     asset = {} if asset is None else asset
     battery = Battery(**asset.get("battery", {}))
     costs = TradingCosts(**asset.get("costs", {
@@ -367,6 +390,8 @@ def run(args, *, asset=None):
         if recent_shape:
             report["shape_risk"]["recent_calibration"] = {"window_days": WINDOW_DAYS, "minimum_days": MINIMUM_DAYS,
                                                           "recent_weight": RECENT_WEIGHT, "decisions": recent_audit}
+            if spread_scale:
+                report["shape_risk"]["recent_calibration"]["spread_ratio_limits"] = SPREAD_SCALE_LIMITS
     if args.check_ida1:
         print("Checking the selected day-ahead forecast with the existing IDA1 policy", flush=True)
         report["ida1_check"] = check_ida1(inputs, data, settings, chosen, battery, costs, assumptions, solver)
@@ -397,6 +422,8 @@ def main():
                         help="Compare verified-history shape schedules and two downside objectives")
     parser.add_argument("--compare-recent-shape", action="store_true",
                         help="Also test updating day-ahead quantiles using recently published results")
+    parser.add_argument("--compare-spread-scale", action="store_true",
+                        help="Test correcting the size of the within-day price spread after recent recalibration")
     args = parser.parse_args()
     asset = json.loads(args.asset_config.read_text(encoding="utf-8")) if args.asset_config else None
     if args.asset_config and (not isinstance(asset, dict) or set(asset) - {"battery", "costs", "auction_assumptions"}):

@@ -112,6 +112,8 @@ For a paired comparison of any two recorded schedules, pass `--study runs/day_ah
 
 Use `--compare-recent-shape --output runs/day_ahead_shape_recent` to test rolling recalibration of the same price model. Each decision uses up to 28 previous calendar days, with a minimum of ten complete cleared days confirmed before the gate. The offsets use 85% recent errors and 15% fixed calibration. With fewer than ten days, the fixed quantiles apply. Both policies sample identical daily rank patterns, so the scenario comparison isolates the change in calibration. The report records the actual issue cutoff and number of eligible prior days for every decision.
 
+Use `--compare-spread-scale --output runs/day_ahead_shape_spreads` to also test the width of the within-day price shape. The multiplier uses the median ratio of realized to forecast daily interdecile spreads over the same confirmed dates. The calculation floors the forecast spread at €5/MWh, clips the ratio to 0.75–2.5, and moves 85% toward that ratio from 1. The adjustment preserves the forecast daily median and stretches or shrinks the price differences around it. The replay tests the adjusted median schedule with the same physical limits and costs.
+
 ## Profit gap and coordination tests
 
 Create the November paired comparison with `python -m bess_optimizer.stack_study --test-start 2026-11-01 --output runs/day_ahead_stack_november --solver highs`, then run:

@@ -548,7 +548,8 @@ def weather_experiment() -> None:
 
 
 def day_ahead_study() -> None:
-    choices = {"Recent price calibration": ROOT / "runs" / "day_ahead_shape_recent" / "study.json",
+    choices = {"Within-day price spreads": ROOT / "runs" / "day_ahead_shape_spreads" / "study.json",
+               "Recent price calibration": ROOT / "runs" / "day_ahead_shape_recent" / "study.json",
                "Verified price shape and downside": ROOT / "runs" / "day_ahead_shape_risk" / "study.json",
                "Monthly refits": ROOT / "runs" / "day_ahead_refits" / "study.json",
                "Price shape": ROOT / "runs" / "day_ahead_study" / "study.json"}
@@ -627,8 +628,12 @@ def stack_study() -> None:
     st.subheader("Day-ahead forecast across all auctions")
     reports = {path: json.loads(path.read_text(encoding="utf-8")) for path in paths}
     paths = sorted(reports, key=lambda path: (reports[path]["test_end"], reports[path]["test_start"]), reverse=True)
-    selected = st.selectbox("Full replay dates", paths,
-                            format_func=lambda path: f"{reports[path]['test_start']} to {reports[path]['test_end']}")
+    def label(path):
+        run = reports[path]
+        dates = f"{run['test_start']} to {run['test_end']}"
+        return dates if run.get("control", DAY_AHEAD_CURRENT) == DAY_AHEAD_CURRENT else f"{dates} · {run['selection']}"
+
+    selected = st.selectbox("Full replay dates", paths, format_func=label)
     report = reports[selected]
     stages = report["summary"]
     stage = st.selectbox("Auctions included", list(stages), index=len(stages) - 1)
