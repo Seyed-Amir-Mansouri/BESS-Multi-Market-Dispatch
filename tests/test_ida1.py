@@ -1,8 +1,10 @@
 import itertools
 import unittest
 from datetime import date
+from unittest.mock import patch
 
 import numpy as np
+from pyomo.opt import SolverResults, TerminationCondition
 
 from bess_optimizer.dispatch import Battery, TradingCosts, make_solver, solve_dispatch
 from bess_optimizer.ida1 import (
@@ -32,6 +34,52 @@ class IntradayReplayTest(unittest.TestCase):
         self.assertLess(offered[0], 0)
         self.assertGreater(offered[1], 0)
         np.testing.assert_allclose(limits, [-30., 40.])
+
+    def test_adaptive_quotes_select_acceptance_for_the_underlying_price_paths(self):
+        battery = Battery(charge_efficiency=1., discharge_efficiency=1.)
+        costs = TradingCosts(wear_eur_mwh_discharged=0.)
+        assumptions = AuctionAssumptions(opposing_volume_share=1.)
+        hours = np.full(2, .25)
+        baseline = solve_dispatch(np.zeros(2), hours, battery, costs, self.solver)
+        for distribution, price, expected in (([-50, -48, -45, -43, -40, -25, -15, -10, -5], [-40., -20.], -15.),
+                                               ([-100, -80, -60, -15, 55, 78, 90, 110, 150], [-60., 50.], -15.)):
+            with self.subTest(paths=price):
+                estimates = np.array([distribution, np.zeros(9)])
+                inputs = np.zeros(2), estimates, np.column_stack([price, np.zeros(2)]), np.array([[4., 0.], [0., 0.]]), [0., 0.]
+                economics = estimate_bid_economics(*inputs, battery, costs, assumptions)
+                alternatives = tuple(estimate_bid_economics(*inputs, battery, costs, assumptions, acceptance_quantile=q)
+                                     for q in (.25, .90))
+                audit = {}
+                offered, limits = make_bids(baseline, hours, estimates, battery, costs, assumptions, self.solver, economics,
+                                           .2, 1., quote_options=alternatives, quote_audit=audit)
+                np.testing.assert_allclose(offered, [-4., 0.])
+                self.assertEqual(limits[0], expected)
+                self.assertEqual(audit["status"], "optimal")
+                complete = baseline.exported_mwh - baseline.imported_mwh + offered * hours
+                self.assertTrue((dispatch_after_fills(complete, hours, battery, self.solver).soc_mwh <= battery.usable_mwh).all())
+
+    def test_adaptive_timeout_without_a_solution_uses_the_fixed_policy(self):
+        battery = Battery(charge_efficiency=1., discharge_efficiency=1.)
+        costs, assumptions = TradingCosts(), AuctionAssumptions(opposing_volume_share=1.)
+        hours = np.full(2, .25)
+        baseline = solve_dispatch(np.zeros(2), hours, battery, costs, self.solver)
+        estimates = np.repeat(np.linspace(-50., -10., 9)[None, :], 2, axis=0)
+        inputs = np.zeros(2), estimates, estimates.T, np.array([[4., 0.], [0., 0.]]), [0., 0.]
+        fixed = estimate_bid_economics(*inputs, battery, costs, assumptions)
+        extra = estimate_bid_economics(*inputs, battery, costs, assumptions, acceptance_quantile=.90)
+        args = baseline, hours, estimates, battery, costs, assumptions, self.solver, fixed, .1, 1.
+        expected = make_bids(*args)
+        timeout = SolverResults()
+        timeout.solver.termination_condition = TerminationCondition.maxTimeLimit
+        backend = self.solver[1]
+        actual_solve = backend.solve
+        audit = {}
+        with patch.object(backend, "solve") as mocked:
+            mocked.side_effect = lambda *a, **k: timeout if mocked.call_count == 1 else actual_solve(*a, **k)
+            submitted = make_bids(*args, quote_options=(extra,), quote_audit=audit)
+        self.assertEqual(audit["status"], "fixed quotes used")
+        for realized, reference in zip(submitted, expected, strict=True):
+            np.testing.assert_allclose(realized, reference, equal_nan=True)
 
     def test_gate_is_previous_local_day_even_on_clock_change(self):
         self.assertEqual(gate_for_delivery(date(2026, 10, 25)).isoformat(), "2026-10-24T15:00:00+02:00")

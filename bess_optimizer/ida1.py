@@ -22,6 +22,7 @@ REPLAY = "Day-ahead + IDA1"
 RECOVERY = "Day-ahead + IDA1 (recovery costs)"
 PRICE_FLOOR = -9999.0
 PRICE_CEILING = 9999.0
+ADAPTIVE_QUOTE_QUANTILES = (0.25, 0.75, 0.90)
 SPREAD_FEATURES = ("da_price", "da_daily_mean", "da_vs_daily_mean", "ida_spread_lag_1d", "ida_spread_lag_7d")
 
 
@@ -102,22 +103,23 @@ def bid_limits(median, side, assumptions):
     return np.clip(np.round(quote, 2), PRICE_FLOOR, PRICE_CEILING)
 
 
+def auction_quote_limits(quantiles, assumptions, acceptance_quantile=None):
+    if acceptance_quantile is None:
+        return bid_limits(quantiles[:, 4], -1, assumptions), bid_limits(quantiles[:, 4], 1, assumptions)
+    buy = np.flatnonzero(np.isclose(QUANTILES, acceptance_quantile))
+    sell = np.flatnonzero(np.isclose(QUANTILES, 1 - acceptance_quantile))
+    if len(buy) != 1 or len(sell) != 1:
+        raise ValueError("The desired acceptance level requires matching price quantiles")
+    return tuple(np.clip(np.round(quantiles[:, index[0]], 2), PRICE_FLOOR, PRICE_CEILING) for index in (buy, sell))
+
+
 def price_fill_fraction(improvement, marginal_fill):
     return np.where(improvement > 1e-8, 1.0, np.where(np.abs(improvement) <= 1e-8, marginal_fill, 0.0))
 
 
 def estimate_bid_economics(da_prices, quantiles, price_paths, volume, recovery_premiums, battery, costs, assumptions,
                            *, acceptance_quantile=None, settle_at_limit=False, execution_buffer=0.0):
-    median = quantiles[:, 4]
-    if acceptance_quantile is None:
-        buy_limit, sell_limit = bid_limits(median, -1, assumptions), bid_limits(median, 1, assumptions)
-    else:
-        buy_index = np.flatnonzero(np.isclose(QUANTILES, acceptance_quantile))
-        sell_index = np.flatnonzero(np.isclose(QUANTILES, 1 - acceptance_quantile))
-        if len(buy_index) != 1 or len(sell_index) != 1:
-            raise ValueError("The desired acceptance level requires matching price quantiles")
-        buy_limit = np.clip(np.round(quantiles[:, buy_index[0]], 2), PRICE_FLOOR, PRICE_CEILING)
-        sell_limit = np.clip(np.round(quantiles[:, sell_index[0]], 2), PRICE_FLOOR, PRICE_CEILING)
+    buy_limit, sell_limit = auction_quote_limits(quantiles, assumptions, acceptance_quantile)
     buys = price_fill_fraction(buy_limit - price_paths - execution_buffer, assumptions.marginal_fill)
     sells = price_fill_fraction(price_paths - sell_limit - execution_buffer, assumptions.marginal_fill)
     # Cap orders using historical liquidity, before simulating price acceptance.
@@ -131,11 +133,46 @@ def estimate_bid_economics(da_prices, quantiles, price_paths, volume, recovery_p
     return BidEconomics(caps[:, 0], caps[:, 1], buys.mean(axis=0), sells.mean(axis=0),
                         (-buys * (buy_price + assumptions.fee_eur_mwh)).mean(axis=0),
                         (sells * (sell_price - assumptions.fee_eur_mwh)).mean(axis=0),
-                        buys, sells, price_paths, deficit, surplus, buy_limit, sell_limit, settle_at_limit)
+                         buys, sells, price_paths, deficit, surplus, buy_limit, sell_limit, settle_at_limit)
+
+
+def add_quote_options(model, hours, base_net, battery, choices):
+    """Attach mutually exclusive quote sizes to the existing power and SOC limits."""
+    bids = {}
+    grouped = {(side, t): [] for t in model.period for side in (-1, 1)}
+    for t in model.period:
+        for side, cap in ((-1, min(model.buy[t].ub, base_net[t] + battery.import_mw * hours[t])),
+                          (1, min(model.sell[t].ub, battery.export_mw * hours[t] - base_net[t]))):
+            if cap < .1 * hours[t] - 1e-8:
+                continue
+            seen = set()
+            for q, choice in enumerate(choices):
+                fill = (choice.buy_paths if side < 0 else choice.sell_paths)[:, t]
+                if not fill.any() or fill.tobytes() in seen:
+                    continue
+                seen.add(fill.tobytes())
+                key = (t, side, q)
+                values = choice.buy_value if side < 0 else choice.sell_value
+                limits = choice.buy_limit if side < 0 else choice.sell_limit
+                bids[key] = cap, fill, float(values[t]), float(limits[t])
+                grouped[side, t].append(key)
+
+    model.quote = pyo.Set(initialize=tuple(bids), dimen=3)
+    model.quote_volume = pyo.Var(model.quote, domain=pyo.NonNegativeReals)
+    model.quote_selected = pyo.Var(model.quote, domain=pyo.Binary)
+    model.quote_capacity = pyo.Constraint(model.quote, rule=lambda m, t, side, q:
+                                          m.quote_volume[t, side, q] <= bids[t, side, q][0] * m.quote_selected[t, side, q])
+    model.quote_choice = pyo.Constraint(model.period, rule=lambda m, t:
+                                        sum(m.quote_selected[k] for k in grouped[-1, t] + grouped[1, t]) <= 1
+                                        if grouped[-1, t] or grouped[1, t] else pyo.Constraint.Skip)
+    model.quote_buy = pyo.Constraint(model.period, rule=lambda m, t: m.buy[t] == sum(m.quote_volume[k] for k in grouped[-1, t]))
+    model.quote_sell = pyo.Constraint(model.period, rule=lambda m, t: m.sell[t] == sum(m.quote_volume[k] for k in grouped[1, t]))
+    return bids, grouped
 
 
 def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, economics=None, risk_weight=0.0,
-              max_terminal_error_mwh=None, *, recovery_start=None, reserve=None):
+              max_terminal_error_mwh=None, *, recovery_start=None, reserve=None, quote_options=(), quote_audit=None,
+              quote_seconds=5.):
     """Choose incremental positions using the forecast, with feasible power and SOC under any fills."""
     hours = np.asarray(hours, dtype=float)
     base_net = baseline.exported_mwh - baseline.imported_mwh
@@ -153,9 +190,19 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
                 model.charging[t].fix(int(baseline.imported_mwh[t] > 0))
     buy_fill = np.ones(len(hours)) if economics is None else economics.buy_fill
     sell_fill = np.ones(len(hours)) if economics is None else economics.sell_fill
+    if quote_options:
+        if economics is None or economics.settle_at_limit or any(
+                option.settle_at_limit or not np.array_equal(option.price_paths, economics.price_paths) for option in quote_options):
+            raise ValueError("Competing quotes require a shared auction clearing-price forecast")
+        bids, grouped = add_quote_options(model, hours, base_net, battery, (economics, *quote_options))
+        fills = {key: values[1].mean() for key, values in bids.items()}
+        expected_position = {t: sum(k[1] * fills[k] * model.quote_volume[k] for k in grouped[-1, t] + grouped[1, t])
+                             for t in model.period}
+    else:
+        expected_position = {t: sell_fill[t] * model.sell[t] - buy_fill[t] * model.buy[t] for t in model.period}
     model.position = pyo.Constraint(
         model.period, rule=lambda m, t: m.discharge[t] - m.charge[t] == (
-            base_net[t] + sell_fill[t] * m.sell[t] - buy_fill[t] * m.buy[t]
+            base_net[t] + expected_position[t]
         )
     )
     model.soc_low = pyo.Var(model.period, bounds=(0, battery.usable_mwh))
@@ -208,14 +255,15 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
         buy_value, sell_value = economics.buy_value, economics.sell_value
         # Conditional execution prices can make two opposite offers look profitable.
         # The replay submits at most one order per period, so enforce that in sizing.
-        model.buy_side = pyo.Var(model.period, domain=pyo.Binary)
-        for t in model.period:
-            if model.buy[t].ub == 0:
-                model.buy_side[t].fix(0)
-            elif model.sell[t].ub == 0:
-                model.buy_side[t].fix(1)
-        model.bid_buy_only = pyo.Constraint(model.period, rule=lambda m, t: m.buy[t] <= m.buy[t].ub * m.buy_side[t])
-        model.bid_sell_only = pyo.Constraint(model.period, rule=lambda m, t: m.sell[t] <= m.sell[t].ub * (1 - m.buy_side[t]))
+        if not quote_options:
+            model.buy_side = pyo.Var(model.period, domain=pyo.Binary)
+            for t in model.period:
+                if model.buy[t].ub == 0:
+                    model.buy_side[t].fix(0)
+                elif model.sell[t].ub == 0:
+                    model.buy_side[t].fix(1)
+            model.bid_buy_only = pyo.Constraint(model.period, rule=lambda m, t: m.buy[t] <= m.buy[t].ub * m.buy_side[t])
+            model.bid_sell_only = pyo.Constraint(model.period, rule=lambda m, t: m.sell[t] <= m.sell[t].ub * (1 - m.buy_side[t]))
         model.path = pyo.RangeSet(0, len(economics.buy_paths) - 1)
         model.recovery_cost = pyo.Var(model.path, domain=pyo.NonNegativeReals)
         end_soc = model.soc[len(hours) - 1]
@@ -225,6 +273,11 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
         for direction, rate in ((1, economics.deficit_eur_per_soc_mwh),
                                 (-1, economics.surplus_eur_per_soc_mwh)):
             def recovery_bound(m, s, direction=direction, rate=rate):
+                if quote_options:
+                    delta = {key: direction * key[1] * (values[1][s] - fills[key]) for key, values in bids.items()}
+                    extra = sum((max_slope if change >= 0 else min_slope) * change * m.quote_volume[key]
+                                for key, change in delta.items())
+                    return m.recovery_cost[s] >= rate * (direction * (battery.initial_soc_mwh - end_soc) + extra)
                 buy_delta = direction * (buy_fill - economics.buy_paths[s])
                 sell_delta = direction * (economics.sell_paths[s] - sell_fill)
                 buy_slope = np.where(buy_delta >= 0, max_slope, min_slope)
@@ -238,15 +291,22 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
             model.add_component("deficit_cost" if direction == 1 else "surplus_cost",
                                 pyo.Constraint(model.path, rule=recovery_bound))
         recovery_cost = sum(model.recovery_cost.values()) / len(model.path)
-    expected_cash = sum(
-        (sell_value[t] - 1e-4) * model.sell[t] + (buy_value[t] - 1e-4) * model.buy[t] for t in model.period
-    ) - recovery_cost
+    if quote_options:
+        expected_cash = sum((values[2] - 1e-4) * model.quote_volume[key] for key, values in bids.items()) - recovery_cost
+    else:
+        expected_cash = sum(
+            (sell_value[t] - 1e-4) * model.sell[t] + (buy_value[t] - 1e-4) * model.buy[t] for t in model.period
+        ) - recovery_cost
     if economics is not None and risk_weight:
         model.tail_threshold = pyo.Var(domain=pyo.Reals)
         model.tail_shortfall = pyo.Var(model.path, domain=pyo.NonNegativeReals)
 
         def path_shortfall(m, s):
             price = economics.price_paths[s]
+            if quote_options:
+                cash = sum(values[1][s] * (key[1] * price[key[0]] - assumptions.fee_eur_mwh) * m.quote_volume[key]
+                           for key, values in bids.items())
+                return m.tail_shortfall[s] >= m.tail_threshold - cash + m.recovery_cost[s]
             buy_price = economics.buy_limit if economics.settle_at_limit else price
             sell_price = economics.sell_limit if economics.settle_at_limit else price
             cash = sum(economics.sell_paths[s, t] * (sell_price[t] - assumptions.fee_eur_mwh) * m.sell[t]
@@ -258,11 +318,32 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
         expected_cash = (1 - risk_weight) * expected_cash + risk_weight * cvar
     model.objective = pyo.Objective(expr=expected_cash - physical_cost(model, costs, assumptions.final_import_fee_eur_mwh),
                                     sense=pyo.maximize)
-    load_solution(model, solver)
+    if quote_options:
+        name, backend = solver
+        time_limit = "TimeLimit" if name == "gurobi" else "time_limit"
+        result = backend.solve(model, load_solutions=False, options={time_limit: quote_seconds})
+        condition = result.solver.termination_condition
+        timeout = condition == pyo.TerminationCondition.maxTimeLimit
+        if condition != pyo.TerminationCondition.optimal and not timeout:
+            raise RuntimeError(f"{name} returned {condition} while selecting auction quotes")
+        if quote_audit is not None:
+            quote_audit["status"] = "fixed quotes used" if timeout and not len(result.solution) else (
+                "time limit with a feasible bid" if timeout else "optimal")
+        if timeout and not len(result.solution):
+            return make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, economics, risk_weight,
+                             max_terminal_error_mwh, recovery_start=recovery_start, reserve=reserve)
+        model.solutions.load_from(result)
+    else:
+        load_solution(model, solver)
     net = np.array([pyo.value(model.sell[t] - model.buy[t]) for t in model.period])
     offered_mw = np.sign(net) * (np.floor(np.abs(net) / hours * 10 + 1e-7) / 10)
     limit = (bid_limits(median, np.sign(offered_mw), assumptions) if economics is None
              else np.where(offered_mw > 0, economics.sell_limit, economics.buy_limit))
+    if quote_options:
+        for key, values in bids.items():
+            t, _, _ = key
+            if abs(offered_mw[t]) >= .1 and pyo.value(model.quote_volume[key]) > 1e-8:
+                limit[t] = values[3]
     return offered_mw, np.where(offered_mw != 0, limit, np.nan)
 
 

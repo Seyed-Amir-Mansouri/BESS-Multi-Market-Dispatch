@@ -695,7 +695,43 @@ def five_market_hindsight() -> None:
     chart(px.line(curves, x="date", y=list(labels.values())), y="Cumulative after-cost profit (€)")
 
 
+def auction_quote_comparison() -> None:
+    paths = list((ROOT / "runs").glob("*/auction_quote_study.json"))
+    paths.extend((ROOT / "runs" / "fresh_validation").glob("*/auction_quotes/auction_quote_study.json"))
+    if not paths:
+        return
+    reports = {path: json.loads(path.read_text(encoding="utf-8")) for path in paths}
+    paths.sort(key=lambda path: (reports[path]["last"], reports[path]["days"]), reverse=True)
+
+    def label(path):
+        report = reports[path]
+        band = report["curve_band_eur_mwh"]
+        depth = f" · €{band:g}/MWh curve depth" if band is not None else ""
+        return f"{report['first']} to {report['last']}{depth}"
+
+    st.subheader("Choosing auction bid limits and quantities together")
+    path = st.selectbox("Auction bid comparison", paths, format_func=label)
+    report = reports[path]
+    fixed, adaptive, gap = st.columns(3)
+    totals = report["totals"]
+    fixed.metric("Profit with fixed limits", money(totals["fixed_eur"]))
+    adaptive.metric("Profit with optimized limits", money(totals["adaptive_eur"]), f"{report['adaptive_gain_eur']:+,.2f} €")
+    deviation = report["adaptive_gap_upper_fraction"]
+    fixed_gap = report["fixed_gap_upper_fraction"]
+    difference = f"{(deviation - fixed_gap) * 100:+.2f} pp" if deviation is not None and fixed_gap is not None else None
+    gap.metric("Optimized bids gap to hindsight", f"{deviation:.1%}" if deviation is not None else "—", difference,
+               delta_color="inverse", help="The change in percentage points uses the same hindsight ceiling for both strategies.")
+    tail = report["worst_10pct_daily_eur"]
+    st.caption(f"Average on the worst 10% of days was {money(tail['fixed_eur'])} with fixed limits and "
+               f"{money(tail['adaptive_eur'])} with optimized limits. The hindsight ceiling uses the same day-ahead schedule, "
+               "bid limits available to the optimizer, and modeled execution rules, with divisible order sizes.")
+    daily = pd.read_csv(path.with_name("auction_quote_daily.csv"))
+    daily["cumulative_gain_eur"] = (daily["adaptive_eur"] - daily["fixed_eur"]).cumsum()
+    chart(px.line(daily, x="date", y="cumulative_gain_eur", markers=True), y="Cumulative change from fixed limits (€)")
+
+
 def profit_gap() -> None:
+    auction_quote_comparison()
     five_market_hindsight()
     path = ROOT / "runs" / "auction_gap_november" / "gap.json"
     if path.exists():

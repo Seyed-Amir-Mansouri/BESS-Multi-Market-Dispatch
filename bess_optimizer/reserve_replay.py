@@ -150,6 +150,8 @@ def run_replay(args, book):
         raise ValueError("Prepare reserve offers with --recovery-quarters before testing same-day charge recovery")
     battery, costs = Battery(**settings["battery"]), TradingCosts(**settings["costs"])
     params = settings["auction_stack"]
+    quote_quantiles = tuple(params.get("quote_quantiles", ()))
+    quote_seconds = params.get("quote_seconds", 5.)
     assumptions = AuctionAssumptions(**params["assumptions"])
     tolerance, risk = params["max_terminal_error_mwh"], params["risk_weight"]
     solver = make_solver(args.solver)
@@ -170,7 +172,9 @@ def run_replay(args, book):
                 raise ValueError("Continuous replay needs the same trade archive as the recorded policy")
         keys = ("battery", "costs", "train_end", "calibration_end")
         if (any(settings[key] != policy[key] for key in keys)
-                or any(params[key] != policy["auction_stack"][key] for key in ("assumptions", "risk_weight", "max_terminal_error_mwh"))):
+                or any(params[key] != policy["auction_stack"][key] for key in ("assumptions", "risk_weight", "max_terminal_error_mwh"))
+                or quote_quantiles != tuple(policy["auction_stack"].get("quote_quantiles", ()))
+                or (quote_quantiles and quote_seconds != policy["auction_stack"].get("quote_seconds", 5.))):
             raise ValueError("The reserve and continuous replays must use the same battery, training dates and trading assumptions")
         continuous = replace(assumptions, fee_eur_mwh=config["fee_eur_mwh"], opposing_volume_share=config["volume_share"],
                              quote_buffer_eur_mwh=config["quote_buffer_eur_mwh"])
@@ -231,8 +235,10 @@ def run_replay(args, book):
         if not np.allclose(snapshot["scheduled_mwh"], booked["scheduled_mwh"], atol=1e-6, rtol=0):
             raise ValueError(f"{day:%Y-%m-%d}: reserve was prepared from a different IDA1 position")
         common = (rows, stages, day, battery, costs, assumptions, solver, risk, tolerance)
-        control = list(replay_auction_day(*common, recovery_start=recovery, ida1_snapshot=snapshot))
-        protected = list(replay_auction_day(*common, recovery_start=recovery, reserve=award, ida1_snapshot=snapshot))
+        common_options = {"recovery_start": recovery, "ida1_snapshot": snapshot, "quote_quantiles": quote_quantiles,
+                          "quote_seconds": quote_seconds}
+        control = list(replay_auction_day(*common, **common_options))
+        protected = list(replay_auction_day(*common, reserve=award, **common_options))
 
         def safe_schedule(replayed):
             position = replayed["scheduled_mwh"].to_numpy()
@@ -265,8 +271,8 @@ def run_replay(args, book):
             premiums = recovery_premiums(history, day)
             replay_args = (rows, day, stages, tape, premiums, battery, costs, assumptions, continuous, solver,
                            risk, tolerance, RECENT, config["slippage_eur_mwh"])
-            no_reserve, control_orders = replay_day(*replay_args, ida1_snapshot=snapshot, recovery_start=recovery)
-            with_reserve, protected_orders = replay_day(*replay_args, ida1_snapshot=snapshot, recovery_start=recovery, reserve=award)
+            no_reserve, control_orders = replay_day(*replay_args, **common_options)
+            with_reserve, protected_orders = replay_day(*replay_args, reserve=award, **common_options)
             if not safe_schedule(with_reserve):
                 raise RuntimeError(f"{day:%Y-%m-%d}: continuous trading reduced protected reserve feasibility")
             continuous_changes = {"auctions_control_eur": float(direct_control["net_eur"].sum()),
@@ -309,8 +315,7 @@ def run_replay(args, book):
                     activation_intervals.append(ledger.assign(**keys))
                     if args.soc_feedback:
                         observer = ActivationObserver(award, *profile, export_first)
-                        adjusted, adjusted_orders = replay_day(*replay_args, ida1_snapshot=snapshot, recovery_start=recovery,
-                                                               reserve=award, activation_observer=observer)
+                        adjusted, adjusted_orders = replay_day(*replay_args, reserve=award, activation_observer=observer, **common_options)
                         feedback_profit = float(adjusted["net_eur"].sum() + receipts)
                         fixed_profit = float(daily[-1]["energy_eur"] + receipts + summary["energy_delta_eur"])
                         change = adjusted["scheduled_mwh"].to_numpy() - direct_protected["scheduled_mwh"].to_numpy()
@@ -329,8 +334,7 @@ def run_replay(args, book):
                             if blocked:
                                 repair = ActivationObserver(award, *profile, export_first, corrective_trades=True,
                                                             recovery_prices=late_prices)
-                                candidate, _ = replay_day(*replay_args, ida1_snapshot=snapshot, recovery_start=recovery,
-                                                          reserve=award, activation_observer=repair)
+                                candidate, _ = replay_day(*replay_args, reserve=award, activation_observer=repair, **common_options)
                             corrective_cases.append({**keys, **repair.result, "feedback_fully_delivered": observer.result["fully_delivered"],
                                                      "feedback_eur": feedback_profit, "corrective_eur": float(candidate["net_eur"].sum() + receipts)})
                             corrective_decisions.extend({**row, **keys} for row in repair.records if not row["position_supports_reserve"])
@@ -339,7 +343,8 @@ def run_replay(args, book):
                     if hindsight is not None and export_first and summary["fully_delivered"] and one_direction:
                         anchor = rows["price_eur_mwh"].to_numpy()
                         batches = tuple(available_batches(day, timeline, stages, tape, anchor, battery, assumptions,
-                                                          continuous, config["slippage_eur_mwh"], reserve_known_at=reserve_award_time(day)))
+                                                          continuous, config["slippage_eur_mwh"], reserve_known_at=reserve_award_time(day),
+                                                          quote_quantiles=quote_quantiles))
                         trading_cash = (direct_protected["da_trade_eur"] + direct_protected["ida1_trade_eur"]
                                         - direct_protected["ida1_fee_eur"]).sum()
                         reserve = FixedReserve(snapshot["scheduled_mwh"].to_numpy(), float(trading_cash), receipts,

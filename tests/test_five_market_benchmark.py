@@ -6,7 +6,8 @@ import pandas as pd
 from pyomo.opt import SolverResults, TerminationCondition
 
 from bess_optimizer.dispatch import Battery, TradingCosts, make_solver
-from bess_optimizer.five_market_benchmark import FixedReserve, Opportunity, TradingBatch, solve_benchmark
+from bess_optimizer.five_market_benchmark import FixedReserve, Opportunity, TradingBatch, auction_opportunities, solve_benchmark
+from bess_optimizer.ida1 import AuctionAssumptions
 
 
 class FiveMarketBenchmarkTest(unittest.TestCase):
@@ -28,6 +29,17 @@ class FiveMarketBenchmarkTest(unittest.TestCase):
         window = TradingBatch(time, (Opportunity(0, .60, .60, 10, 100), Opportunity(1, 0, .60, 0, 90)),
                               "Continuous")
         self.assertAlmostEqual(self.plan([window]), 48.0)
+
+    def test_hindsight_contains_an_adaptive_bid_that_could_not_fill_at_the_fixed_limit(self):
+        timeline = pd.date_range("2026-08-03", periods=2, freq="15min", tz="UTC")
+        rows = pd.DataFrame({"ida_status": "cleared", "ida_price": -20., "ida_buy_volume": 0., "ida_sell_volume": 8.},
+                            index=timeline)
+        estimates = np.tile([-50, -48, -45, -43, -40, -25, -15, -10, -5], (2, 1))
+        stage = rows, estimates, (np.tile([4., 0.], (2, 1)), np.zeros(2), estimates.T)
+        assumptions = AuctionAssumptions(opposing_volume_share=1.)
+        self.assertEqual(auction_opportunities(stage, timeline, Battery(), assumptions), ())
+        quotes = auction_opportunities(stage, timeline, Battery(), assumptions, quote_quantiles=(.90,))
+        self.assertEqual([quote.buy_mwh for quote in quotes], [1., 1.])
 
     def test_unpublished_auction_blocks_trading_until_confirmation(self):
         first = pd.Timestamp("2026-08-03T17:00:00Z")

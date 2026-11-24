@@ -202,7 +202,7 @@ def replay_windows(schedule, cash, entries, timeline, tape, start, stop, known_a
 
 def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, continuous_assumptions, solver,
                risk, tolerance, mode, slippage, *, reserve=None, reserve_known_at=None, ida1_snapshot=None,
-               recovery_start=None, activation_observer=None):
+               recovery_start=None, activation_observer=None, quote_quantiles=(), quote_seconds=5.):
     timeline = pd.DatetimeIndex(rows["delivery_utc"])
     if not timeline.equals(pd.DatetimeIndex(Market.DAY_AHEAD.periods(day.date()))):
         raise ValueError(f"Incomplete delivery schedule for {day:%Y-%m-%d}")
@@ -249,6 +249,8 @@ def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, c
                 recovery_start=ordinary_recovery if market == Market.IDA1 else recovery_start,
                 reserve=reserve if market != Market.IDA1 else None,
                 activation_observer=activation_observer if market != Market.IDA1 else None,
+                quote_quantiles=quote_quantiles,
+                quote_seconds=quote_seconds,
             )
         schedule += fill
         cash += value
@@ -327,7 +329,9 @@ def run(args):
             output.append(rows)
             for mode in (None, ANCHOR, RECENT):
                 result, ledger = replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions,
-                                            continuous_assumptions, solver, risk, tolerance, mode, args.slippage)
+                                            continuous_assumptions, solver, risk, tolerance, mode, args.slippage,
+                                            quote_quantiles=tuple(source.get("quote_quantiles", ())),
+                                            quote_seconds=source.get("quote_seconds", 5.))
                 output.append(result)
                 orders.extend(ledger)
             print(f"Replayed continuous trading on {day:%Y-%m-%d}", flush=True)

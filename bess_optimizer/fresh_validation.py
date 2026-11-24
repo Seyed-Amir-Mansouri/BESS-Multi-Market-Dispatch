@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from . import coordination_study, day_ahead_study, stack_study
+from . import auction_quote_study, coordination_study, day_ahead_study, stack_study
 from .forecast import FUNDAMENTALS
 from .market import Market
 from .omie import atomic_write
@@ -74,6 +74,9 @@ def run(args):
         raise ValueError("Refreshed older data changed the selected forecast. Review the archive before comparing new days.")
     stack_study.run(argparse.Namespace(**paths, study=output / "day_ahead", output=output / "stack",
                                       test_start=args.start, test_end=days[-1]))
+    auction_quote_study.run(argparse.Namespace(**paths, baseline=output / "stack", output=output / "auction_quotes",
+                                                start=None, end=None, curve_data=None, quote_seconds=5.,
+                                                hindsight_seconds=8))
     coordination_study.run(argparse.Namespace(**paths, stack=output / "stack", output=output / "inventory",
                                              start=None, end=None, test="inventory", terminal_error=4.0,
                                              volume_share=None))
@@ -89,6 +92,7 @@ def run(args):
     status.update(test_executed=True, comparison=str(output / "inventory" / "coordination.json"),
                   joint_auction_bid_sizing=str(output / "tree" / "coordination.json"),
                   day_ahead_with_intraday_planning=str(output / "day_ahead_tree" / "coordination.json"),
+                  auction_quotes=str(output / "auction_quotes" / "auction_quote_study.json"),
                   auction_calibration=str(output / "calibration" / "coordination.json"))
     atomic_write(status_file, json.dumps(status, indent=2).encode("utf-8"))
 

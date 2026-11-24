@@ -15,7 +15,7 @@ import pyomo.environ as pyo
 from .auction_history import confirmed_issues
 from .auction_stack import AUCTIONS, STACK_LABELS, fit_auction
 from .dispatch import Battery, TradingCosts, battery_model, make_solver
-from .ida1 import AuctionAssumptions, BASELINE, bid_limits, clear_bids, scheduled_dispatch
+from .ida1 import AuctionAssumptions, BASELINE, auction_quote_limits, bid_limits, clear_bids, scheduled_dispatch
 from .market import Market, continuous_gate
 from .omie import atomic_write
 from .rolling_continuous import RECENT, STEP, archive_days, continuous_windows, fills_in_window, read_tape, reopening_time
@@ -57,16 +57,19 @@ class FixedReserve:
     export_first: bool
 
 
-def auction_opportunities(stage, timeline, battery, assumptions):
+def auction_opportunities(stage, timeline, battery, assumptions, *, quote_quantiles=()):
     rows, estimates, inputs = stage
     if inputs is None:
         return ()
     volume, _, _ = inputs
     buy_mw, sell_mw = submitted_caps(volume, battery, assumptions)
     prices = rows["ida_price"].where(rows["ida_status"].eq("cleared")).to_numpy()
-    buy = -clear_bids(-buy_mw, bid_limits(estimates[:, 4], -1, assumptions), prices,
+    choices = [auction_quote_limits(estimates, assumptions, q) for q in (None, *quote_quantiles)]
+    buy_limit = np.maximum.reduce([limits[0] for limits in choices])
+    sell_limit = np.minimum.reduce([limits[1] for limits in choices])
+    buy = -clear_bids(-buy_mw, buy_limit, prices,
                       rows["ida_buy_volume"].to_numpy(), rows["ida_sell_volume"].to_numpy(), 0.25, assumptions)
-    sell = clear_bids(sell_mw, bid_limits(estimates[:, 4], 1, assumptions), prices,
+    sell = clear_bids(sell_mw, sell_limit, prices,
                       rows["ida_buy_volume"].to_numpy(), rows["ida_sell_volume"].to_numpy(), 0.25, assumptions)
     periods = timeline.get_indexer(rows.index)
     if (periods < 0).any():
@@ -102,7 +105,8 @@ def continuous_batches(timeline, tape, start, stop, anchor, battery, assumptions
             yield TradingBatch(decision, tuple(orders), "Continuous")
 
 
-def available_batches(day, timeline, stages, tape, anchor, battery, auctions, continuous, slippage, *, reserve_known_at=None):
+def available_batches(day, timeline, stages, tape, anchor, battery, auctions, continuous, slippage, *, reserve_known_at=None,
+                      quote_quantiles=()):
     earliest = stages[Market.IDA1][day][0]
     issue = confirmed_issues(earliest["volume_report_issued_at"], Market.DAY_AHEAD.auction_gate(day.date()))
     da_published = issue.max() if issue.notna().all() else pd.NaT
@@ -116,7 +120,9 @@ def available_batches(day, timeline, stages, tape, anchor, battery, auctions, co
                 start = max(start, reserve_known_at)
             yield from continuous_batches(timeline, tape, start, gate, anchor,
                                           battery, continuous, slippage)
-        orders = () if reserve_known_at is not None and market == Market.IDA1 else auction_opportunities(stage, timeline, battery, auctions)
+        orders = () if reserve_known_at is not None and market == Market.IDA1 else auction_opportunities(
+            stage, timeline, battery, auctions, quote_quantiles=quote_quantiles,
+        )
         if orders:
             issued = stage[0]["ida_published_at"]
             published = issued.max() if issued.notna().all() else pd.NaT
@@ -354,7 +360,7 @@ def run(args):
             preceding = names.get(day - pd.Timedelta(days=1)) if config.get("prior_session_tape") else None
             tape, _ = read_tape(book, names[day], timeline, prior_session=preceding)
             batches = tuple(available_batches(day, timeline, stages, tape, prices, battery, auctions, continuous,
-                                               config["slippage_eur_mwh"]))
+                                               config["slippage_eur_mwh"], quote_quantiles=tuple(spec.get("quote_quantiles", ()))))
             shared = (recovery_start, spec["max_terminal_error_mwh"], battery, costs, auctions.final_import_fee_eur_mwh, solver)
             auction_only = tuple(batch for batch in batches if batch.market != "Continuous")
             options = {"fractional_lots": args.fractional_lots}

@@ -14,7 +14,7 @@ from .auction_history import confirmed_issues, gate_times, intraday_fit_history,
 from .dispatch import Battery, TradingCosts, battery_model, load_solution, make_solver, solve_dispatch
 from .forecast import QUANTILES, fit_forecast
 from .ida1 import (
-    BASELINE, SPREAD_FEATURES, AuctionAssumptions, clear_bids, dispatch_after_fills,
+    ADAPTIVE_QUOTE_QUANTILES, BASELINE, SPREAD_FEATURES, AuctionAssumptions, clear_bids, dispatch_after_fills,
     estimate_bid_economics, make_bids, recovery_inputs, scheduled_dispatch, spread_frame,
 )
 from .market import Market
@@ -133,7 +133,7 @@ def fit_auction(auctions, esios, gas, market, archive, settings, *, weather=None
 
 def auction_order(stage, timeline, schedule, battery, costs, assumptions, solver, risk_weight,
                   max_terminal_error_mwh=None, *, acceptance_quantile=None, recovery_start=None, reserve=None,
-                  correction=None):
+                  correction=None, quote_quantiles=(), quote_audit=None, quote_seconds=5.):
     rows, estimate, (volume, premium, paths) = stage
     positions = timeline.get_indexer(rows.index)
     if (positions < 0).any():
@@ -153,13 +153,17 @@ def auction_order(stage, timeline, schedule, battery, costs, assumptions, solver
         return correction.quote_correction(schedule, hours, battery, economics, reserve, recovery_start,
                                            max_terminal_error_mwh, solver, costs, assumptions, risk_weight)
     current = scheduled_dispatch(schedule, hours, battery, solver)
+    quotes = tuple(estimate_bid_economics(rows["da_price"].to_numpy(), full_estimate, full_paths,
+                                         full_volume, premium, battery, costs, assumptions, acceptance_quantile=q)
+                   for q in quote_quantiles)
     return make_bids(current, hours, full_estimate, battery, costs, assumptions, solver,
-                     economics, risk_weight, max_terminal_error_mwh, recovery_start=recovery_start, reserve=reserve)
+                     economics, risk_weight, max_terminal_error_mwh, recovery_start=recovery_start, reserve=reserve,
+                     quote_options=quotes, quote_audit=quote_audit, quote_seconds=quote_seconds)
 
 
 def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, solver, risk_weight, prior_issue,
                 max_terminal_error_mwh=None, *, acceptance_quantile=None, order_policy=None, recovery_start=None, reserve=None,
-                activation_observer=None):
+                activation_observer=None, quote_quantiles=(), quote_seconds=5.):
     rows, _, inputs = stage
     positions = timeline.get_indexer(rows.index)
     if (positions < 0).any():
@@ -172,6 +176,7 @@ def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, 
     gate = rows["gate"].iloc[0]
     reason = "Day-ahead publication unverified at gate"
     corrective = False
+    quote_audit = {}
     if prior_issue is not None and (pd.isna(prior_issue) or prior_issue >= gate):
         reason = "Previous auction fill publication unverified at gate"
     elif inputs is not None:
@@ -185,7 +190,8 @@ def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, 
             offered, limits = auction_order(stage, timeline, position, battery, costs, assumptions, solver, risk_weight,
                                             max_terminal_error_mwh, acceptance_quantile=acceptance_quantile,
                                             recovery_start=recovery_start, reserve=reserve,
-                                            correction=activation_observer if corrective else None)
+                                            correction=activation_observer if corrective else None,
+                                            quote_quantiles=quote_quantiles, quote_audit=quote_audit, quote_seconds=quote_seconds)
             if order_policy is not None:
                 proposed, limits = order_policy(market, timeline, schedule, offered, limits)
                 if reserve is not None:
@@ -217,6 +223,8 @@ def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, 
               f"{prefix}_bid_mw": offered, f"{prefix}_filled_mwh": fills, f"{prefix}_status": reason,
               f"{prefix}_trade_eur": trade, f"{prefix}_fee_eur": fees,
               f"{prefix}_position_known_at": prior_issue}
+    if quote_quantiles:
+        ledger[f"{prefix}_quote_solver_status"] = quote_audit.get("status", "no quote solve")
     return fills, trade - fees, ledger, prior_issue
 
 
@@ -319,7 +327,7 @@ def recorded_ida1(timeline, da, snapshot):
 
 def replay_auction_day(rows, stages, day, battery, costs, assumptions, solver, risk_weight,
                        max_terminal_error_mwh=None, *, acceptance_quantile=None, order_policy=None, reserve=None,
-                       recovery_start=0, ida1_snapshot=None):
+                       recovery_start=0, ida1_snapshot=None, quote_quantiles=(), quote_seconds=5.):
     """Settle each stage of a delivery day from the same starting day-ahead schedule."""
     timeline = pd.DatetimeIndex(rows["delivery_utc"])
     if (not timeline.equals(pd.DatetimeIndex(Market.DAY_AHEAD.periods(day.date())))
@@ -342,7 +350,7 @@ def replay_auction_day(rows, stages, day, battery, costs, assumptions, solver, r
             fills, trade, new_entries, issue = bid_at_gate(
                 market, stage, timeline, schedule, battery, costs, assumptions, solver, risk_weight, issue,
                 max_terminal_error_mwh, acceptance_quantile=acceptance_quantile, order_policy=order_policy,
-                recovery_start=recovery, reserve=protected,
+                recovery_start=recovery, reserve=protected, quote_quantiles=quote_quantiles, quote_seconds=quote_seconds,
             )
         schedule += fills
         cash += trade
@@ -386,7 +394,9 @@ def run(args):
         prices = rows["price_eur_mwh"].to_numpy()
         hours = rows["duration_minutes"].to_numpy() / 60
         results.extend(replay_auction_day(rows, stages, day, battery, costs, assumptions, solver, args.risk_weight,
-                                          args.max_terminal_error_mwh))
+                                          args.max_terminal_error_mwh,
+                                          quote_quantiles=ADAPTIVE_QUOTE_QUANTILES if args.adaptive_quotes else (),
+                                          quote_seconds=args.quote_seconds))
         oracle_eur += float(solve_dispatch(prices, hours, battery, oracle_costs, solver).settle(prices, oracle_costs).sum())
         auction_oracle_eur += auction_oracle(prices, timeline, stages, day, battery, costs, assumptions, solver)
     output = pd.concat(results, ignore_index=True)
@@ -395,6 +405,8 @@ def run(args):
                 "auction_stack": {"strategies": [*reversed(STACK_LABELS), BASELINE], "risk_weight": args.risk_weight,
                                   "assumptions": asdict(assumptions), "day_ahead_oracle_eur": oracle_eur,
                                   "auction_oracle_eur": auction_oracle_eur,
+                                  "quote_quantiles": ADAPTIVE_QUOTE_QUANTILES if args.adaptive_quotes else (),
+                                  "quote_seconds": args.quote_seconds,
                                   "max_terminal_error_mwh": args.max_terminal_error_mwh}}
     atomic_write(args.output / "dispatch.csv", output.to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "run.json", json.dumps(metadata, indent=2).encode("utf-8"))
@@ -411,6 +423,8 @@ def main():
     parser.add_argument("--solver", default="auto", choices=("auto", "highs", "gurobi"))
     parser.add_argument("--risk-weight", type=float, default=0.10)
     parser.add_argument("--auction-calibration", choices=("fixed", "recent"), default="fixed")
+    parser.add_argument("--adaptive-quotes", action="store_true", help="Choose the bid quantity and limit together")
+    parser.add_argument("--quote-seconds", type=float, default=5., help="Solver time per auction for adaptive quotes")
     parser.add_argument("--fee", type=float, default=0.10, help="Trading fee per filled intraday MWh")
     parser.add_argument("--quote-buffer", type=float, default=5.0, help="Bid offset from the median forecast in EUR/MWh")
     parser.add_argument("--volume-share", type=float, default=0.01, help="Maximum share of opposite cleared volume")
@@ -421,6 +435,8 @@ def main():
     args = parser.parse_args()
     if args.output.resolve() == args.baseline.resolve() or not 0 <= args.risk_weight <= 1:
         parser.error("Use a distinct result directory and a risk weight in [0, 1]")
+    if not np.isfinite(args.quote_seconds) or args.quote_seconds <= 0:
+        parser.error("Provide a positive solver time for adaptive quotes")
     if args.max_terminal_error_mwh is not None and (
         not np.isfinite(args.max_terminal_error_mwh) or args.max_terminal_error_mwh < 0
     ):
