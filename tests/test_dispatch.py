@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 
 from bess_optimizer.day_ahead_horizon import ALIGNED_CARRY, CARRY, GUARDED_CARRY, RESET, simulate
-from bess_optimizer.dispatch import Battery, TradingCosts, battery_for_delivery, make_solver, solve_dispatch
+from bess_optimizer.dispatch import Battery, PrefixCashLimit, TradingCosts, battery_for_delivery, make_solver, solve_dispatch
 from bess_optimizer.ida1 import dispatch_after_fills
 from bess_optimizer.overnight_replay import value_overnight_inventory
 
@@ -56,6 +56,18 @@ class DispatchTest(unittest.TestCase):
                                   risk_reference=reference)
         self.assertGreater(absolute.exported_mwh[1], 0)
         np.testing.assert_allclose(relative.settle(prices, costs), reference.settle(prices, costs), atol=1e-8)
+
+    def test_first_day_cash_limit_restricts_buying_for_the_next_day(self):
+        battery = Battery(import_mw=1, export_mw=1, usable_mwh=1, initial_soc_mwh=.5,
+                          charge_efficiency=1, discharge_efficiency=1)
+        forecast = np.array([10., 100.])
+        costs = TradingCosts(wear_eur_mwh_discharged=0.)
+        unrestricted = solve_dispatch(forecast, np.ones(2), battery, costs, self.solver)
+        limit = PrefixCashLimit(np.array([[50.], [20.]]), np.zeros(2), max_shortfall_eur=20.)
+        limited = solve_dispatch(forecast, np.ones(2), battery, costs, self.solver, cash_limit=limit)
+        self.assertAlmostEqual(unrestricted.imported_mwh[0], .5)
+        self.assertAlmostEqual(limited.imported_mwh[0], .4)
+        self.assertAlmostEqual(limited.soc_mwh[-1], .5)
 
     def test_marginal_import_and_export_taxes_change_the_dispatch(self):
         prices = np.array([20., 40.])

@@ -86,6 +86,13 @@ class Dispatch:
         )
 
 
+@dataclass(frozen=True)
+class PrefixCashLimit:
+    prices_eur_mwh: np.ndarray
+    reference_eur: np.ndarray
+    max_shortfall_eur: float
+
+
 def make_solver(preferred: str = "auto"):
     candidates = ("gurobi", "highs") if preferred == "auto" else (preferred,)
     for name in candidates:
@@ -144,6 +151,7 @@ def solve_dispatch(
     risk_reference: Dispatch | None = None,
     terminal_soc_mwh: float | None = None,
     interim_soc_bounds: tuple[int, float, float] | None = None,
+    cash_limit: PrefixCashLimit | None = None,
 ) -> Dispatch:
     prices = np.atleast_2d(np.asarray(scenarios, dtype=float))
     hours = np.asarray(hours, dtype=float)
@@ -167,17 +175,29 @@ def solve_dispatch(
             raise ValueError("Maximum discharge energy must be finite and nonnegative")
         model.discharge_budget = pyo.Constraint(expr=sum(model.discharge.values()) <= max_discharge_mwh)
     buy_cost, sell_cost = costs.marginal_import_eur_mwh, costs.marginal_export_eur_mwh
-    if risk_weight:
+    if cash_limit is not None:
+        cash_prices = np.asarray(cash_limit.prices_eur_mwh, dtype=float)
+        reference_cash = np.asarray(cash_limit.reference_eur, dtype=float)
+        if (cash_prices.ndim != 2 or not cash_prices.size or cash_prices.shape[1] >= len(hours)
+                or reference_cash.shape != cash_prices.shape[:1] or not np.isfinite(cash_prices).all()
+                or not np.isfinite(reference_cash).all() or not isfinite(cash_limit.max_shortfall_eur)
+                or cash_limit.max_shortfall_eur < 0):
+            raise ValueError("Cash limit needs finite scenarios and reference cash for a prefix of the horizon")
+    if risk_weight or cash_limit is not None:
+        minimum = prices.min(axis=0)
+        if cash_limit is not None:
+            prefix = cash_prices.shape[1]
+            minimum[:prefix] = np.minimum(minimum[:prefix], cash_prices.min(axis=0))
         round_trip = battery.charge_efficiency * battery.discharge_efficiency
-        cycle_cost = (1 - round_trip) * prices.min(axis=0) + buy_cost + round_trip * sell_cost
+        cycle_cost = (1 - round_trip) * minimum + buy_cost + round_trip * sell_cost
         # Removing simultaneous flows at fixed SOC improves every scenario when
         # this cost is strictly positive. Keep the binary at cheap enough prices.
         for t in np.flatnonzero(cycle_cost > 1e-8):
             model.charging[int(t)].domain = pyo.UnitInterval
 
     def profit(m, path):
-        return sum((path[t] - sell_cost) * m.discharge[t] - (path[t] + buy_cost) * m.charge[t]
-                   for t in m.period)
+        return sum((price - sell_cost) * m.discharge[t] - (price + buy_cost) * m.charge[t]
+                   for t, price in enumerate(path))
 
     mean_profit = profit(model, prices.mean(axis=0))
     objective = mean_profit
@@ -197,6 +217,18 @@ def solve_dispatch(
         )
         lower_tail = model.threshold - sum(model.shortfall.values()) / (tail_probability * len(prices))
         objective = (1 - risk_weight) * mean_profit + risk_weight * lower_tail
+    if cash_limit is not None:
+        model.cash_case = pyo.RangeSet(0, len(cash_prices) - 1)
+        model.cash_threshold = pyo.Var(domain=pyo.Reals)
+        model.cash_shortfall = pyo.Var(model.cash_case, domain=pyo.NonNegativeReals)
+        model.cash_tail = pyo.Constraint(
+            model.cash_case,
+            rule=lambda m, s: m.cash_shortfall[s] >= m.cash_threshold - profit(m, cash_prices[s]) + reference_cash[s],
+        )
+        model.cash_budget = pyo.Constraint(
+            expr=model.cash_threshold - sum(model.cash_shortfall.values()) / (tail_probability * len(cash_prices))
+            >= -cash_limit.max_shortfall_eur,
+        )
     model.objective = pyo.Objective(expr=objective, sense=pyo.maximize)
     load_solution(model, solver)
     return Dispatch(*(np.array([pyo.value(variable[t]) for t in model.period])

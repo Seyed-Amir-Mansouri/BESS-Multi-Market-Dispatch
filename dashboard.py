@@ -10,7 +10,9 @@ import streamlit as st
 
 from bess_optimizer.auction_stack import STACK_LABELS
 from bess_optimizer.continuous import CONTINUOUS
-from bess_optimizer.day_ahead_horizon import ALIGNED_CARRY, CARRY as TWO_DAY_PLAN, GUARDED_CARRY, RESET as DAILY_RESET
+from bess_optimizer.day_ahead_horizon import (
+    ALIGNED_CARRY, CARRY as TWO_DAY_PLAN, CASH_LIMITED_CARRY, GUARDED_CARRY, RESET as DAILY_RESET,
+)
 from bess_optimizer.day_ahead_study import BASELINE as DAY_AHEAD_CURRENT, REFERENCE as DAY_AHEAD_PERFECT
 from bess_optimizer.day_ahead_study import BLEND as DAY_AHEAD_SHAPE
 from bess_optimizer.gap_study import COORDINATED as COORDINATED_ORACLE, CURRENT as GAP_CURRENT, IDEAL as GAP_IDEAL
@@ -664,12 +666,17 @@ def day_ahead_horizon() -> None:
     if not reports:
         return
     st.subheader("Carrying battery charge overnight")
-    paths = sorted(reports, key=lambda path: reports[path]["last"], reverse=True)
-    selected = st.selectbox("Two-day planning period", paths,
-                            format_func=lambda path: f"{reports[path]['first']} to {reports[path]['last']}")
+    paths = sorted(reports, key=lambda path: (reports[path]["last"], "cash_guard" in reports[path]), reverse=True)
+
+    def label(path):
+        report = reports[path]
+        note = " · Cash limit" if "cash_guard" in report else ""
+        return f"{report['first']} to {report['last']}{note}"
+
+    selected = st.selectbox("Two-day planning period", paths, format_func=label)
     report = reports[selected]
     summary = report["summary"]
-    forecast_plans = [name for name in (GUARDED_CARRY, ALIGNED_CARRY, TWO_DAY_PLAN) if name in summary]
+    forecast_plans = [name for name in (CASH_LIMITED_CARRY, GUARDED_CARRY, ALIGNED_CARRY, TWO_DAY_PLAN) if name in summary]
     strategy = st.selectbox("Compare rolling policy", forecast_plans)
     reset, rolling, perfect = st.columns(3)
     reset.metric(DAILY_RESET, money(summary[DAILY_RESET]["profit_eur"]),
@@ -681,6 +688,9 @@ def day_ahead_horizon() -> None:
     target = report["starting_and_final_soc_mwh"]
     st.caption(f"Each strategy starts and finishes the period at {target:g} MWh. The rolling plans commit one day "
                f"at a time. The displayed plans use the same first-day forecast.")
+    if strategy == CASH_LIMITED_CARRY:
+        st.caption(f"The day-ahead optimizer limits the average cash shortfall across the worst 10% of forecast scenarios "
+                   f"to {money(report['cash_guard']['daily_budget_eur'])} versus the plan restoring the standard charge.")
     daily = pd.read_csv(selected.with_name("daily.csv"))
     display = daily.loc[daily["strategy"].isin((DAILY_RESET, strategy))]
     chart(px.line(display, x="date", y="closing_soc_mwh", color="strategy", markers=True),
@@ -693,19 +703,22 @@ def overnight_market_study() -> None:
     if not reports:
         return
     st.subheader("Overnight charge through intraday trading")
-    paths = sorted(reports, key=lambda path: reports[path]["test_end"], reverse=True)
+    paths = sorted(reports, key=lambda path: (reports[path]["test_end"], "cash_risk_budget_eur" in reports[path]), reverse=True)
 
     def label(path):
         report = reports[path]
         markets = "Auctions and continuous" if report["continuous"] else "Four auctions"
-        return f"{report['test_start']} to {report['test_end']} · {markets}"
+        note = " · Cash limit" if "cash_risk_budget_eur" in report else ""
+        return f"{report['test_start']} to {report['test_end']} · {markets}{note}"
 
     selected = st.selectbox("Overnight market replay", paths, format_func=label)
     report = reports[selected]
-    reset, carry = (report["summary"][name] for name in (DAILY_RESET, GUARDED_CARRY))
+    carry_policy = report.get("carry_policy", GUARDED_CARRY)
+    reset, carry = (report["summary"][name] for name in (DAILY_RESET, carry_policy))
     fixed, rolling, downside = st.columns(3)
     fixed.metric("Daily charge reset", money(reset["profit_eur"]))
-    rolling.metric("Carry within the charge buffer", money(carry["profit_eur"]), money(carry["gain_eur"]))
+    strategy_label = "Carry with cash limit" if carry_policy == CASH_LIMITED_CARRY else "Carry within the charge buffer"
+    rolling.metric(strategy_label, money(carry["profit_eur"]), money(carry["gain_eur"]))
     change = carry["worst_10pct_eur"] - reset["worst_10pct_eur"]
     marked = carry.get("worst_10pct_with_inventory_eur")
     help_text = (f"The carry policy averaged {money(marked)} on its worst 10% of days after valuing the change "
@@ -717,7 +730,7 @@ def overnight_market_study() -> None:
         st.caption(f"The {money(ceiling)} hindsight ceiling uses the same day-ahead schedule and overnight "
                    f"commitments, with realized intraday prices and modeled trade limits.{gap}")
     daily = pd.read_csv(selected.with_name("daily.csv")).pivot(index="date", columns="strategy", values="net_eur")
-    gain = (daily[GUARDED_CARRY] - daily[DAILY_RESET]).cumsum().rename("gain_eur").reset_index()
+    gain = (daily[carry_policy] - daily[DAILY_RESET]).cumsum().rename("gain_eur").reset_index()
     chart(px.line(gain, x="date", y="gain_eur", markers=True), y="Cumulative gain from carrying charge (€)", height=280)
     reserve_path = selected.with_name("overnight_reserve.json")
     if reserve_path.exists():

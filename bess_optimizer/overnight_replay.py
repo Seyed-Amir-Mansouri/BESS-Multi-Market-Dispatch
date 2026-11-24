@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 
 from .auction_stack import AUCTIONS, STACK_LABELS, fit_auction, replay_auction_day
-from .day_ahead_horizon import GUARDED_CARRY, RESET
+from .day_ahead_horizon import CASH_LIMITED_CARRY, GUARDED_CARRY, RESET
 from .day_ahead_study import SCENARIOS, summarize
 from .dispatch import Battery, TradingCosts, battery_for_delivery, make_solver
 from .five_market_benchmark import available_batches, solve_benchmark
@@ -21,16 +21,13 @@ from .market import continuous_gate
 from .omie import atomic_write
 from .rolling_continuous import RECENT, archive_days, read_tape, recovery_history, recovery_premiums, replay_day
 
-POLICIES = {RESET: "reset", GUARDED_CARRY: "carry"}
-
-
-def committed_days(source, settings, asset, settlement, solver):
+def committed_days(source, settings, asset, settlement, solver, policies):
     """Keep the planned endpoints known before trading, even when delivery comes later."""
     dates = pd.date_range(settings["first"], settings["last"])
-    selected = source.loc[source["strategy"].isin(POLICIES)].sort_values("delivery_utc")
+    selected = source.loc[source["strategy"].isin(policies)].sort_values("delivery_utc")
     blocks = {}
     fields = ["date", "delivery_utc", "duration_minutes", "price_eur_mwh", "imported_mwh", "exported_mwh", "opening_soc_mwh"]
-    for policy in POLICIES:
+    for policy in policies:
         opening = asset.initial_soc_mwh
         schedule = selected.loc[selected["strategy"].eq(policy)]
         if not pd.DatetimeIndex(schedule["date"].unique()).equals(dates):
@@ -53,9 +50,9 @@ def committed_days(source, settings, asset, settlement, solver):
     return dates, blocks
 
 
-def value_overnight_inventory(daily, schedule, asset, costs):
+def value_overnight_inventory(daily, schedule, asset, costs, *, carry_policy=GUARDED_CARRY):
     """Mark the charge carried away from the common starting level at a known forecast price."""
-    forecast = schedule.loc[schedule["strategy"].eq(GUARDED_CARRY)].groupby("date").agg(
+    forecast = schedule.loc[schedule["strategy"].eq(carry_policy)].groupby("date").agg(
         forward_median=("forward_price_eur_mwh", "median"),
         level_correction=("second_day_level_correction_eur_mwh", "first"),
     )
@@ -75,6 +72,10 @@ def value_overnight_inventory(daily, schedule, asset, costs):
 
 def replay_window(args, book):
     source = json.loads((args.horizon / "horizon_study.json").read_text(encoding="utf-8"))
+    carry_policy = CASH_LIMITED_CARRY if args.cash_guard else GUARDED_CARRY
+    if args.cash_guard and "cash_guard" not in source:
+        raise ValueError("Prepare a horizon with the cash limit before replaying that policy")
+    policies = {RESET: "reset", carry_policy: "carry"}
     asset, costs = Battery(**source["battery"]), TradingCosts(**source["costs"])
     assumptions = AuctionAssumptions(**source["auction_assumptions"])
     continuous = replace(assumptions, quote_buffer_eur_mwh=3.)
@@ -91,7 +92,7 @@ def replay_window(args, book):
     for frame in (schedule, auctions, esios):
         frame["delivery_utc"] = pd.to_datetime(frame["delivery_utc"], utc=True, format="mixed")
     settlement = esios.set_index("delivery_utc")[["imbalance_up", "imbalance_down"]]
-    dates, blocks = committed_days(schedule, source, asset, settlement, solver)
+    dates, blocks = committed_days(schedule, source, asset, settlement, solver, policies)
     folds = {k: source[k] for k in ("train_end", "calibration_end")}
     folds.update(test_start=source["first"], test_end=source["last"], scenarios=SCENARIOS)
     stages, scores = {}, {}
@@ -104,7 +105,7 @@ def replay_window(args, book):
         raise ValueError("Continuous prints must be archived for every delivery day in the comparison")
     history = recovery_history(settlement, auctions) if book is not None else None
     daily, orders = [], []
-    replayed = {policy: [] for policy in POLICIES}
+    replayed = {policy: [] for policy in policies}
     for day in dates:
         reference = blocks[day, RESET][0]
         timeline = pd.DatetimeIndex(reference["delivery_utc"])
@@ -113,7 +114,7 @@ def replay_window(args, book):
         if book is not None:
             tape, _ = read_tape(book, names[day], timeline, prior_session=names.get(day - pd.Timedelta(days=1)))
             premiums = recovery_premiums(history, day)
-        for policy in POLICIES:
+        for policy in policies:
             rows, battery = blocks[day, policy]
             stack = list(replay_auction_day(rows, stages, day, battery, costs, assumptions, solver, risk, tolerance,
                                             recovery_start=recovery))
@@ -149,7 +150,7 @@ def replay_window(args, book):
             daily.append(row)
         print(f"Replayed both charge policies through {day:%Y-%m-%d}", flush=True)
 
-    results = value_overnight_inventory(pd.DataFrame(daily), schedule, asset, costs)
+    results = value_overnight_inventory(pd.DataFrame(daily), schedule, asset, costs, carry_policy=carry_policy)
     summary = summarize(results.assign(window="evaluation"), control=RESET)["evaluation"]
     valued = summarize(results.assign(window="evaluation", net_eur=results["net_with_inventory_eur"]),
                        control=RESET)["evaluation"]
@@ -161,7 +162,9 @@ def replay_window(args, book):
                                    hindsight_upper_eur=float(rows["hindsight_upper_eur"].sum()))
     report = {**folds, "days": len(dates), "continuous": book is not None, "solver": solver[0], "summary": summary,
               "hindsight_seconds": args.hindsight_seconds, "recovery_window": "after last continuous close",
-              "starting_and_final_soc_mwh": asset.initial_soc_mwh}
+              "starting_and_final_soc_mwh": asset.initial_soc_mwh, "carry_policy": carry_policy}
+    if args.cash_guard:
+        report["cash_risk_budget_eur"] = source["cash_guard"]["daily_budget_eur"]
     continuous_settings = None
     if args.archive is not None:
         with args.archive.open("rb") as handle:
@@ -171,7 +174,7 @@ def replay_window(args, book):
                                                                if day - pd.Timedelta(days=1) not in names],
                                "volume_share": continuous.opposing_volume_share, "fee_eur_mwh": continuous.fee_eur_mwh,
                                "quote_buffer_eur_mwh": continuous.quote_buffer_eur_mwh, "slippage_eur_mwh": slippage}
-    for policy, folder in POLICIES.items():
+    for policy, folder in policies.items():
         out = args.output / folder
         settings = {**folds, "market": "Energy replay with overnight commitments", "solver": solver[0],
                     "forecast_mode": "Confirmed-history auction spreads", "forecast_scores": scores,
@@ -198,6 +201,7 @@ def main():
     for key, path in paths.items():
         parser.add_argument(f"--{key}", type=Path, default=Path(path))
     parser.add_argument("--archive", type=Path, help="Replay continuous intraday with an OMIE trade archive")
+    parser.add_argument("--cash-guard", action="store_true", help="Replay the horizon's cash-limited carry candidate")
     parser.add_argument("--solver", choices=("auto", "highs", "gurobi"), default="auto")
     parser.add_argument("--hindsight-seconds", type=float, default=0., help="Solver budget per conditional hindsight benchmark")
     args = parser.parse_args()
