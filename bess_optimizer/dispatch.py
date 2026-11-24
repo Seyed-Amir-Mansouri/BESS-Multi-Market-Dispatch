@@ -107,7 +107,7 @@ def make_solver(preferred: str = "auto"):
     raise RuntimeError(f"No usable MILP solver among {', '.join(candidates)}")
 
 
-def battery_model(hours, battery):
+def battery_model(hours, battery, *, opening_soc=None, fix_terminal=True):
     model = pyo.ConcreteModel()
     model.period = pyo.RangeSet(0, len(hours) - 1)
     model.charge = pyo.Var(model.period, domain=pyo.NonNegativeReals)
@@ -121,12 +121,15 @@ def battery_model(hours, battery):
         model.period, rule=lambda m, t: m.discharge[t] <= battery.export_mw * hours[t] * (1 - m.charging[t])
     )
 
+    start = battery.initial_soc_mwh if opening_soc is None else opening_soc
+
     def inventory(m, t):
-        previous = battery.initial_soc_mwh if t == 0 else m.soc[t - 1]
+        previous = start if t == 0 else m.soc[t - 1]
         return m.soc[t] == previous + battery.charge_efficiency * m.charge[t] - m.discharge[t] / battery.discharge_efficiency
 
     model.inventory = pyo.Constraint(model.period, rule=inventory)
-    model.soc[len(hours) - 1].fix(battery.target_soc_mwh)
+    if fix_terminal:
+        model.soc[len(hours) - 1].fix(battery.target_soc_mwh)
     return model
 
 

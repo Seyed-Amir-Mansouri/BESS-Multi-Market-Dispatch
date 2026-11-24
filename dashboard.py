@@ -729,6 +729,22 @@ def overnight_market_study() -> None:
         gap = f" The replay finished {1 - carry['profit_eur'] / ceiling:.1%} below that ceiling." if ceiling > 0 else ""
         st.caption(f"The {money(ceiling)} hindsight ceiling uses the same day-ahead schedule and overnight "
                    f"commitments, with realized intraday prices and modeled trade limits.{gap}")
+    linked_reports = [json.loads(path.read_text(encoding="utf-8"))
+                      for path in (ROOT / "runs").glob("*/overnight_hindsight.json")]
+    matched = [item for item in linked_reports if item["replay"] == selected.parent.name
+               and abs(item["strategy_eur"] - carry["profit_eur"]) < .02]
+    if matched:
+        linked = min(matched, key=lambda item: (item["hindsight_upper_eur"] - item["hindsight_feasible_eur"]))
+        if linked["gap_fraction_range"] is not None:
+            low, high = linked["gap_fraction_range"]
+            st.metric("Gap to hindsight with overnight trading", f"{low:.1%}–{high:.1%}")
+        low_soc, high_soc = linked["overnight_soc_bounds_mwh"]
+        st.caption(f"Hindsight can change day-ahead trades and carry {low_soc:g}–{high_soc:g} MWh overnight. "
+                   f"Each plan starts at {linked['begin_soc_mwh']:g} MWh and ends at {linked['end_soc_mwh']:g} MWh. "
+                   f"The best linked hindsight plan earned {money(linked['hindsight_feasible_eur'])}. "
+                   f"The solver's upper bound was {money(linked['hindsight_upper_eur'])}.")
+        if linked["fractional_lots"]:
+            st.caption("This hindsight comparison allows trade fractions below the market lot size.")
     daily = pd.read_csv(selected.with_name("daily.csv")).pivot(index="date", columns="strategy", values="net_eur")
     gain = (daily[carry_policy] - daily[DAILY_RESET]).cumsum().rename("gain_eur").reset_index()
     chart(px.line(gain, x="date", y="gain_eur", markers=True), y="Cumulative gain from carrying charge (€)", height=280)

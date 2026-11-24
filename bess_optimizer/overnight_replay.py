@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 
 from .auction_stack import AUCTIONS, STACK_LABELS, fit_auction, replay_auction_day
-from .day_ahead_horizon import CASH_LIMITED_CARRY, GUARDED_CARRY, RESET
+from .day_ahead_horizon import CASH_LIMITED_CARRY, GUARDED_CARRY, OVERNIGHT_MARGIN_FRACTION, RESET
 from .day_ahead_study import SCENARIOS, summarize
 from .dispatch import Battery, TradingCosts, battery_for_delivery, make_solver
 from .five_market_benchmark import available_batches, solve_benchmark
@@ -88,7 +88,12 @@ def replay_window(args, book):
         hindsight[1].options["TimeLimit" if solver[0] == "gurobi" else "time_limit"] = args.hindsight_seconds
 
     schedule = pd.read_csv(args.horizon / "dispatch.csv", parse_dates=["date"])
-    auctions, esios, gas = (pd.read_csv(path) for path in (args.auctions, args.esios, args.gas))
+    inputs = {name: getattr(args, name) for name in ("auctions", "esios", "gas")}
+    hashes = {}
+    for name, path in inputs.items():
+        with path.open("rb") as handle:
+            hashes[name] = hashlib.file_digest(handle, "sha256").hexdigest()
+    auctions, esios, gas = (pd.read_csv(path) for path in inputs.values())
     for frame in (schedule, auctions, esios):
         frame["delivery_utc"] = pd.to_datetime(frame["delivery_utc"], utc=True, format="mixed")
     settlement = esios.set_index("delivery_utc")[["imbalance_up", "imbalance_down"]]
@@ -162,7 +167,8 @@ def replay_window(args, book):
                                    hindsight_upper_eur=float(rows["hindsight_upper_eur"].sum()))
     report = {**folds, "days": len(dates), "continuous": book is not None, "solver": solver[0], "summary": summary,
               "hindsight_seconds": args.hindsight_seconds, "recovery_window": "after last continuous close",
-              "starting_and_final_soc_mwh": asset.initial_soc_mwh, "carry_policy": carry_policy}
+              "starting_and_final_soc_mwh": asset.initial_soc_mwh, "carry_policy": carry_policy,
+              "overnight_margin_fraction": source.get("overnight_margin_fraction", OVERNIGHT_MARGIN_FRACTION)}
     if args.cash_guard:
         report["cash_risk_budget_eur"] = source["cash_guard"]["daily_budget_eur"]
     continuous_settings = None
@@ -178,7 +184,7 @@ def replay_window(args, book):
         out = args.output / folder
         settings = {**folds, "market": "Energy replay with overnight commitments", "solver": solver[0],
                     "forecast_mode": "Confirmed-history auction spreads", "forecast_scores": scores,
-                    "battery": source["battery"], "costs": source["costs"],
+                     "battery": source["battery"], "costs": source["costs"], "market_input_sha256": hashes,
                     "auction_stack": {"assumptions": source["auction_assumptions"], "risk_weight": risk,
                                       "max_terminal_error_mwh": tolerance, "strategies": [*reversed(STACK_LABELS), BASELINE]}}
         if continuous_settings is not None:

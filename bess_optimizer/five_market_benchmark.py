@@ -161,12 +161,26 @@ def reserve_meter(model, t, scheduled, reserve, battery):
     block.balance.add(sum(block.discharge.values()) == model.discharge[t])
 
 
-def solve_benchmark(prices, up, down, batches, recovery_start, tolerance, battery, costs, import_fee, solver,
-                    *, fixed_day_ahead=None, fractional_lots=False, fixed_reserve=None):
-    """Bound hindsight profit under realized position limits and one-way SOC repair."""
+def build_benchmark(prices, up, down, batches, recovery_start, tolerance, battery, costs, import_fee, solver,
+                    *, fixed_day_ahead=None, fractional_lots=False, fixed_reserve=None,
+                    opening_bounds=None, closing_bounds=None):
+    """Build one day of realized trading and expose its charge endpoints for linking."""
+    if (opening_bounds is not None or closing_bounds is not None) and (fixed_day_ahead is not None or fixed_reserve is not None):
+        raise ValueError("Variable charge endpoints require a free day-ahead schedule")
     periods = len(prices)
     hours = np.full(periods, 0.25)
-    model = battery_model(hours, battery)
+    model = pyo.ConcreteModel()
+    if opening_bounds is not None:
+        model.opening_soc = pyo.Var(bounds=opening_bounds)
+        opening = model.opening_soc
+    else:
+        opening = battery.initial_soc_mwh
+    model.transfer_attributes_from(battery_model(hours, battery, opening_soc=opening, fix_terminal=closing_bounds is None))
+    if closing_bounds is not None:
+        model.soc[periods - 1].bounds = closing_bounds
+        target = model.soc[periods - 1]
+    else:
+        target = battery.target_soc_mwh
     max_buy, max_sell = battery.import_mw / 4, battery.export_mw / 4
     if fixed_reserve is not None:
         if fixed_day_ahead is not None or fixed_reserve.award_mw[recovery_start:].any():
@@ -178,7 +192,10 @@ def solve_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
         da_profit = fixed_reserve.trading_eur + fixed_reserve.capacity_eur + (signed_cash[:, 0] - signed_cash[:, 1]).sum()
     elif fixed_day_ahead is None:
         model.da = pyo.Block(concrete=True)
-        model.da.transfer_attributes_from(battery_model(hours, battery))
+        model.da.transfer_attributes_from(battery_model(hours, battery, opening_soc=opening,
+                                                        fix_terminal=closing_bounds is None))
+        if closing_bounds is not None:
+            model.da.closing_soc = pyo.Constraint(expr=model.da.soc[periods - 1] == target)
         imports = list(model.da.charge.values())
         exports = list(model.da.discharge.values())
         inventory = list(model.da.soc.values())
@@ -255,21 +272,21 @@ def solve_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
         affected = range(first, periods)
         block.soc = pyo.Var(affected, bounds=(0, battery.usable_mwh))
         block.inventory = pyo.ConstraintList()
-        previous_soc = inventory[first - 1] if first else battery.initial_soc_mwh
+        previous_soc = inventory[first - 1] if first else opening
         for t in affected:
             delta = battery.charge_efficiency * imports[t] - exports[t] / battery.discharge_efficiency
             block.inventory.add(block.soc[t] == previous_soc + delta)
             previous_soc = block.soc[t]
             inventory[t] = previous_soc
         end = block.soc[periods - 1]
-        target = battery.target_soc_mwh
-        end.setlb(max(0, target - tolerance))
-        end.setub(min(battery.usable_mwh, target + tolerance))
+        block.end_margin = pyo.ConstraintList()
+        block.end_margin.add(end >= target - tolerance)
+        block.end_margin.add(end <= target + tolerance)
         if recovery_start > first:
             remaining = hours[recovery_start:].sum()
             checkpoint = block.soc[recovery_start - 1]
-            checkpoint.setlb(max(checkpoint.lb, target - remaining * battery.import_mw * battery.charge_efficiency))
-            checkpoint.setub(min(checkpoint.ub, target + remaining * battery.export_mw / battery.discharge_efficiency))
+            block.end_margin.add(checkpoint >= target - remaining * battery.import_mw * battery.charge_efficiency)
+            block.end_margin.add(checkpoint <= target + remaining * battery.export_mw / battery.discharge_efficiency)
 
     # Always close physical delivery at the target SOC. Only the final recovery window
     # may differ from the market position, and corrections can move in one direction.
@@ -296,7 +313,11 @@ def solve_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
     net = da_profit + trading_profit + sum(up[t] * model.over[t] - down[t] * model.under[t] for t in late)
     net -= sum(import_fee * imports[t] + costs.marginal_import_eur_mwh * model.charge[t]
                + costs.marginal_export_eur_mwh * model.discharge[t] for t in model.period)
-    model.objective = pyo.Objective(expr=net, sense=pyo.maximize)
+    model.net_eur = pyo.Expression(expr=net)
+    return model
+
+
+def solve_benchmark_model(model, solver):
     name, backend = solver
     result = backend.solve(model, load_solutions=False)
     termination = result.solver.termination_condition
@@ -308,8 +329,17 @@ def solve_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
     if not len(result.solution):
         return BenchmarkSolution(None, float(bound))
     model.solutions.load_from(result)
-    feasible = float(pyo.value(net))
+    feasible = float(pyo.value(model.objective))
     return BenchmarkSolution(feasible, max(float(bound), feasible))
+
+
+def solve_benchmark(prices, up, down, batches, recovery_start, tolerance, battery, costs, import_fee, solver,
+                    *, fixed_day_ahead=None, fractional_lots=False, fixed_reserve=None):
+    """Bound hindsight profit under realized position limits and one-way SOC repair."""
+    model = build_benchmark(prices, up, down, batches, recovery_start, tolerance, battery, costs, import_fee, solver,
+                            fixed_day_ahead=fixed_day_ahead, fractional_lots=fractional_lots, fixed_reserve=fixed_reserve)
+    model.objective = pyo.Objective(expr=model.net_eur, sense=pyo.maximize)
+    return solve_benchmark_model(model, solver)
 
 
 def run(args):

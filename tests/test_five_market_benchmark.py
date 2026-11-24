@@ -8,6 +8,7 @@ from pyomo.opt import SolverResults, TerminationCondition
 from bess_optimizer.dispatch import Battery, TradingCosts, make_solver
 from bess_optimizer.five_market_benchmark import FixedReserve, Opportunity, TradingBatch, auction_opportunities, solve_benchmark
 from bess_optimizer.ida1 import AuctionAssumptions
+from bess_optimizer.overnight_hindsight import DeliveryDay, compare
 
 
 class FiveMarketBenchmarkTest(unittest.TestCase):
@@ -76,3 +77,17 @@ class FiveMarketBenchmarkTest(unittest.TestCase):
                                  0, self.solver, fixed_reserve=reserve)
         self.assertAlmostEqual(result.feasible_eur, 50 + 10 + 75 - .28125 * 40)
         self.assertAlmostEqual(result.upper_eur, result.feasible_eur)
+
+    def test_overnight_benchmark_buys_on_one_day_and_sells_on_the_next(self):
+        dates = pd.date_range("2026-08-01", periods=2)
+        imbalance = np.zeros(2)
+        days = [DeliveryDay(date, np.full(2, price), imbalance, imbalance, (), 2, 2., 2., 0.)
+                for date, price in zip(dates, (10., 100.), strict=True)]
+        battery = Battery(4, 4, 4, 2, 1, 1)
+        shared = ((1., 3.), battery, TradingCosts(wear_eur_mwh_discharged=0), 0., 0., self.solver)
+        linked = compare(days, 2, *shared)
+        partitioned = compare(days, 1, *shared)
+        self.assertAlmostEqual(linked["hindsight_feasible_eur"].sum(), 90.)
+        self.assertAlmostEqual(linked["priced_upper_eur"].sum(), 90.)
+        self.assertAlmostEqual(partitioned["hindsight_feasible_eur"].sum(), 0.)
+        self.assertAlmostEqual(partitioned["priced_upper_eur"].sum(), 90.)
