@@ -185,7 +185,7 @@ def run(args):
                 surplus_eur_soc=(horizon.late_price + sell + costs.marginal_export_eur_mwh) * battery.discharge_efficiency,
             )
             dispatch = scheduled_dispatch(plan.schedule_mwh, hours, battery, solver)
-            if not np.isclose(dispatch.soc_mwh[-1], battery.initial_soc_mwh, rtol=0, atol=1e-6):
+            if not np.isclose(dispatch.soc_mwh[-1], battery.target_soc_mwh, rtol=0, atol=1e-6):
                 raise ValueError(f"{day:%Y-%m-%d}: the day-ahead plan must restore starting charge")
             schedules.append(rows[["delivery_utc"]].assign(date=day, status=plan.status,
                              day_ahead_control_mwh=control.exported_mwh - control.imported_mwh,
@@ -203,7 +203,7 @@ def run(args):
                                            inventory_tolerance=tolerance, prospective_volume_mwh=volume,
                                            price_margin_eur_mwh=margin)
             dispatch = scheduled_dispatch(planned, np.full(len(timeline), 0.25), battery, solver)
-            if not np.isclose(dispatch.soc_mwh[-1], battery.initial_soc_mwh, rtol=0, atol=1e-6):
+            if not np.isclose(dispatch.soc_mwh[-1], battery.target_soc_mwh, rtol=0, atol=1e-6):
                 raise ValueError(f"{day:%Y-%m-%d}: day-ahead plan does not restore starting charge")
             rows = rows.assign(imported_mwh=dispatch.imported_mwh, exported_mwh=dispatch.exported_mwh)
         order_policy = None

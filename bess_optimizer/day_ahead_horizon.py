@@ -46,6 +46,8 @@ def forward_forecast(inputs, settings, timeline):
 
 def simulate(data, battery, costs, solver):
     """Commit one day's schedule, carrying its charge into the next solve."""
+    if battery.target_soc_mwh != battery.initial_soc_mwh:
+        raise ValueError("The comparison needs equal charge at the start and end of the full evaluation")
     actual = data["price_eur_mwh"].to_numpy()
     duration = data["duration_minutes"].to_numpy() / 60
     current_prices = data["forecast_eur_mwh"].to_numpy()
@@ -125,7 +127,9 @@ def run(args):
     forward = data.loc[data["date"].ne(args.start)]
     mae = float((forward["forward_price_eur_mwh"] - forward["price_eur_mwh"]).abs().mean())
     report = {"first": args.start, "last": args.end, "days": len(dates), "solver": solver[0],
+              "train_end": settings["train_end"], "calibration_end": settings["calibration_end"],
               "starting_and_final_soc_mwh": battery.initial_soc_mwh, "battery": settings["battery"], "costs": settings["costs"],
+              "auction_assumptions": settings["auction_assumptions"],
               "final_import_fee_eur_mwh": fee, "forward_mae_eur_mwh": mae, "forward_training": training,
               "forward_features": FORWARD_FEATURES, "overnight_margin_fraction": OVERNIGHT_MARGIN_FRACTION,
               "summary": results}

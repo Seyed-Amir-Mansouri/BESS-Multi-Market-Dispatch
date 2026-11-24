@@ -94,7 +94,7 @@ def economic_correction(position, hours, battery, economics, reserve, recovery_s
     lower, upper, loss, gain = reserve.protection(position, hours, battery)
     minimum, maximum = reserve.inventory_limits(hours, battery, loss, gain, recovery_start, tolerance)
     soc = battery.initial_soc_mwh + np.cumsum(charge_change(position, battery))
-    error = battery.initial_soc_mwh - soc[-1]
+    error = battery.target_soc_mwh - soc[-1]
     direction = -1 if error >= 0. else 1
     cap, fill_paths, limit, room = ((economics.buy_cap, economics.buy_paths, economics.buy_limit, position - lower)
                                     if direction < 0 else (economics.sell_cap, economics.sell_paths, economics.sell_limit, upper - position))

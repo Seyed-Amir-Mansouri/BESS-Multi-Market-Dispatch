@@ -185,8 +185,8 @@ def solve_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
         low, high = np.full(periods, -max_buy), np.full(periods, max_sell)
     else:
         checked = scheduled_dispatch(fixed_day_ahead, hours, battery, solver)
-        if not np.isclose(checked.soc_mwh[-1], battery.initial_soc_mwh, atol=1e-6, rtol=0):
-            raise ValueError("The fixed day-ahead schedule must restore charge")
+        if not np.isclose(checked.soc_mwh[-1], battery.target_soc_mwh, atol=1e-6, rtol=0):
+            raise ValueError("The fixed day-ahead schedule must reach its closing charge target")
         imports = list(checked.imported_mwh)
         exports = list(checked.exported_mwh)
         inventory = list(checked.soc_mwh)
@@ -262,13 +262,14 @@ def solve_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
             previous_soc = block.soc[t]
             inventory[t] = previous_soc
         end = block.soc[periods - 1]
-        end.setlb(max(0, battery.initial_soc_mwh - tolerance))
-        end.setub(min(battery.usable_mwh, battery.initial_soc_mwh + tolerance))
+        target = battery.target_soc_mwh
+        end.setlb(max(0, target - tolerance))
+        end.setub(min(battery.usable_mwh, target + tolerance))
         if recovery_start > first:
             remaining = hours[recovery_start:].sum()
             checkpoint = block.soc[recovery_start - 1]
-            checkpoint.setlb(max(checkpoint.lb, battery.initial_soc_mwh - remaining * battery.import_mw * battery.charge_efficiency))
-            checkpoint.setub(min(checkpoint.ub, battery.initial_soc_mwh + remaining * battery.export_mw / battery.discharge_efficiency))
+            checkpoint.setlb(max(checkpoint.lb, target - remaining * battery.import_mw * battery.charge_efficiency))
+            checkpoint.setub(min(checkpoint.ub, target + remaining * battery.export_mw / battery.discharge_efficiency))
 
     # Always close physical delivery at the target SOC. Only the final recovery window
     # may differ from the market position, and corrections can move in one direction.

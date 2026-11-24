@@ -86,7 +86,8 @@ def activation_dispatch(schedule, awards, fractions, battery, recovery_start, *,
     imported, exported, end_soc = np.zeros((3, count))
     delivered = np.zeros_like(awards, dtype=float)
     requested = awards * fractions * QUARTER_HOURS
-    target = soc = lowest = highest = battery.initial_soc_mwh
+    target = battery.target_soc_mwh
+    soc = lowest = highest = battery.initial_soc_mwh
     for period, scheduled in enumerate(schedule):
         baseline = scheduled / QUARTER_HOURS
         if period >= recovery_start:
@@ -191,7 +192,7 @@ def activation_ledger(rows, awards, profile, battery, costs, recovery_start, *, 
     wear = exported * costs.wear_eur_mwh_discharged
     shortfall = requested - delivered
     pre_recovery_deviation = float(np.abs(settled["deviation_mwh"][:recovery_start]).sum())
-    terminal_error = float(soc[-1] - battery.initial_soc_mwh)
+    terminal_error = float(soc[-1] - battery.target_soc_mwh)
     summary = {"requested_mwh": float(requested.sum()), "missed_mwh": float(shortfall.sum()),
                "pre_recovery_deviation_mwh": pre_recovery_deviation, "terminal_error_mwh": terminal_error,
                "minimum_soc_mwh": lowest, "maximum_soc_mwh": highest,

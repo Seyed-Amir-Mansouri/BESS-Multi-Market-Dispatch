@@ -290,8 +290,8 @@ def solve_auction_plan(da_prices, coefficients, battery, costs, assumptions, sol
             if step:
                 end = block.soc[len(da_prices) - 1]
                 end.unfix()
-                end.setlb(max(0, battery.initial_soc_mwh - inventory_tolerance))
-                end.setub(min(battery.usable_mwh, battery.initial_soc_mwh + inventory_tolerance))
+                end.setlb(max(0, battery.target_soc_mwh - inventory_tolerance))
+                end.setub(min(battery.usable_mwh, battery.target_soc_mwh + inventory_tolerance))
             block.position = pyo.Constraint(block.period, rule=lambda b, t: b.discharge[t] - b.charge[t] ==
                                             da_net[t] + sum(model.sell[k, t] - model.buy[k, t] for k in range(step)))
 
@@ -342,7 +342,7 @@ def replay_auction_day(rows, stages, day, battery, costs, assumptions, solver, r
     yield rows.assign(**settle(rows, da, schedule, cash, battery, costs, assumptions, solver, 0), strategy=BASELINE)
     for market, label in zip(AUCTIONS, STACK_LABELS, strict=True):
         protected = reserve if market != Market.IDA1 else None
-        recovery = max(recovery_start, protected.recovery_start if protected is not None else 0) if market != Market.IDA1 else 0
+        recovery = max(recovery_start, protected.recovery_start if protected is not None else 0)
         stage = stages[market][day]
         if market == Market.IDA1 and ida1_snapshot is not None:
             fills, trade, new_entries, issue = recorded_ida1(timeline, da, ida1_snapshot)

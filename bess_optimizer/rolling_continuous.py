@@ -15,7 +15,7 @@ import pandas as pd
 from .auction_history import confirmed_issues
 from .auction_stack import AUCTIONS, STACK_LABELS, bid_at_gate, fit_auction, recorded_ida1, settle
 from .continuous import SPAIN, execute_order
-from .dispatch import Battery, TradingCosts, make_solver
+from .dispatch import Battery, TradingCosts, battery_for_delivery, make_solver
 from .forecast import QUANTILES
 from .ida1 import AuctionAssumptions, BASELINE, estimate_bid_economics, make_bids, scheduled_dispatch
 from .market import MADRID, Market, continuous_gate
@@ -288,7 +288,7 @@ def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, c
 def run(args):
     metadata = json.loads((args.baseline / "run.json").read_text(encoding="utf-8"))
     source = metadata["auction_stack"]
-    battery, costs = Battery(**metadata["battery"]), TradingCosts(**metadata["costs"])
+    asset, costs = Battery(**metadata["battery"]), TradingCosts(**metadata["costs"])
     assumptions = AuctionAssumptions(**source["assumptions"])
     continuous_assumptions = replace(assumptions, fee_eur_mwh=args.fee, opposing_volume_share=args.share,
                                      quote_buffer_eur_mwh=args.limit_buffer)
@@ -317,6 +317,7 @@ def run(args):
         stages = {market: fit_auction(auctions, esios, gas, market, settlement, settings)[0] for market in AUCTIONS}
         history = recovery_history(settlement, auctions)
         for day, rows in baseline.loc[baseline["date"].isin(matched)].groupby("date"):
+            battery = battery_for_delivery(asset, rows)
             rows = rows.drop(columns=settlement.columns, errors="ignore").join(
                 settlement, on="delivery_utc", validate="one_to_one",
             ).reset_index(drop=True)

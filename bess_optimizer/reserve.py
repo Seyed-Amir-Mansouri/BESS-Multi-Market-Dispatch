@@ -11,7 +11,7 @@ import pyomo.environ as pyo
 
 from .auction_history import confirmed_issues, gate_times, report_times
 from .auction_stack import STACK_LABELS
-from .dispatch import Battery, load_solution, make_solver
+from .dispatch import DELIVERY_SOC_COLUMNS, Battery, battery_for_delivery, load_solution, make_solver
 from .market import MADRID, Market
 from .omie import atomic_write
 from .reserve_commitment import charge_change
@@ -24,7 +24,8 @@ PRICE_FIELDS = ("afrr_reserve_up_price_q50", "afrr_reserve_down_price_q50")
 def stress_margins(schedule, up, down, battery, periods, terminal_margin):
     """Recalculate the smallest physical and terminal margins over every possible burst."""
     low, high = battery.initial_soc_mwh, battery.initial_soc_mwh
-    low_end, high_end = low, high
+    target = battery.target_soc_mwh
+    low_end, high_end = target, target
     for first in range(len(schedule)):
         stop = min(first + periods, len(schedule))
         for direction, reserve in ((1, up), (-1, down)):
@@ -36,7 +37,7 @@ def stress_margins(schedule, up, down, battery, periods, terminal_margin):
             low, high = min(low, soc.min()), max(high, soc.max())
             low_end, high_end = min(low_end, soc[-1]), max(high_end, soc[-1])
     physical = min(low, battery.usable_mwh - high)
-    terminal = terminal_margin - max(battery.initial_soc_mwh - low_end, high_end - battery.initial_soc_mwh)
+    terminal = terminal_margin - max(target - low_end, high_end - target)
     return float(physical), float(terminal)
 
 
@@ -53,9 +54,10 @@ def reserve_plan(schedule, price, battery, periods, terminal_margin, solver, *, 
     power = schedule / QUARTER_HOURS
     baseline = charge_change(schedule, battery)
     soc = battery.initial_soc_mwh + np.cumsum(baseline)
+    target = battery.target_soc_mwh
     if ((power < -battery.import_mw - 1e-6).any() or (power > battery.export_mw + 1e-6).any()
             or soc.min() < -1e-6 or soc.max() > battery.usable_mwh + 1e-6
-            or abs(soc[-1] - battery.initial_soc_mwh) > terminal_margin + 1e-6):
+            or abs(soc[-1] - target) > terminal_margin + 1e-6):
         raise ValueError("The energy schedule must satisfy power, inventory and terminal limits before reserving capacity")
     qualified = (battery.export_mw, battery.import_mw) if qualified_mw is None else qualified_mw
     if len(qualified) != 2 or not np.isfinite(qualified).all() or min(qualified) < 0:
@@ -98,13 +100,13 @@ def reserve_plan(schedule, price, battery, periods, terminal_margin, solver, *, 
     # The SOC shift persists after the burst. Check the tightest inventory margin through the rest of the day.
     lower = np.clip(soc, 0, None)
     upper = np.clip(battery.usable_mwh - soc, 0, None)
-    lower[-1] = max(0, min(lower[-1], soc[-1] - battery.initial_soc_mwh + terminal_margin))
-    upper[-1] = max(0, min(upper[-1], battery.initial_soc_mwh + terminal_margin - soc[-1]))
+    lower[-1] = max(0, min(lower[-1], soc[-1] - target + terminal_margin))
+    upper[-1] = max(0, min(upper[-1], target + terminal_margin - soc[-1]))
     if recovery_periods:
         t = len(schedule) - recovery_periods - 1
         remaining = recovery_periods * QUARTER_HOURS
-        recoverable_low = soc[t] - battery.initial_soc_mwh + remaining * battery.import_mw * charge
-        recoverable_high = battery.initial_soc_mwh - soc[t] + remaining * battery.export_mw * discharge
+        recoverable_low = soc[t] - target + remaining * battery.import_mw * charge
+        recoverable_high = target - soc[t] + remaining * battery.export_mw * discharge
         if min(recoverable_low, recoverable_high) < -1e-6:
             raise ValueError("The energy position requires a longer final charge recovery window")
         lower[t] = min(lower[t], max(0, recoverable_low))
@@ -133,9 +135,9 @@ def run(args):
     forecast = json.loads((args.forecast / "screen.json").read_text(encoding="utf-8"))
     if not forecast["train_end"] < forecast["calibration_end"] < metadata["test_start"]:
         raise ValueError("The reserve replay must start after the forecast's training and calibration periods")
-    battery = Battery(**metadata["battery"])
-    qualified = (battery.export_mw if args.max_up_mw is None else args.max_up_mw,
-                 battery.import_mw if args.max_down_mw is None else args.max_down_mw)
+    asset = Battery(**metadata["battery"])
+    qualified = (asset.export_mw if args.max_up_mw is None else args.max_up_mw,
+                 asset.import_mw if args.max_down_mw is None else args.max_down_mw)
     auction = pd.read_csv(args.auctions, usecols=["market", "delivery_utc", "volume_report_issued_at", "status"])
     da = auction.loc[auction["market"].eq(Market.DAY_AHEAD)].copy()
     da["delivery_utc"] = report_times(da["delivery_utc"])
@@ -153,6 +155,7 @@ def run(args):
     solver = make_solver(args.solver)
     entries, capacity, skipped = [], [], []
     for day, rows in dispatch.groupby("date", sort=True):
+        battery = battery_for_delivery(asset, rows)
         if (not rows["duration_minutes"].eq(15).all()
                 or not pd.DatetimeIndex(rows["delivery_utc"]).equals(pd.DatetimeIndex(Market.DAY_AHEAD.periods(day.date())))):
             raise ValueError(f"{day:%Y-%m-%d}: the energy schedule must cover the full delivery day")
@@ -168,16 +171,17 @@ def run(args):
             skipped.append({"date": day.date().isoformat(), "reason": "Missing reserve price forecast"})
             continue
         schedule = rows["scheduled_mwh"].to_numpy()
-        if abs(charge_change(schedule, battery).sum()) > args.terminal_margin + 1e-6:
+        terminal = battery.initial_soc_mwh + charge_change(schedule, battery).sum()
+        if abs(terminal - battery.target_soc_mwh) > args.terminal_margin + 1e-6:
             skipped.append({"date": day.date().isoformat(), "reason": "Energy schedule already uses more than the terminal charge margin"})
             continue
         last_issue = pd.concat([rows["da_available_at"], ida_published.loc[ida_submitted]]).max()
+        evidence = rows[["date", "delivery_utc", "scheduled_mwh", *(c for c in DELIVERY_SOC_COLUMNS if c in rows)]]
         for minutes in RESERVE_DURATIONS:
             up, down, (physical, terminal) = reserve_plan(schedule, price, battery, minutes // 15,
                                                           args.terminal_margin, solver, allow_mode_switch=args.allow_mode_switch,
                                                           qualified_mw=qualified, recovery_periods=args.recovery_quarters)
-            entries.append(rows[["date", "delivery_utc", "scheduled_mwh"]].assign(duration_minutes=minutes,
-                                                                                 reserve_up_mw=up, reserve_down_mw=down))
+            entries.append(evidence.assign(duration_minutes=minutes, reserve_up_mw=up, reserve_down_mw=down))
             capacity.append({"date": day.date().isoformat(), "duration_minutes": minutes, "min_soc_margin_mwh": physical,
                              "min_terminal_margin_mwh": terminal, "decision_cutoff_utc": pd.Timestamp(cutoff).tz_convert("UTC"),
                              "last_position_issue_utc": last_issue})

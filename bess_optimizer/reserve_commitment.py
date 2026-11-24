@@ -68,7 +68,7 @@ class ReserveCommitment:
         return buffer, delivery
 
     def inventory_limits(self, hours, battery, loss, gain, recovery_start, terminal_tolerance, *, planning_buffer=True):
-        target = battery.initial_soc_mwh
+        target = battery.target_soc_mwh
         minimum, maximum = loss.copy(), battery.usable_mwh - gain
         if planning_buffer:
             minimum[-1] = max(minimum[-1], target - self.terminal_margin_mwh + loss[-1])
@@ -96,12 +96,13 @@ class ReserveCommitment:
             model.reserve_limits.add(model.soc_low[t] >= loss[t])
             model.reserve_limits.add(model.soc_high[t] <= battery.usable_mwh - gain[t])
         last = len(baseline) - 1
-        model.reserve_limits.add(model.soc_low[last] >= battery.initial_soc_mwh - self.terminal_margin_mwh + loss[last])
-        model.reserve_limits.add(model.soc_high[last] <= battery.initial_soc_mwh + self.terminal_margin_mwh - gain[last])
+        target = battery.target_soc_mwh
+        model.reserve_limits.add(model.soc_low[last] >= target - self.terminal_margin_mwh + loss[last])
+        model.reserve_limits.add(model.soc_high[last] <= target + self.terminal_margin_mwh - gain[last])
         if recovery_start:
             t = recovery_start - 1
             remaining = hours[recovery_start:].sum()
-            model.reserve_limits.add(model.soc_low[t] >= battery.initial_soc_mwh
+            model.reserve_limits.add(model.soc_low[t] >= target
                                      - remaining * battery.import_mw * battery.charge_efficiency + loss[t])
-            model.reserve_limits.add(model.soc_high[t] <= battery.initial_soc_mwh
+            model.reserve_limits.add(model.soc_high[t] <= target
                                      + remaining * battery.export_mw / battery.discharge_efficiency - gain[t])

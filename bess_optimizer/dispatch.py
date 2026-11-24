@@ -1,6 +1,6 @@
 """Day-ahead battery dispatch with a lower-tail profit objective."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from math import isfinite
 
 import numpy as np
@@ -16,15 +16,36 @@ class Battery:
     initial_soc_mwh: float = 20.0
     charge_efficiency: float = 0.95
     discharge_efficiency: float = 0.95
+    terminal_soc_mwh: float | None = None
 
     def __post_init__(self):
         if (
             not all(isfinite(value) and value > 0 for value in (self.import_mw, self.export_mw, self.usable_mwh))
             or not 0 <= self.initial_soc_mwh <= self.usable_mwh
+            or not 0 <= self.target_soc_mwh <= self.usable_mwh
             or not 0 < self.charge_efficiency <= 1
             or not 0 < self.discharge_efficiency <= 1
         ):
             raise ValueError("Invalid battery limits, efficiency, or initial state of charge")
+
+    @property
+    def target_soc_mwh(self):
+        return self.initial_soc_mwh if self.terminal_soc_mwh is None else self.terminal_soc_mwh
+
+
+DELIVERY_SOC_COLUMNS = ("opening_soc_mwh", "target_soc_mwh")
+
+
+def battery_for_delivery(asset, rows):
+    """Read a constant opening projection and closing commitment from a delivery ledger."""
+    supplied = [column for column in DELIVERY_SOC_COLUMNS if column in rows]
+    if not supplied:
+        return asset
+    endpoints = rows[supplied].drop_duplicates()
+    if len(supplied) != 2 or len(endpoints) != 1:
+        raise ValueError("A delivery day must have one opening charge and one closing charge target")
+    opening, target = endpoints.iloc[0]
+    return replace(asset, initial_soc_mwh=float(opening), terminal_soc_mwh=float(target))
 
 
 @dataclass(frozen=True)
@@ -98,7 +119,7 @@ def battery_model(hours, battery):
         return m.soc[t] == previous + battery.charge_efficiency * m.charge[t] - m.discharge[t] / battery.discharge_efficiency
 
     model.inventory = pyo.Constraint(model.period, rule=inventory)
-    model.soc[len(hours) - 1].fix(battery.initial_soc_mwh)
+    model.soc[len(hours) - 1].fix(battery.target_soc_mwh)
     return model
 
 

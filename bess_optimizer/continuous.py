@@ -110,7 +110,7 @@ def recover(rows, trades, battery, costs, assumptions, solver, limit_buffer, sha
         if pending and (pd.isna(result_verified) or result_verified >= start):
             continue
         physical = scheduled_dispatch(schedule, hours, battery, solver)
-        error = battery.initial_soc_mwh - physical.soc_mwh[-1]
+        error = battery.target_soc_mwh - physical.soc_mwh[-1]
         change = physical.imported_mwh[i] * battery.charge_efficiency - physical.exported_mwh[i] / battery.discharge_efficiency
         if error > 0:
             shift = max(0, min(error, battery.import_mw * 0.25 * battery.charge_efficiency - change,

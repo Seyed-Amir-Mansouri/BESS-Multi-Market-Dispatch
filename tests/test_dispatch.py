@@ -4,7 +4,8 @@ import numpy as np
 import pandas as pd
 
 from bess_optimizer.day_ahead_horizon import ALIGNED_CARRY, CARRY, GUARDED_CARRY, RESET, simulate
-from bess_optimizer.dispatch import Battery, TradingCosts, make_solver, solve_dispatch
+from bess_optimizer.dispatch import Battery, TradingCosts, battery_for_delivery, make_solver, solve_dispatch
+from bess_optimizer.ida1 import dispatch_after_fills
 
 
 class DispatchTest(unittest.TestCase):
@@ -98,3 +99,14 @@ class DispatchTest(unittest.TestCase):
         self.assertAlmostEqual(guarded["soc_mwh"].iloc[1], 0.25)
         self.assertAlmostEqual(guarded["net_eur"].sum(), 125., delta=1e-5)
         self.assertAlmostEqual(guarded["soc_mwh"].iloc[-1], battery.initial_soc_mwh)
+
+    def test_overnight_settlement_reaches_recorded_target_after_a_partial_fill(self):
+        asset = Battery(import_mw=4, export_mw=4, usable_mwh=4, initial_soc_mwh=2,
+                        charge_efficiency=1, discharge_efficiency=1)
+        day = battery_for_delivery(asset, pd.DataFrame({"opening_soc_mwh": [2, 2, 2], "target_soc_mwh": [3, 3, 3]}))
+        physics = dispatch_after_fills(np.array([-1., 0., .5]), np.full(3, .25), day, self.solver, first_period=2)
+        np.testing.assert_allclose(physics.soc_mwh, [3., 3., 3.])
+        np.testing.assert_allclose(physics.imported_mwh, [1., 0., 0.])
+        np.testing.assert_allclose(physics.exported_mwh, [0., 0., 0.])
+        with self.assertRaises(ValueError):
+            battery_for_delivery(asset, pd.DataFrame({"opening_soc_mwh": [2, 2], "target_soc_mwh": [2, 3]}))

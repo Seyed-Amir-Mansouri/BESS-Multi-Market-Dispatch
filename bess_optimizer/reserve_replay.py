@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 
 from .auction_stack import AUCTIONS, STACK_LABELS, fit_auction, replay_auction_day
-from .dispatch import Battery, TradingCosts, make_solver
+from .dispatch import DELIVERY_SOC_COLUMNS, Battery, TradingCosts, battery_for_delivery, make_solver
 from .five_market_benchmark import FixedReserve, available_batches, solve_benchmark
 from .ida1 import BASELINE, AuctionAssumptions, dispatch_after_fills
 from .market import continuous_gate
@@ -148,7 +148,7 @@ def run_replay(args, book):
     recovery_quarters = screen.get("recovery_quarters", 0)
     if not recovery_quarters:
         raise ValueError("Prepare reserve offers with --recovery-quarters before testing same-day charge recovery")
-    battery, costs = Battery(**settings["battery"]), TradingCosts(**settings["costs"])
+    asset, costs = Battery(**settings["battery"]), TradingCosts(**settings["costs"])
     params = settings["auction_stack"]
     quote_quantiles = tuple(params.get("quote_quantiles", ()))
     quote_seconds = params.get("quote_seconds", 5.)
@@ -170,8 +170,8 @@ def run_replay(args, book):
         with args.continuous_archive.open("rb") as handle:
             if hashlib.file_digest(handle, "sha256").hexdigest() != config["archive_sha256"]:
                 raise ValueError("Continuous replay needs the same trade archive as the recorded policy")
-        keys = ("battery", "costs", "train_end", "calibration_end")
-        if (any(settings[key] != policy[key] for key in keys)
+        keys = ("costs", "train_end", "calibration_end")
+        if (asset != Battery(**policy["battery"]) or any(settings[key] != policy[key] for key in keys)
                 or any(params[key] != policy["auction_stack"][key] for key in ("assumptions", "risk_weight", "max_terminal_error_mwh"))
                 or quote_quantiles != tuple(policy["auction_stack"].get("quote_quantiles", ()))
                 or (quote_quantiles and quote_seconds != policy["auction_stack"].get("quote_seconds", 5.))):
@@ -203,6 +203,7 @@ def run_replay(args, book):
                                                                   offers["date"].max().date())
         profile_source = "public system indicators"
     names = ["delivery_utc", "duration_minutes", "price_eur_mwh", "imbalance_up", "imbalance_down", "imported_mwh", "exported_mwh"]
+    names += [c for c in DELIVERY_SOC_COLUMNS if c in dispatch]
     baseline = dispatch.loc[dispatch["strategy"].eq(BASELINE)].sort_values("delivery_utc")
     ida1 = dispatch.loc[dispatch["strategy"].eq(STACK_LABELS[0])].sort_values("delivery_utc")
     daily, control_intervals, unmatched_awards = [], [], []
@@ -218,6 +219,9 @@ def run_replay(args, book):
         rows = baseline.loc[baseline["date"].eq(day), names].reset_index(drop=True)
         if not pd.DatetimeIndex(rows["delivery_utc"]).equals(pd.DatetimeIndex(booked["delivery_utc"])):
             raise ValueError(f"{day:%Y-%m-%d}: energy schedule and reserve intervals do not align")
+        battery = battery_for_delivery(asset, rows)
+        if battery != battery_for_delivery(asset, booked):
+            raise ValueError(f"{day:%Y-%m-%d}: reserve offers use different battery charge endpoints")
         sizes = booked[["reserve_up_mw", "reserve_down_mw"]].to_numpy()
         awarded, receipts = sizes, None
         if simulated is not None:

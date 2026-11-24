@@ -150,8 +150,9 @@ def solve_auction_tree(schedule, auctions, battery, costs, assumptions, solver, 
     model.export_limit = pyo.Constraint(model.path, model.state, model.period,
                                         rule=lambda m, s, k, t: power(m, s, k, t, m.maximum_export, battery.export_mw / 4, 1))
     end = periods - 1
-    low_end = max(0, battery.initial_soc_mwh - terminal_tolerance)
-    high_end = min(battery.usable_mwh, battery.initial_soc_mwh + terminal_tolerance)
+    target = battery.target_soc_mwh
+    low_end = max(0, target - terminal_tolerance)
+    high_end = min(battery.usable_mwh, target + terminal_tolerance)
     model.soc_low = pyo.Var(model.path, model.state, model.period,
                            bounds=lambda m, s, k, t: (low_end if t == end else 0, battery.usable_mwh))
     model.soc_high = pyo.Var(model.path, model.state, model.period,
@@ -182,9 +183,9 @@ def solve_auction_tree(schedule, auctions, battery, costs, assumptions, solver, 
                                            m.exported[s, t] >= m.position[s, stages, t])
     model.recovery = pyo.Var(model.path, domain=pyo.NonNegativeReals)
     model.deficit = pyo.Constraint(model.path, rule=lambda m, s: m.recovery[s] >= deficit_eur_soc *
-                                   (battery.initial_soc_mwh - m.soc_low[s, stages, end]))
+                                   (target - m.soc_low[s, stages, end]))
     model.surplus = pyo.Constraint(model.path, rule=lambda m, s: m.recovery[s] >= surplus_eur_soc *
-                                   (m.soc_high[s, stages, end] - battery.initial_soc_mwh))
+                                   (m.soc_high[s, stages, end] - target))
 
     def profit(m, s):
         fees = assumptions.fee_eur_mwh

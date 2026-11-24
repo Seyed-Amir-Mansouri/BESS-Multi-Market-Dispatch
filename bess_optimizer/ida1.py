@@ -176,6 +176,7 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
     """Choose incremental positions using the forecast, with feasible power and SOC under any fills."""
     hours = np.asarray(hours, dtype=float)
     base_net = baseline.exported_mwh - baseline.imported_mwh
+    target = battery.target_soc_mwh
     model = battery_model(hours, battery)
     model.buy = pyo.Var(model.period, domain=pyo.NonNegativeReals, bounds=lambda m, t: (0, battery.import_mw * hours[t]))
     model.sell = pyo.Var(model.period, domain=pyo.NonNegativeReals, bounds=lambda m, t: (0, battery.export_mw * hours[t]))
@@ -227,16 +228,16 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
     if max_terminal_error_mwh is not None:
         last = len(hours) - 1
         # Satisfy the terminal tolerance even if every buy or every sell clears independently.
-        model.soc_low[last].setlb(max(0, battery.initial_soc_mwh - max_terminal_error_mwh))
-        model.soc_high[last].setub(min(battery.usable_mwh, battery.initial_soc_mwh + max_terminal_error_mwh))
+        model.soc_low[last].setlb(max(0, target - max_terminal_error_mwh))
+        model.soc_high[last].setub(min(battery.usable_mwh, target + max_terminal_error_mwh))
     if recovery_start:
         # Reserve enough physical time after the final trading close to reach the daily target.
         remaining = hours[recovery_start:].sum()
         model.soc_low[recovery_start - 1].setlb(max(
-            0, battery.initial_soc_mwh - remaining * battery.import_mw * battery.charge_efficiency,
+            0, target - remaining * battery.import_mw * battery.charge_efficiency,
         ))
         model.soc_high[recovery_start - 1].setub(min(
-            battery.usable_mwh, battery.initial_soc_mwh + remaining * battery.export_mw / battery.discharge_efficiency,
+            battery.usable_mwh, target + remaining * battery.export_mw / battery.discharge_efficiency,
         ))
     model.buy_power = pyo.Constraint(
         model.period, rule=lambda m, t: m.buy[t] <= max(0, base_net[t] + battery.import_mw * hours[t])
@@ -277,12 +278,12 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
                     delta = {key: direction * key[1] * (values[1][s] - fills[key]) for key, values in bids.items()}
                     extra = sum((max_slope if change >= 0 else min_slope) * change * m.quote_volume[key]
                                 for key, change in delta.items())
-                    return m.recovery_cost[s] >= rate * (direction * (battery.initial_soc_mwh - end_soc) + extra)
+                    return m.recovery_cost[s] >= rate * (direction * (target - end_soc) + extra)
                 buy_delta = direction * (buy_fill - economics.buy_paths[s])
                 sell_delta = direction * (economics.sell_paths[s] - sell_fill)
                 buy_slope = np.where(buy_delta >= 0, max_slope, min_slope)
                 sell_slope = np.where(sell_delta >= 0, max_slope, min_slope)
-                imbalance = direction * (battery.initial_soc_mwh - end_soc) + sum(
+                imbalance = direction * (target - end_soc) + sum(
                     buy_slope[t] * buy_delta[t] * m.buy[t] + sell_slope[t] * sell_delta[t] * m.sell[t]
                     for t in m.period
                 )
@@ -374,12 +375,13 @@ def dispatch_after_fills(schedule, hours, battery, solver, first_period=0):
     """Restore terminal SOC as late as feasible using the physical schedule alone."""
     planned = scheduled_dispatch(schedule, hours, battery, solver)
     imports, exports, soc = planned.imported_mwh, planned.exported_mwh, planned.soc_mwh
-    if abs(soc[-1] - battery.initial_soc_mwh) <= 1e-7:
+    target = battery.target_soc_mwh
+    if abs(soc[-1] - target) <= 1e-7:
         return planned
     adjusted = schedule.copy()
-    increase_soc = soc[-1] < battery.initial_soc_mwh
+    increase_soc = soc[-1] < target
     for t in reversed(range(first_period, len(schedule))):
-        remaining = abs(battery.initial_soc_mwh - soc[-1])
+        remaining = abs(target - soc[-1])
         if remaining <= 1e-7:
             break
         current = imports[t] * battery.charge_efficiency - exports[t] / battery.discharge_efficiency
@@ -392,7 +394,7 @@ def dispatch_after_fills(schedule, hours, battery, solver, first_period=0):
         updated = current + shift
         adjusted[t] = -updated / battery.charge_efficiency if updated >= 0 else -updated * battery.discharge_efficiency
         soc[t:] += shift
-    if abs(soc[-1] - battery.initial_soc_mwh) > 1e-7:
+    if abs(soc[-1] - target) > 1e-7:
         raise RuntimeError("Terminal SOC cannot be restored within physical limits")
     return Dispatch(np.maximum(-adjusted, 0), np.maximum(adjusted, 0), soc, solver[0])
 
