@@ -7,7 +7,7 @@ import pandas as pd
 from bess_optimizer.day_ahead_study import (
     RECENT_SHAPE, SCALED_SHAPE, confirmed_prices, fit_published_forecast, recently_calibrated_prices,
 )
-from bess_optimizer.forecast import Forecast, QUANTILES
+from bess_optimizer.forecast import Forecast, QUANTILES, verified_day_ahead_lags
 from bess_optimizer.market import Market
 from bess_optimizer.price_timing import apply_timing
 
@@ -90,3 +90,14 @@ class ForecastTest(unittest.TestCase):
         median = np.array([30., 10., 20., 9., 1., 5.])
         ranked = apply_timing(median, days, np.array([0.05, 0.95, 0.5, 0.3, 0.9, 0.6]))
         np.testing.assert_array_equal(ranked, [10., 30., 20., 9., 1., 5.])
+
+    def test_second_delivery_day_only_uses_prices_available_at_the_first_gate(self):
+        days = pd.date_range("2026-08-01", periods=3)
+        gates = pd.to_datetime([Market.DAY_AHEAD.auction_gate(day.date()) for day in days], utc=True)
+        frame = pd.DataFrame({"date": days, "quarter": 0, "status": "cleared", "price_eur_mwh": [10., 20., 30.],
+                              "volume_report_issued_at": (gates + pd.Timedelta(hours=1)).astype(str)})
+        day_ahead = verified_day_ahead_lags(frame, Market.DAY_AHEAD)
+        forward = verified_day_ahead_lags(frame, Market.DAY_AHEAD, lead_days=1)
+        self.assertEqual(day_ahead["lag_1d"][2], 20.)
+        self.assertTrue(np.isnan(forward["lag_1d"][2]))
+        self.assertEqual(forward["lag_2d"][2], 10.)

@@ -1,7 +1,9 @@
 import unittest
 
 import numpy as np
+import pandas as pd
 
+from bess_optimizer.day_ahead_horizon import ALIGNED_CARRY, CARRY, GUARDED_CARRY, RESET, simulate
 from bess_optimizer.dispatch import Battery, TradingCosts, make_solver, solve_dispatch
 
 
@@ -33,6 +35,12 @@ class DispatchTest(unittest.TestCase):
         defensive = solve_dispatch(prices, np.ones(2), Battery(), costs, self.solver, risk_weight=1)
         self.assertGreater(risk_neutral.exported_mwh.sum(), 1)
         np.testing.assert_allclose(defensive.exported_mwh, 0, atol=1e-8)
+
+    def test_single_negative_price_interval_cannot_make_money_by_cycling_in_place(self):
+        decision = solve_dispatch(np.array([-150.]), np.full(1, 0.25), Battery(), TradingCosts(), self.solver,
+                                  risk_weight=0.1)
+        np.testing.assert_allclose(decision.imported_mwh, 0, atol=1e-8)
+        np.testing.assert_allclose(decision.exported_mwh, 0, atol=1e-8)
 
     def test_relative_cvar_protects_profit_against_the_reference_in_each_path(self):
         prices = np.array([[0., 2., 20.], [0., 100., 12.]])
@@ -68,3 +76,25 @@ class DispatchTest(unittest.TestCase):
         self.assertAlmostEqual(matched.exported_mwh.sum(), 4)
         self.assertAlmostEqual(matched.soc_mwh[-1], battery.initial_soc_mwh)
         self.assertLess(matched.settle(prices, costs).sum(), full.settle(prices, costs).sum())
+
+    def test_two_day_plan_carries_state_and_restores_the_shared_final_charge(self):
+        battery = Battery(import_mw=1, export_mw=1, usable_mwh=1, initial_soc_mwh=0.5,
+                          charge_efficiency=1, discharge_efficiency=1)
+        data = pd.DataFrame({"date": ["2026-08-01"] * 2 + ["2026-08-02"] * 2, "duration_minutes": 60,
+                             "price_eur_mwh": [0., 100., 0., 100.], "forecast_eur_mwh": [0., 100., 0., 100.],
+                             "forward_price_eur_mwh": [0., 100., 0., 100.]})
+        result = simulate(data, battery, TradingCosts(wear_eur_mwh_discharged=0), self.solver)
+        carry = result.loc[result["strategy"].eq(CARRY)]
+        self.assertAlmostEqual(carry["net_eur"].sum(), 150.)
+        self.assertAlmostEqual(result.loc[result["strategy"].eq(RESET), "net_eur"].sum(), 100.)
+        self.assertAlmostEqual(carry["soc_mwh"].iloc[1], carry["opening_soc_mwh"].iloc[2])
+        self.assertAlmostEqual(carry["soc_mwh"].iloc[-1], battery.initial_soc_mwh)
+        shifted = data.assign(forward_price_eur_mwh=data["forward_price_eur_mwh"] + 1000.)
+        result = simulate(shifted, battery, TradingCosts(wear_eur_mwh_discharged=0), self.solver)
+        aligned = result.loc[result["strategy"].eq(ALIGNED_CARRY)]
+        self.assertAlmostEqual(aligned["net_eur"].sum(), 150.)
+        self.assertAlmostEqual(aligned["second_day_level_correction_eur_mwh"].iat[0], -1000.)
+        guarded = result.loc[result["strategy"].eq(GUARDED_CARRY)]
+        self.assertAlmostEqual(guarded["soc_mwh"].iloc[1], 0.25)
+        self.assertAlmostEqual(guarded["net_eur"].sum(), 125., delta=1e-5)
+        self.assertAlmostEqual(guarded["soc_mwh"].iloc[-1], battery.initial_soc_mwh)

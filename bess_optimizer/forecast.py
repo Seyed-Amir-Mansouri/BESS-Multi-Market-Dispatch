@@ -19,8 +19,8 @@ FEATURES = [
 GAS_FEATURES = ["gas_eur_mwh", "gas_change"]
 
 
-def verified_day_ahead_lags(frame, decision):
-    gate = gate_times(frame["date"], decision).reset_index(drop=True)
+def verified_day_ahead_lags(frame, decision, *, lead_days=0):
+    gate = gate_times(frame["date"] - pd.Timedelta(days=lead_days), decision).reset_index(drop=True)
     settled = frame.loc[frame["status"].eq("cleared"), ["date", "quarter", "price_eur_mwh", "volume_report_issued_at"]].copy()
     settled["published"] = confirmed_issues(settled["volume_report_issued_at"], gate_times(settled["date"], Market.DAY_AHEAD))
     settled = settled.dropna(subset=["published", "price_eur_mwh"])

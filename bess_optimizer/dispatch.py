@@ -121,6 +121,8 @@ def solve_dispatch(
     *,
     max_discharge_mwh: float | None = None,
     risk_reference: Dispatch | None = None,
+    terminal_soc_mwh: float | None = None,
+    interim_soc_bounds: tuple[int, float, float] | None = None,
 ) -> Dispatch:
     prices = np.atleast_2d(np.asarray(scenarios, dtype=float))
     hours = np.asarray(hours, dtype=float)
@@ -129,11 +131,28 @@ def solve_dispatch(
             or not 0 <= risk_weight <= 1 or not 0 < tail_probability < 1):
         raise ValueError("Invalid scenario prices, interval durations, or risk settings")
     model = battery_model(hours, battery)
+    if terminal_soc_mwh is not None:
+        if not 0 <= terminal_soc_mwh <= battery.usable_mwh:
+            raise ValueError("Terminal charge must be within usable capacity")
+        model.soc[len(hours) - 1].fix(terminal_soc_mwh)
+    if interim_soc_bounds is not None:
+        period, lower, upper = interim_soc_bounds
+        if period not in range(len(hours) - 1) or not 0 <= lower <= upper <= battery.usable_mwh:
+            raise ValueError("Invalid charge bounds at an intermediate period")
+        model.soc[period].setlb(lower)
+        model.soc[period].setub(upper)
     if max_discharge_mwh is not None:
         if not isfinite(max_discharge_mwh) or max_discharge_mwh < 0:
             raise ValueError("Maximum discharge energy must be finite and nonnegative")
         model.discharge_budget = pyo.Constraint(expr=sum(model.discharge.values()) <= max_discharge_mwh)
     buy_cost, sell_cost = costs.marginal_import_eur_mwh, costs.marginal_export_eur_mwh
+    if risk_weight:
+        round_trip = battery.charge_efficiency * battery.discharge_efficiency
+        cycle_cost = (1 - round_trip) * prices.min(axis=0) + buy_cost + round_trip * sell_cost
+        # Removing simultaneous flows at fixed SOC improves every scenario when
+        # this cost is strictly positive. Keep the binary at cheap enough prices.
+        for t in np.flatnonzero(cycle_cost > 1e-8):
+            model.charging[int(t)].domain = pyo.UnitInterval
 
     def profit(m, path):
         return sum((path[t] - sell_cost) * m.discharge[t] - (path[t] + buy_cost) * m.charge[t]

@@ -10,6 +10,7 @@ import streamlit as st
 
 from bess_optimizer.auction_stack import STACK_LABELS
 from bess_optimizer.continuous import CONTINUOUS
+from bess_optimizer.day_ahead_horizon import ALIGNED_CARRY, CARRY as TWO_DAY_PLAN, GUARDED_CARRY, RESET as DAILY_RESET
 from bess_optimizer.day_ahead_study import BASELINE as DAY_AHEAD_CURRENT, REFERENCE as DAY_AHEAD_PERFECT
 from bess_optimizer.day_ahead_study import BLEND as DAY_AHEAD_SHAPE
 from bess_optimizer.gap_study import COORDINATED as COORDINATED_ORACLE, CURRENT as GAP_CURRENT, IDEAL as GAP_IDEAL
@@ -657,6 +658,35 @@ def day_ahead_study() -> None:
         })
 
 
+def day_ahead_horizon() -> None:
+    reports = {path: json.loads(path.read_text(encoding="utf-8"))
+               for path in (ROOT / "runs").glob("*/horizon_study.json")}
+    if not reports:
+        return
+    st.subheader("Carrying battery charge overnight")
+    paths = sorted(reports, key=lambda path: reports[path]["last"], reverse=True)
+    selected = st.selectbox("Two-day planning period", paths,
+                            format_func=lambda path: f"{reports[path]['first']} to {reports[path]['last']}")
+    report = reports[selected]
+    summary = report["summary"]
+    forecast_plans = [name for name in (GUARDED_CARRY, ALIGNED_CARRY, TWO_DAY_PLAN) if name in summary]
+    strategy = st.selectbox("Compare rolling policy", forecast_plans)
+    reset, rolling, perfect = st.columns(3)
+    reset.metric(DAILY_RESET, money(summary[DAILY_RESET]["profit_eur"]),
+                 help=f"Average cash on the worst 10% of days: {money(summary[DAILY_RESET]['worst_10pct_eur'])}")
+    plan = summary[strategy]
+    rolling.metric(strategy, money(plan["profit_eur"]), f"{plan['gain_eur']:+,.0f} €",
+                   help=f"Average cash on the worst 10% of days: {money(plan['worst_10pct_eur'])}")
+    perfect.metric("Perfect foresight with charge carry", money(summary[DAY_AHEAD_PERFECT]["profit_eur"]))
+    target = report["starting_and_final_soc_mwh"]
+    st.caption(f"Each strategy starts and finishes the period at {target:g} MWh. The rolling plans commit one day "
+               f"at a time. The displayed plans use the same first-day forecast.")
+    daily = pd.read_csv(selected.with_name("daily.csv"))
+    display = daily.loc[daily["strategy"].isin((DAILY_RESET, strategy))]
+    chart(px.line(display, x="date", y="closing_soc_mwh", color="strategy", markers=True),
+          y="End-of-day charge (MWh)", height=280)
+
+
 def stack_study() -> None:
     paths = list((ROOT / "runs").glob("*/stack_study.json"))
     if not paths:
@@ -1017,6 +1047,7 @@ def main() -> None:
     with weather_tab:
         weather_experiment()
     with study_tab:
+        day_ahead_horizon()
         stack_study()
         day_ahead_study()
     with gap_tab:

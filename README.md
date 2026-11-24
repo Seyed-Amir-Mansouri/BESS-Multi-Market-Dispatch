@@ -120,6 +120,12 @@ Use `--compare-timing --output runs/day_ahead_timing` to test two LightGBM ranke
 
 For the earlier timing check, add `--train-end 2026-02-28 --calibration-end 2026-04-30 --test-start 2026-05-01 --development-end 2026-05-31 --comparison-end 2026-06-30 --test-end 2026-07-15 --output runs/day_ahead_timing_early`. The ranking configuration stays fixed across both splits. The earlier split checks another set of delivery days with models fitted before those days.
 
+Run `python -m bess_optimizer.day_ahead_horizon --start 2026-11-01 --end 2026-11-23 --study runs/day_ahead_shape_spreads --solver highs` to test carrying charge across midnight. Use the same `--auctions`, `--esios`, and `--gas` files that supplied the day-ahead study. All forecast policies use the verified price-shape forecast for the first delivery day. The rolling plans add a second day forecast built from calendar information and market prices already confirmed before the first day's auction. Each plan commits only the first day, carries its closing charge into the next solve, and restores the common starting charge on the last delivery day. Perfect foresight can carry charge across the same evaluation period. The ledger and Day-ahead study tab show after-cost simulated cash and end-of-day charge. This experiment covers day-ahead trading.
+
+The aligned rolling plan adjusts the second-day price curve by the difference between the two models' medians for the first day. The forward model's own change between the two days is preserved. The optimizer records the correction in its decision ledger. Run against `runs/day_ahead_timing_early` with `--start 2026-06-01 --end 2026-06-30` and a separate output folder to check the same policy using the earlier training cutoff.
+
+The charge-buffer comparison adds an overnight limit to the aligned rolling policy. It can move up or down by at most 25% of usable capacity from the starting charge level, within the battery's physical bounds. For the reference asset this gives a 10–30 MWh overnight range. Compare total profit and the worst-day cash average over the same start and finish. The worst-day cash metric includes the cost of buying energy that may be carried into the next day.
+
 ## Profit gap and coordination tests
 
 Create the November paired comparison with `python -m bess_optimizer.stack_study --test-start 2026-11-01 --output runs/day_ahead_stack_november --solver highs`, then run:
