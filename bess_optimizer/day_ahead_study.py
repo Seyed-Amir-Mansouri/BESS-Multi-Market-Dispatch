@@ -17,6 +17,7 @@ from .forecast import FEATURES, FUNDAMENTALS, QUANTILES, calibrate_paths, featur
 from .ida1 import AuctionAssumptions
 from .market import Market
 from .omie import atomic_write
+from .price_timing import RANK_TAIL_PERIODS, SCORE_PERIODS, TIMING_WEIGHT, apply_timing, rank_timing, timing_scores
 from .settlement import metered_charges
 
 BASELINE = "Current forecast"
@@ -33,6 +34,7 @@ SHAPE_RELATIVE_RISK = "Daily-shape scenarios with relative CVaR"
 RECENT_SHAPE = "Daily shape with recent calibration"
 RECENT_SHAPE_RISK = "Recently calibrated scenarios with CVaR"
 SCALED_SHAPE = "Recently calibrated price spreads"
+TAIL_TIMING = "Learned timing of cheap and expensive periods"
 SPREAD_SCALE_LIMITS = (0.75, 2.5)
 DAY_AHEAD_RISK = 0.10
 SCENARIOS = 32
@@ -135,7 +137,7 @@ def recently_calibrated_prices(raw, history, fixed_offsets, evaluation_start, *,
     return result, records
 
 
-def compare_shape_risk(inputs, test, train_end, calibration_end, *, recent=False, scale_spreads=False):
+def compare_shape_risk(inputs, test, train_end, calibration_end, *, recent=False, scale_spreads=False, timing=False):
     history, features = shape_features(feature_frame(*inputs, as_of=Market.DAY_AHEAD))
     history["known_at"] = confirmed_prices(history)
     one_day = pd.Timedelta(days=1)
@@ -154,10 +156,15 @@ def compare_shape_risk(inputs, test, train_end, calibration_end, *, recent=False
     if recent:
         updated, recent_audit = recently_calibrated_prices(shifted, combined, offsets, len(calibration), scale_spreads=scale_spreads)
         estimates.update(updated)
+    if timing:
+        calibrated_spreads = estimates[SCALED_SHAPE]
+        interval_ranks = rank_timing(train, evaluation, features)
+        ranked_median = apply_timing(calibrated_spreads[:, 4], evaluation["date"], interval_ranks)
+        estimates[TAIL_TIMING] = calibrated_spreads + (ranked_median - calibrated_spreads[:, 4])[:, None]
     paths = {name: {day: calibrated.scenarios(values[rows.index], rows["quarter"].to_numpy(),
                                             SCENARIOS, int(day.strftime("%Y%m%d")))
                     for day, rows in evaluation.groupby("date", sort=True)}
-             for name, values in estimates.items() if name != SCALED_SHAPE}
+             for name, values in estimates.items() if name in (PUBLISHED_SHAPE, RECENT_SHAPE)}
     return estimates, paths, {**audit, "complete_rank_paths": len(dates), "daily_shape_weight": 0.5}, recent_audit
 
 
@@ -366,11 +373,13 @@ def run(args, *, asset=None):
         quantiles, paths, folds = compare_refits(inputs, test, train_end, calibration_end)
         candidates.update({strategy: estimates[:, 4] for strategy, estimates in quantiles.items()})
     shape_candidates = ()
-    spread_scale = getattr(args, "compare_spread_scale", False)
+    timing = getattr(args, "compare_timing", False)
+    spread_scale = getattr(args, "compare_spread_scale", False) or timing
     recent_shape = getattr(args, "compare_recent_shape", False) or spread_scale
     if getattr(args, "compare_shape_risk", False) or recent_shape:
         shape_estimates, shape_paths, audit, recent_audit = compare_shape_risk(inputs, test, train_end, calibration_end,
-                                                                              recent=recent_shape, scale_spreads=spread_scale)
+                                                                              recent=recent_shape, scale_spreads=spread_scale,
+                                                                              timing=timing)
         shape_candidates = (PUBLISHED_SHAPE, SHAPE_RISK, SHAPE_RELATIVE_RISK)
         candidates.update({name: shape_estimates[PUBLISHED_SHAPE][:, 4] for name in shape_candidates})
         paths.update({name: shape_paths[PUBLISHED_SHAPE] for name in (SHAPE_RISK, SHAPE_RELATIVE_RISK)})
@@ -381,6 +390,9 @@ def run(args, *, asset=None):
         if spread_scale:
             shape_candidates += (SCALED_SHAPE,)
             candidates[SCALED_SHAPE] = shape_estimates[SCALED_SHAPE][:, 4]
+        if timing:
+            shape_candidates += (TAIL_TIMING,)
+            candidates[TAIL_TIMING] = shape_estimates[TAIL_TIMING][:, 4]
     asset = {} if asset is None else asset
     battery = Battery(**asset.get("battery", {}))
     costs = TradingCosts(**asset.get("costs", {
@@ -390,6 +402,7 @@ def run(args, *, asset=None):
         "final_import_fee_eur_mwh": asset.get("import_fee_eur_mwh", AuctionAssumptions.final_import_fee_eur_mwh),
     }))
     solver = make_solver(args.solver)
+    print(f"Replaying {test['date'].nunique()} days with {len(candidates)} schedules", flush=True)
     data, attribution = replay(test, candidates, settings, battery, costs, solver,
                                final_import_fee_eur_mwh=assumptions.final_import_fee_eur_mwh, scenario_paths=paths)
     daily = daily_metrics(data, battery)
@@ -410,6 +423,10 @@ def run(args, *, asset=None):
                                                           "recent_weight": RECENT_WEIGHT, "decisions": recent_audit}
             if spread_scale:
                 report["shape_risk"]["recent_calibration"]["spread_ratio_limits"] = SPREAD_SCALE_LIMITS
+    if timing:
+        report["timing"] = {"training_tail_periods": RANK_TAIL_PERIODS, "rank_weight": TIMING_WEIGHT,
+                            "score_periods_per_side": SCORE_PERIODS,
+                            "scores": timing_scores(data, (BLEND, SCALED_SHAPE, TAIL_TIMING, REFERENCE))}
     if args.check_ida1:
         print("Checking the selected day-ahead forecast with the existing IDA1 policy", flush=True)
         report["ida1_check"] = check_ida1(inputs, data, settings, chosen, battery, costs, assumptions, solver)
@@ -447,6 +464,8 @@ def main():
                         help="Also test updating day-ahead quantiles using recently published results")
     parser.add_argument("--compare-spread-scale", action="store_true",
                         help="Test correcting the size of the within-day price spread after recent recalibration")
+    parser.add_argument("--compare-timing", action="store_true",
+                        help="Test rankers for the cheapest and most expensive quarter-hours")
     args = parser.parse_args()
     asset = json.loads(args.asset_config.read_text(encoding="utf-8")) if args.asset_config else None
     if args.asset_config and (not isinstance(asset, dict) or set(asset) - {"battery", "costs", "auction_assumptions"}):

@@ -9,6 +9,7 @@ from bess_optimizer.day_ahead_study import (
 )
 from bess_optimizer.forecast import Forecast, QUANTILES
 from bess_optimizer.market import Market
+from bess_optimizer.price_timing import apply_timing
 
 
 class ConstantModel:
@@ -83,3 +84,9 @@ class ForecastTest(unittest.TestCase):
         self.assertAlmostEqual(np.median(recent), np.median(scaled))
         self.assertAlmostEqual(np.ptp(scaled), 1.85 * np.ptp(recent))
         self.assertAlmostEqual(audit[0]["spread_multiplier"], 1.85)
+
+    def test_timing_correction_reorders_periods_without_changing_either_days_price_values(self):
+        days = pd.date_range("2026-07-14", periods=2).repeat(3)
+        median = np.array([30., 10., 20., 9., 1., 5.])
+        ranked = apply_timing(median, days, np.array([0.05, 0.95, 0.5, 0.3, 0.9, 0.6]))
+        np.testing.assert_array_equal(ranked, [10., 30., 20., 9., 1., 5.])

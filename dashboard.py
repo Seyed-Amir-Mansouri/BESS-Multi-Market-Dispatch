@@ -549,7 +549,9 @@ def weather_experiment() -> None:
 
 
 def day_ahead_study() -> None:
-    choices = {"Within-day price spreads": ROOT / "runs" / "day_ahead_shape_spreads" / "study.json",
+    choices = {"Timing of cheap and expensive hours": ROOT / "runs" / "day_ahead_timing" / "study.json",
+               "Timing of cheap and expensive hours · earlier split": ROOT / "runs" / "day_ahead_timing_early" / "study.json",
+               "Within-day price spreads": ROOT / "runs" / "day_ahead_shape_spreads" / "study.json",
                "Recent price calibration": ROOT / "runs" / "day_ahead_shape_recent" / "study.json",
                "Verified price shape and downside": ROOT / "runs" / "day_ahead_shape_risk" / "study.json",
                "Monthly refits": ROOT / "runs" / "day_ahead_refits" / "study.json",
@@ -562,7 +564,16 @@ def day_ahead_study() -> None:
     path = choices[study]
     report = json.loads(path.read_text(encoding="utf-8"))
     windows = report["summary"]
-    window = st.selectbox("Test period", list(windows), index=len(windows) - 1, key="day_ahead_study_window")
+    attribution = pd.read_csv(path.with_name("attribution.csv"))
+    spans = attribution.groupby("window")["date"].agg(["min", "max"])
+
+    def window_label(name):
+        first, last = spans.loc[name]
+        label = "Comparison" if name == "November check" else name
+        return f"{label} · {first} to {last}"
+
+    window = st.selectbox("Test period", list(windows), index=len(windows) - 1, key="day_ahead_study_window",
+                          format_func=window_label)
     summary = pd.DataFrame.from_dict(windows[window], orient="index")
     control = DAY_AHEAD_SHAPE if "shape_risk" in report else DAY_AHEAD_CURRENT
     summary["gain_eur"] = summary["profit_eur"] - summary.at[control, "profit_eur"]
@@ -589,6 +600,16 @@ def day_ahead_study() -> None:
         if verified:
             st.caption(f"{verified['training_days']} confirmed training days and {verified['calibration_days']} "
                        f"calibration days supplied {verified['complete_rank_paths']} daily scenario patterns.")
+    if "timing" in report:
+        timing = report["timing"]
+        st.subheader("Realized prices in the hours selected by the forecast")
+        st.caption(f"Average prices for the {timing['score_periods_per_side']} cheapest and most expensive "
+                   "quarter-hours according to each forecast.")
+        st.dataframe(pd.DataFrame.from_dict(timing["scores"][window], orient="index"), width="stretch", column_config={
+            "selected_buy_eur_mwh": st.column_config.NumberColumn("Cheap periods (€/MWh)", format="%.2f"),
+            "selected_sell_eur_mwh": st.column_config.NumberColumn("Expensive periods (€/MWh)", format="%.2f"),
+            "selected_spread_eur_mwh": st.column_config.NumberColumn("Realized spread (€/MWh)", format="%.2f"),
+        })
     diagnostic_path = path.with_name("day_ahead_price_gap_diagnostic.csv")
     if diagnostic_path.exists():
         diagnostic = pd.read_csv(diagnostic_path)
@@ -602,7 +623,6 @@ def day_ahead_study() -> None:
             spreads.metric("Profit change with the true price differences within the day",
                            money(totals["perfect_relative_spreads_eur"] - totals["baseline_eur"]))
             st.caption("Each test gives the current schedule optimizer one piece of future price information and settles at actual prices.")
-    attribution = pd.read_csv(path.with_name("attribution.csv"))
     dates = attribution.loc[attribution["window"].eq(window)].copy()
     dates["gap_eur"] = dates["perfect_eur"] - dates["current_eur"]
     st.subheader("Where the current model missed profit")

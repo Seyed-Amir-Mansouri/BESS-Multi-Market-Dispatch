@@ -116,6 +116,10 @@ Use `--compare-spread-scale --output runs/day_ahead_shape_spreads` to also test 
 
 The spread run also writes `day_ahead_price_gap_diagnostic.csv` and displays it in the Day-ahead study tab. The diagnostic supplies the realized daily median or the realized within-day price differences to the current 50% daily-shape schedule one at a time. It settles both schedules at actual prices. The two comparisons attribute sensitivity to different forecast errors and use hindsight.
 
+Use `--compare-timing --output runs/day_ahead_timing` to test two LightGBM rankers for the cheapest and most expensive periods. Each confirmed delivery day is one training group. The labels are within-day price deciles and the rankers emphasize the first 16 quarter-hours on their respective sides of the curve. The candidate averages the new ranks with the existing forecast ranks and reorders the same day's forecast median prices. This holds the daily price level and spread fixed while changing their timing. The report compares after-cost profit and the observed price spread in the eight intervals selected at each end. Those eight-interval spreads are a forecast diagnostic. The battery replay applies the full power, energy, efficiency and settlement constraints. [LightGBM ranking parameters](https://lightgbm.readthedocs.io/en/stable/Parameters.html#lambdarank-truncation-level)
+
+For the earlier timing check, add `--train-end 2026-02-28 --calibration-end 2026-04-30 --test-start 2026-05-01 --development-end 2026-05-31 --comparison-end 2026-06-30 --test-end 2026-07-15 --output runs/day_ahead_timing_early`. The ranking configuration stays fixed across both splits. The earlier split checks another set of delivery days with models fitted before those days.
+
 ## Profit gap and coordination tests
 
 Create the November paired comparison with `python -m bess_optimizer.stack_study --test-start 2026-11-01 --output runs/day_ahead_stack_november --solver highs`, then run:
