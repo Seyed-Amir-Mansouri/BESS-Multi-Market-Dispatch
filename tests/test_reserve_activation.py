@@ -8,6 +8,7 @@ import pandas as pd
 
 from bess_optimizer.dispatch import Battery, TradingCosts
 from bess_optimizer.market import Market
+from bess_optimizer.overnight_reserve import compare
 from bess_optimizer.reserve_activation import ActivationObserver, activation_dispatch, provider_profiles, replay_profile, system_profiles
 from bess_optimizer.reserve_commitment import ReserveCommitment
 from bess_optimizer.reserve_replay import activation_comparison, replayed_awards
@@ -60,6 +61,16 @@ class ReserveActivationTest(unittest.TestCase):
         np.testing.assert_allclose(soc, [0, 0, .5])
         np.testing.assert_allclose(requested - delivered, [[0, 0], [1, 0], [0, 0]])
 
+    def test_activation_recovery_respects_the_next_delivery_days_opening_commitment(self):
+        battery = Battery(4, 4, 4, 2, 1, 1, terminal_soc_mwh=2.5)
+        awards = np.array([[4., 0.], [0., 0.], [0., 0.]])
+        fractions = np.array([[1., 0.], [0., 0.], [0., 0.]])
+        _, _, soc, requested, delivered, _, _ = activation_dispatch(
+            np.array([-.5, 0., 0.]), awards, fractions, battery, 1, export_first=True,
+        )
+        np.testing.assert_allclose(requested, delivered)
+        np.testing.assert_allclose(soc, [1.5, 1.5, 2.5])
+
     def test_planning_uses_only_completed_activation_and_keeps_original_commitments(self):
         battery = Battery(6, 4, 4, 2, .8, .8)
         timeline = pd.date_range("2026-08-01T12:00:00Z", periods=4, freq="15min")
@@ -108,6 +119,18 @@ class ReserveActivationTest(unittest.TestCase):
         self.assertEqual(result["failed_cases"], 1)
         self.assertEqual(result["matched_profile_margin_eur"], 10)
         self.assertIsNone(result["worst_case_by_delivery_day_margin_eur"])
+
+    def test_overnight_reserve_comparison_requires_both_activation_orders(self):
+        dates = ["2026-08-01"] * 2 + ["2026-08-02"] * 2
+        reset = pd.DataFrame({"date": dates, "profile_date": dates, "export_first": [True, False] * 2,
+                              "fully_delivered": True, "reserve_margin_eur": [10., 15., 10., 20.]})
+        carry = reset.assign(fully_delivered=[True, True, True, False], reserve_margin_eur=[16., 17., 40., 40.])
+        pairs, report = compare(reset, carry)
+        self.assertEqual(report["common_days"], 2)
+        self.assertEqual(report["cash_comparison_days"], 1)
+        self.assertEqual(report["carry_failed_cases"], 1)
+        self.assertEqual(report["cash_ranges_eur"]["carry_delta_eur"], [2., 6.])
+        self.assertEqual(int(pairs["eligible_for_cash_comparison"].sum()), 2)
 
     def test_awards_require_verified_prices_only_where_a_bid_was_submitted(self):
         timeline = pd.date_range("2026-11-02", periods=2, freq="15min", tz="UTC")

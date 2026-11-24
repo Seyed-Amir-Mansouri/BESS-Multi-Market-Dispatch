@@ -1,0 +1,187 @@
+"""Replay fixed and varying overnight charge targets through the energy markets."""
+
+import argparse
+import hashlib
+import json
+from contextlib import nullcontext
+from dataclasses import replace
+from pathlib import Path
+from zipfile import ZipFile
+
+import numpy as np
+import pandas as pd
+
+from .auction_stack import AUCTIONS, STACK_LABELS, fit_auction, replay_auction_day
+from .day_ahead_horizon import GUARDED_CARRY, RESET
+from .day_ahead_study import SCENARIOS, summarize
+from .dispatch import Battery, TradingCosts, battery_for_delivery, make_solver
+from .five_market_benchmark import available_batches, solve_benchmark
+from .ida1 import BASELINE, AuctionAssumptions, scheduled_dispatch
+from .market import continuous_gate
+from .omie import atomic_write
+from .rolling_continuous import RECENT, archive_days, read_tape, recovery_history, recovery_premiums, replay_day
+
+POLICIES = {RESET: "reset", GUARDED_CARRY: "carry"}
+
+
+def committed_days(source, settings, asset, settlement, solver):
+    """Keep the planned endpoints known before trading, even when delivery comes later."""
+    dates = pd.date_range(settings["first"], settings["last"])
+    selected = source.loc[source["strategy"].isin(POLICIES)].sort_values("delivery_utc")
+    blocks = {}
+    fields = ["date", "delivery_utc", "duration_minutes", "price_eur_mwh", "imported_mwh", "exported_mwh", "opening_soc_mwh"]
+    for policy in POLICIES:
+        opening = asset.initial_soc_mwh
+        schedule = selected.loc[selected["strategy"].eq(policy)]
+        if not pd.DatetimeIndex(schedule["date"].unique()).equals(dates):
+            raise ValueError("Each policy must cover the same contiguous delivery days")
+        for day, group in schedule.groupby("date", sort=True):
+            target = float(group["soc_mwh"].iat[-1])
+            rows = group[fields].assign(target_soc_mwh=target).join(settlement, on="delivery_utc", validate="one_to_one")
+            battery = battery_for_delivery(asset, rows)
+            if (not np.isclose(battery.initial_soc_mwh, opening, atol=1e-6, rtol=0)
+                    or not np.isfinite(rows[["imbalance_up", "imbalance_down"]].to_numpy()).all()):
+                raise ValueError(f"{day:%Y-%m-%d}: inconsistent overnight charge or missing imbalance prices")
+            plan = scheduled_dispatch((rows["exported_mwh"] - rows["imported_mwh"]).to_numpy(),
+                                      rows["duration_minutes"].to_numpy() / 60, battery, solver)
+            if not np.allclose(plan.soc_mwh, group["soc_mwh"], atol=1e-6, rtol=0):
+                raise ValueError(f"{day:%Y-%m-%d}: day-ahead commitments differ from the recorded charge path")
+            blocks[day, policy] = rows.reset_index(drop=True), battery
+            opening = target
+        if not np.isclose(opening, asset.target_soc_mwh, atol=1e-6, rtol=0):
+            raise ValueError("Both replays must end at the shared charge target")
+    return dates, blocks
+
+
+def replay_window(args, book):
+    source = json.loads((args.horizon / "horizon_study.json").read_text(encoding="utf-8"))
+    asset, costs = Battery(**source["battery"]), TradingCosts(**source["costs"])
+    assumptions = AuctionAssumptions(**source["auction_assumptions"])
+    continuous = replace(assumptions, quote_buffer_eur_mwh=3.)
+    slippage = 2.
+    risk, tolerance = .10, 2.
+    solver = make_solver(args.solver)
+    hindsight = None
+    if args.hindsight_seconds:
+        hindsight = make_solver(solver[0])
+        hindsight[1].options["TimeLimit" if solver[0] == "gurobi" else "time_limit"] = args.hindsight_seconds
+
+    schedule = pd.read_csv(args.horizon / "dispatch.csv", parse_dates=["date"])
+    auctions, esios, gas = (pd.read_csv(path) for path in (args.auctions, args.esios, args.gas))
+    for frame in (schedule, auctions, esios):
+        frame["delivery_utc"] = pd.to_datetime(frame["delivery_utc"], utc=True, format="mixed")
+    settlement = esios.set_index("delivery_utc")[["imbalance_up", "imbalance_down"]]
+    dates, blocks = committed_days(schedule, source, asset, settlement, solver)
+    folds = {k: source[k] for k in ("train_end", "calibration_end")}
+    folds.update(test_start=source["first"], test_end=source["last"], scenarios=SCENARIOS)
+    stages, scores = {}, {}
+    for market in AUCTIONS:
+        stages[market], scores[market] = fit_auction(auctions, esios, gas, market, settlement, folds)
+        print(f"Fitted {market} price scenarios", flush=True)
+
+    names = archive_days(book) if book is not None else {}
+    if book is not None and not set(dates).issubset(names):
+        raise ValueError("Continuous prints must be archived for every delivery day in the comparison")
+    history = recovery_history(settlement, auctions) if book is not None else None
+    daily, orders = [], []
+    replayed = {policy: [] for policy in POLICIES}
+    for day in dates:
+        reference = blocks[day, RESET][0]
+        timeline = pd.DatetimeIndex(reference["delivery_utc"])
+        recovery = int(timeline.searchsorted(pd.Timestamp(continuous_gate(timeline[-1]))))
+        tape, premiums = {}, np.zeros(2)
+        if book is not None:
+            tape, _ = read_tape(book, names[day], timeline, prior_session=names.get(day - pd.Timedelta(days=1)))
+            premiums = recovery_premiums(history, day)
+        for policy in POLICIES:
+            rows, battery = blocks[day, policy]
+            stack = list(replay_auction_day(rows, stages, day, battery, costs, assumptions, solver, risk, tolerance,
+                                            recovery_start=recovery))
+            replayed[policy].extend(stack)
+            final = stack[-1]
+            if book is not None:
+                final, ledger = replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, continuous,
+                                           solver, risk, tolerance, RECENT, slippage, ida1_snapshot=stack[1],
+                                           recovery_start=recovery)
+                replayed[policy].append(final)
+                orders.extend({**order, "overnight_policy": policy} for order in ledger)
+            if (not np.isclose(final["soc_mwh"].iat[-1], battery.target_soc_mwh, atol=1e-6, rtol=0)
+                    or (final["deviation_mwh"].iloc[:recovery].abs() > 1e-7).any()):
+                raise RuntimeError(f"{day:%Y-%m-%d}: metered delivery broke its overnight commitment or recovery window")
+            net = float(final["net_eur"].sum())
+            row = {"date": day.date().isoformat(), "strategy": policy, "net_eur": net,
+                   "day_ahead_eur": float(stack[0]["net_eur"].sum()), "auctions_eur": float(stack[-1]["net_eur"].sum()),
+                   "closing_soc_mwh": final["soc_mwh"].iat[-1], "opening_soc_mwh": battery.initial_soc_mwh,
+                   "target_soc_mwh": battery.target_soc_mwh, "imbalance_mwh": float(final["deviation_mwh"].abs().sum())}
+            if hindsight is not None:
+                actual = rows["price_eur_mwh"].to_numpy()
+                up, down = rows[["imbalance_up", "imbalance_down"]].to_numpy().T
+                da = (rows["exported_mwh"] - rows["imported_mwh"]).to_numpy()
+                batches = tuple(available_batches(day, timeline, stages, tape, actual, battery, assumptions,
+                                                  continuous, slippage))
+                solution = solve_benchmark(actual, up, down, batches, recovery, tolerance, battery, costs,
+                                           assumptions.final_import_fee_eur_mwh, hindsight,
+                                           fixed_day_ahead=da, fractional_lots=True)
+                if solution.upper_eur < net - .02:
+                    raise RuntimeError(f"{day:%Y-%m-%d}: hindsight bound excludes the {policy} replay")
+                feasible = max(net, solution.feasible_eur) if solution.feasible_eur is not None else net
+                row.update(hindsight_feasible_eur=feasible, hindsight_upper_eur=max(feasible, solution.upper_eur))
+            daily.append(row)
+        print(f"Replayed both charge policies through {day:%Y-%m-%d}", flush=True)
+
+    results = pd.DataFrame(daily)
+    summary = summarize(results.assign(window="evaluation"), control=RESET)["evaluation"]
+    if hindsight is not None:
+        for policy, rows in results.groupby("strategy"):
+            summary[policy].update(hindsight_feasible_eur=float(rows["hindsight_feasible_eur"].sum()),
+                                   hindsight_upper_eur=float(rows["hindsight_upper_eur"].sum()))
+    report = {**folds, "days": len(dates), "continuous": book is not None, "solver": solver[0], "summary": summary,
+              "hindsight_seconds": args.hindsight_seconds, "recovery_window": "after last continuous close",
+              "starting_and_final_soc_mwh": asset.initial_soc_mwh}
+    continuous_settings = None
+    if args.archive is not None:
+        with args.archive.open("rb") as handle:
+            digest = hashlib.file_digest(handle, "sha256").hexdigest()
+        continuous_settings = {"archive": args.archive.name, "archive_sha256": digest, "prior_session_tape": True,
+                               "missing_prior_session_dates": [day.date().isoformat() for day in dates
+                                                               if day - pd.Timedelta(days=1) not in names],
+                               "volume_share": continuous.opposing_volume_share, "fee_eur_mwh": continuous.fee_eur_mwh,
+                               "quote_buffer_eur_mwh": continuous.quote_buffer_eur_mwh, "slippage_eur_mwh": slippage}
+    for policy, folder in POLICIES.items():
+        out = args.output / folder
+        settings = {**folds, "market": "Energy replay with overnight commitments", "solver": solver[0],
+                    "forecast_mode": "Confirmed-history auction spreads", "forecast_scores": scores,
+                    "battery": source["battery"], "costs": source["costs"],
+                    "auction_stack": {"assumptions": source["auction_assumptions"], "risk_weight": risk,
+                                      "max_terminal_error_mwh": tolerance, "strategies": [*reversed(STACK_LABELS), BASELINE]}}
+        if continuous_settings is not None:
+            settings["rolling_continuous"] = continuous_settings
+            settings["auction_stack"]["strategies"].insert(0, RECENT)
+        atomic_write(out / "dispatch.csv", pd.concat(replayed[policy], ignore_index=True).to_csv(index=False).encode())
+        atomic_write(out / "run.json", json.dumps(settings, indent=2).encode())
+    if orders:
+        atomic_write(args.output / "orders.csv", pd.DataFrame(orders).to_csv(index=False).encode())
+    atomic_write(args.output / "daily.csv", results.to_csv(index=False).encode())
+    atomic_write(args.output / "overnight_replay.json", json.dumps(report, indent=2).encode())
+    print(pd.DataFrame.from_dict(summary, orient="index").round(2).to_string(), flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    paths = {"horizon": "runs/day_ahead_horizon_november", "output": "runs/overnight_replay_november",
+             "auctions": "data/fresh/shape_holdout/omie_combined.csv", "esios": "data/fresh/shape_holdout/esios_combined.csv",
+             "gas": "data/fresh/shape_holdout/mibgas_combined.csv"}
+    for key, path in paths.items():
+        parser.add_argument(f"--{key}", type=Path, default=Path(path))
+    parser.add_argument("--archive", type=Path, help="Replay continuous intraday with an OMIE trade archive")
+    parser.add_argument("--solver", choices=("auto", "highs", "gurobi"), default="auto")
+    parser.add_argument("--hindsight-seconds", type=float, default=0., help="Solver budget per conditional hindsight benchmark")
+    args = parser.parse_args()
+    if args.output.resolve() == args.horizon.resolve() or not np.isfinite(args.hindsight_seconds) or args.hindsight_seconds < 0:
+        parser.error("Use a separate output directory and a finite nonnegative benchmark time limit")
+    with (ZipFile(args.archive) if args.archive is not None else nullcontext()) as book:
+        replay_window(args, book)
+
+
+if __name__ == "__main__":
+    main()

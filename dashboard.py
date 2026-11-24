@@ -687,6 +687,45 @@ def day_ahead_horizon() -> None:
           y="End-of-day charge (MWh)", height=280)
 
 
+def overnight_market_study() -> None:
+    reports = {path: json.loads(path.read_text(encoding="utf-8"))
+               for path in (ROOT / "runs").glob("*/overnight_replay.json")}
+    if not reports:
+        return
+    st.subheader("Overnight charge through intraday trading")
+    paths = sorted(reports, key=lambda path: reports[path]["test_end"], reverse=True)
+
+    def label(path):
+        report = reports[path]
+        markets = "Auctions and continuous" if report["continuous"] else "Four auctions"
+        return f"{report['test_start']} to {report['test_end']} · {markets}"
+
+    selected = st.selectbox("Overnight market replay", paths, format_func=label)
+    report = reports[selected]
+    reset, carry = (report["summary"][name] for name in (DAILY_RESET, GUARDED_CARRY))
+    fixed, rolling, downside = st.columns(3)
+    fixed.metric("Daily charge reset", money(reset["profit_eur"]))
+    rolling.metric("Carry within the charge buffer", money(carry["profit_eur"]), money(carry["gain_eur"]))
+    change = carry["worst_10pct_eur"] - reset["worst_10pct_eur"]
+    downside.metric("Carry cash on the worst 10% of days", money(carry["worst_10pct_eur"]), money(change))
+    if "hindsight_upper_eur" in carry:
+        st.caption(f"Hindsight ceiling with the same carry schedule and overnight commitments was "
+                   f"{money(carry['hindsight_upper_eur'])}. It uses realized prices and the modeled trade limits.")
+    daily = pd.read_csv(selected.with_name("daily.csv")).pivot(index="date", columns="strategy", values="net_eur")
+    gain = (daily[GUARDED_CARRY] - daily[DAILY_RESET]).cumsum().rename("gain_eur").reset_index()
+    chart(px.line(gain, x="date", y="gain_eur", markers=True), y="Cumulative gain from carrying charge (€)", height=280)
+    reserve_path = selected.with_name("overnight_reserve.json")
+    if reserve_path.exists():
+        reserve = json.loads(reserve_path.read_text(encoding="utf-8"))
+        changes = reserve["cash_ranges_eur"].get("carry_delta_eur")
+        with st.expander("aFRR activation and cash on matched dates"):
+            st.caption(f"{reserve['common_days']} delivery days had matched activation profiles. "
+                       f"{reserve['cash_comparison_days']} days delivered the modeled awards and restored charge "
+                       "under both activation orders and both overnight policies.")
+            if changes is not None:
+                st.metric("Carry effect on cash from reserve", f"{money(changes[0])} to {money(changes[1])}")
+
+
 def stack_study() -> None:
     paths = list((ROOT / "runs").glob("*/stack_study.json"))
     if not paths:
@@ -1047,6 +1086,7 @@ def main() -> None:
     with weather_tab:
         weather_experiment()
     with study_tab:
+        overnight_market_study()
         day_ahead_horizon()
         stack_study()
         day_ahead_study()
