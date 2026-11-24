@@ -707,10 +707,15 @@ def overnight_market_study() -> None:
     fixed.metric("Daily charge reset", money(reset["profit_eur"]))
     rolling.metric("Carry within the charge buffer", money(carry["profit_eur"]), money(carry["gain_eur"]))
     change = carry["worst_10pct_eur"] - reset["worst_10pct_eur"]
-    downside.metric("Carry cash on the worst 10% of days", money(carry["worst_10pct_eur"]), money(change))
+    marked = carry.get("worst_10pct_with_inventory_eur")
+    help_text = (f"The carry policy averaged {money(marked)} on its worst 10% of days after valuing the change "
+                 "in stored energy at the forecast price." if marked is not None else None)
+    downside.metric("Carry cash on the worst 10% of days", money(carry["worst_10pct_eur"]), money(change), help=help_text)
     if "hindsight_upper_eur" in carry:
-        st.caption(f"Hindsight ceiling with the same carry schedule and overnight commitments was "
-                   f"{money(carry['hindsight_upper_eur'])}. It uses realized prices and the modeled trade limits.")
+        ceiling = carry["hindsight_upper_eur"]
+        gap = f" The replay finished {1 - carry['profit_eur'] / ceiling:.1%} below that ceiling." if ceiling > 0 else ""
+        st.caption(f"The {money(ceiling)} hindsight ceiling uses the same day-ahead schedule and overnight "
+                   f"commitments, with realized intraday prices and modeled trade limits.{gap}")
     daily = pd.read_csv(selected.with_name("daily.csv")).pivot(index="date", columns="strategy", values="net_eur")
     gain = (daily[GUARDED_CARRY] - daily[DAILY_RESET]).cumsum().rename("gain_eur").reset_index()
     chart(px.line(gain, x="date", y="gain_eur", markers=True), y="Cumulative gain from carrying charge (€)", height=280)
@@ -722,8 +727,11 @@ def overnight_market_study() -> None:
             st.caption(f"{reserve['common_days']} delivery days had matched activation profiles. "
                        f"{reserve['cash_comparison_days']} days delivered the modeled awards and restored charge "
                        "under both activation orders and both overnight policies.")
+            st.caption(f"The daily reset failed {reserve['reset_failed_cases']} modeled activation cases. "
+                       f"Carry failed {reserve['carry_failed_cases']}.")
             if changes is not None:
-                st.metric("Carry effect on cash from reserve", f"{money(changes[0])} to {money(changes[1])}")
+                low, high = (money(value) for value in changes)
+                st.metric("Carry effect on cash from reserve", low if low == high else f"{low} to {high}")
 
 
 def stack_study() -> None:

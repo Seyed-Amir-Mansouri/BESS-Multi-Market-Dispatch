@@ -53,6 +53,26 @@ def committed_days(source, settings, asset, settlement, solver):
     return dates, blocks
 
 
+def value_overnight_inventory(daily, schedule, asset, costs):
+    """Mark the charge carried away from the common starting level at a known forecast price."""
+    forecast = schedule.loc[schedule["strategy"].eq(GUARDED_CARRY)].groupby("date").agg(
+        forward_median=("forward_price_eur_mwh", "median"),
+        level_correction=("second_day_level_correction_eur_mwh", "first"),
+    )
+    if forecast.empty or not np.isfinite(forecast.to_numpy()).all():
+        raise ValueError("The overnight inventory mark requires finite forecasts for every commitment")
+    value_per_mwh = (forecast["forward_median"].shift(-1) + forecast["level_correction"]
+                     - costs.marginal_export_eur_mwh) * asset.discharge_efficiency
+    value_per_mwh.iloc[-1] = 0.
+    value_per_mwh.index = pd.DatetimeIndex(value_per_mwh.index).strftime("%Y-%m-%d")
+    daily = daily.sort_values("date", kind="stable")
+    held_value = (daily["closing_soc_mwh"] - asset.initial_soc_mwh) * daily["date"].map(value_per_mwh)
+    if held_value.isna().any():
+        raise ValueError("The overnight inventory mark requires every committed delivery day")
+    change = held_value - held_value.groupby(daily["strategy"]).shift(fill_value=0.)
+    return daily.assign(inventory_value_change_eur=change, net_with_inventory_eur=daily["net_eur"] + change)
+
+
 def replay_window(args, book):
     source = json.loads((args.horizon / "horizon_study.json").read_text(encoding="utf-8"))
     asset, costs = Battery(**source["battery"]), TradingCosts(**source["costs"])
@@ -129,8 +149,12 @@ def replay_window(args, book):
             daily.append(row)
         print(f"Replayed both charge policies through {day:%Y-%m-%d}", flush=True)
 
-    results = pd.DataFrame(daily)
+    results = value_overnight_inventory(pd.DataFrame(daily), schedule, asset, costs)
     summary = summarize(results.assign(window="evaluation"), control=RESET)["evaluation"]
+    valued = summarize(results.assign(window="evaluation", net_eur=results["net_with_inventory_eur"]),
+                       control=RESET)["evaluation"]
+    for policy, metrics in valued.items():
+        summary[policy]["worst_10pct_with_inventory_eur"] = metrics["worst_10pct_eur"]
     if hindsight is not None:
         for policy, rows in results.groupby("strategy"):
             summary[policy].update(hindsight_feasible_eur=float(rows["hindsight_feasible_eur"].sum()),

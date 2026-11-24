@@ -6,6 +6,7 @@ import pandas as pd
 from bess_optimizer.day_ahead_horizon import ALIGNED_CARRY, CARRY, GUARDED_CARRY, RESET, simulate
 from bess_optimizer.dispatch import Battery, TradingCosts, battery_for_delivery, make_solver, solve_dispatch
 from bess_optimizer.ida1 import dispatch_after_fills
+from bess_optimizer.overnight_replay import value_overnight_inventory
 
 
 class DispatchTest(unittest.TestCase):
@@ -110,3 +111,14 @@ class DispatchTest(unittest.TestCase):
         np.testing.assert_allclose(physics.exported_mwh, [0., 0., 0.])
         with self.assertRaises(ValueError):
             battery_for_delivery(asset, pd.DataFrame({"opening_soc_mwh": [2, 2], "target_soc_mwh": [2, 3]}))
+
+    def test_overnight_inventory_uses_prior_forecast_and_preserves_total_cash(self):
+        dates = ["2026-08-01", "2026-08-02"]
+        daily = pd.DataFrame({"date": dates, "strategy": GUARDED_CARRY, "net_eur": [-50., 80.],
+                              "closing_soc_mwh": [3., 2.]})
+        plan = pd.DataFrame({"date": dates, "strategy": GUARDED_CARRY, "forward_price_eur_mwh": [200., 60.],
+                             "second_day_level_correction_eur_mwh": [-10., 0.]})
+        asset = Battery(initial_soc_mwh=2, discharge_efficiency=.9)
+        marked = value_overnight_inventory(daily, plan, asset, TradingCosts(wear_eur_mwh_discharged=10))
+        np.testing.assert_allclose(marked["inventory_value_change_eur"], [36., -36.])
+        self.assertAlmostEqual(marked["net_with_inventory_eur"].sum(), daily["net_eur"].sum())
