@@ -686,6 +686,12 @@ def five_market_hindsight() -> None:
         gap = report["gaps"].get(key, {}).get("gap_fraction")
         column.metric(label, money(report["totals"][key]), f"{gap:.1%} below ceiling" if gap is not None else None,
                       delta_color="off")
+    totals = report["totals"]
+    best_found, upper = totals["full_five_market_feasible_eur"], totals["full_five_market_eur"]
+    actual = totals["rolling_eur"]
+    if 0 < actual <= best_found <= upper and round(1 - actual / best_found, 3) != round(1 - actual / upper, 3):
+        st.caption(f"The five-market gap is between {1 - actual / best_found:.1%} and {1 - actual / upper:.1%} "
+                   "given the best hindsight solution found and the solver's upper bound.")
     st.caption("Hindsight can choose which modeled orders to fill. It uses the same quote prices and volume caps, "
                "with extra freedom to size trades and time the final charge correction.")
     if report["fractional_lots"]:
@@ -899,7 +905,8 @@ def main() -> None:
                       "continuous_recovery_july_near_gate": "Continuous recovery · July near market close",
                       "rolling_continuous_july": "Rolling continuous trading · July",
                       "rolling_continuous_august": "Rolling continuous trading · August 1–16",
-                      "rolling_continuous_august_sessions": "Rolling continuous trading · August 1–16 · Both session files"}
+                      "rolling_continuous_august_sessions": "Rolling continuous trading · August 1–16 · Both session files",
+                      "rolling_continuous_august_extended": "Rolling continuous trading · August 1–26"}
             indices = {path.parent.name: i for i, path in enumerate(options)}
             preferred = next((indices[key] for key in ("auction_stack_november", "ida1_recovery_november", "ida1")
                               if key in indices), 0)

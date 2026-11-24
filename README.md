@@ -160,6 +160,8 @@ The comparison uses the simulated order limit as the fill price. By default, mod
 
 Run `python -m bess_optimizer.five_market_benchmark --solver highs --time-limit 12 --fractional-lots` to compare that replay against hindsight on identical August delivery dates and the same trade archive. One benchmark keeps the replay's day-ahead schedule. The other can plan the day-ahead schedule and all later trades together. Both use the replay's quote prices, order size caps, transaction timing and trading fees. They enforce the realized schedule's power, inventory and terminal charge limits after each trading window. Hindsight can select which modeled orders to fill and time a one-direction charge correction after the last market close. It needs to handle only the realized fill outcomes. The Profit gap tab reports certified profit ceilings under these assumptions. The time limit applies to each solve. Allow more solve time for a tighter ceiling. Omit `--fractional-lots` to require the actual lot increment. With divisible lots enabled, the report's `*_feasible_eur` values describe solutions to the relaxed model.
 
+OMIE can extend the monthly files as additional sessions become public. Save each revision at a separate path to reproduce earlier reports. Pass the same `--archive` to `rolling_continuous` and `five_market_benchmark`. The benchmark checks the archive hash against the replay. When the solver has a range for the five-market hindsight result, the Profit gap tab shows the gap implied by the best solution found and by its upper bound.
+
 ## Balancing forecasts and physical reserve
 
 ```powershell
