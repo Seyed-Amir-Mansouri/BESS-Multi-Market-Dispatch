@@ -707,7 +707,8 @@ def auction_quote_comparison() -> None:
     if not paths:
         return
     reports = {path: json.loads(path.read_text(encoding="utf-8")) for path in paths}
-    paths.sort(key=lambda path: (reports[path]["last"], reports[path]["days"]), reverse=True)
+    paths.sort(key=lambda path: (reports[path]["last"], reports[path]["days"], reports[path]["curve_band_eur_mwh"] is None),
+               reverse=True)
 
     def label(path):
         report = reports[path]
