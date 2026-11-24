@@ -820,17 +820,25 @@ def five_market_hindsight() -> None:
     report = reports[selected]
     labels = {"rolling_eur": "Rolling strategy", "fixed_five_market_eur": "Ceiling · same day-ahead schedule",
               "full_five_market_eur": "Ceiling · all five markets"}
-    metrics = st.columns(len(labels))
-    for column, (key, label) in zip(metrics, labels.items(), strict=True):
-        gap = report["gaps"].get(key, {}).get("gap_fraction")
-        column.metric(label, money(report["totals"][key]), f"{gap:.1%} below ceiling" if gap is not None else None,
-                      delta_color="off")
     totals = report["totals"]
-    best_found, upper = totals["full_five_market_feasible_eur"], totals["full_five_market_eur"]
     actual = totals["rolling_eur"]
-    if 0 < actual <= best_found <= upper and round(1 - actual / best_found, 3) != round(1 - actual / upper, 3):
-        st.caption(f"The five-market gap is between {1 - actual / best_found:.1%} and {1 - actual / upper:.1%} "
-                   "given the best hindsight solution found and the solver's upper bound.")
+    best_found, upper = totals["full_five_market_feasible_eur"], totals["full_five_market_eur"]
+    gap = report["gaps"]["full_five_market_eur"]["gap_fraction"]
+    if 0 < actual <= best_found <= upper and f"{1 - actual / best_found:.1%}" != f"{gap:.1%}":
+        gap_label = f"{1 - actual / best_found:.1%}–{gap:.1%} below perfect foresight"
+        capture_label = f"{actual / upper:.1%}–{actual / best_found:.1%} of hindsight profit"
+    else:
+        gap_label = f"{gap:.1%} below ceiling" if gap is not None else None
+        capture_label = None
+    metrics = st.columns(len(labels))
+    fixed_gap = report["gaps"]["fixed_five_market_eur"]["gap_fraction"]
+    fixed_label = f"{fixed_gap:.1%} below ceiling" if fixed_gap is not None else None
+    for column, (key, label), detail in zip(metrics, labels.items(), (capture_label, fixed_label, gap_label), strict=True):
+        column.metric(label, money(totals[key]), detail, delta_color="off")
+    st.caption("This comparison covers day-ahead, the three intraday auctions and continuous intraday trading. "
+               "aFRR is reported separately in Balancing.")
+    if capture_label is not None:
+        st.caption("The gap range uses the best hindsight solution found and the solver's upper bound.")
     st.caption("Hindsight can choose which modeled orders to fill. It uses the same quote prices and volume caps, "
                "with extra freedom to size trades and time the final charge correction.")
     if report["fractional_lots"]:
