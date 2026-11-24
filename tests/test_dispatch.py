@@ -34,6 +34,19 @@ class DispatchTest(unittest.TestCase):
         self.assertGreater(risk_neutral.exported_mwh.sum(), 1)
         np.testing.assert_allclose(defensive.exported_mwh, 0, atol=1e-8)
 
+    def test_relative_cvar_protects_profit_against_the_reference_in_each_path(self):
+        prices = np.array([[0., 2., 20.], [0., 100., 12.]])
+        battery = Battery(import_mw=1, export_mw=1, usable_mwh=1, initial_soc_mwh=0,
+                          charge_efficiency=1, discharge_efficiency=1)
+        hours = np.ones(3)
+        costs = TradingCosts(wear_eur_mwh_discharged=0)
+        reference = solve_dispatch(prices[0], hours, battery, costs, self.solver)
+        absolute = solve_dispatch(prices, hours, battery, costs, self.solver, risk_weight=1)
+        relative = solve_dispatch(prices, hours, battery, costs, self.solver, risk_weight=1,
+                                  risk_reference=reference)
+        self.assertGreater(absolute.exported_mwh[1], 0)
+        np.testing.assert_allclose(relative.settle(prices, costs), reference.settle(prices, costs), atol=1e-8)
+
     def test_marginal_import_and_export_taxes_change_the_dispatch(self):
         prices = np.array([20., 40.])
         hours = np.ones(2)

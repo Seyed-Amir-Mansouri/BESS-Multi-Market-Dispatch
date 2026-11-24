@@ -548,7 +548,8 @@ def weather_experiment() -> None:
 
 
 def day_ahead_study() -> None:
-    choices = {"Monthly refits": ROOT / "runs" / "day_ahead_refits" / "study.json",
+    choices = {"Verified price shape and downside": ROOT / "runs" / "day_ahead_shape_risk" / "study.json",
+               "Monthly refits": ROOT / "runs" / "day_ahead_refits" / "study.json",
                "Price shape": ROOT / "runs" / "day_ahead_study" / "study.json"}
     choices = {label: path for label, path in choices.items() if path.exists()}
     if not choices:
@@ -571,13 +572,18 @@ def day_ahead_study() -> None:
         "capture": st.column_config.NumberColumn("Share of perfect foresight", format="percent"),
         "price_error_eur_mwh": st.column_config.NumberColumn("Average price error (€/MWh)", format="%.2f"),
     })
-    if "refits" in report:
+    probabilistic = report.get("shape_risk") or report.get("refits")
+    if probabilistic:
         st.subheader("Probabilistic forecast scores")
-        scores = pd.DataFrame.from_dict(report["refits"]["forecast_scores"][window], orient="index")
+        scores = pd.DataFrame.from_dict(probabilistic["forecast_scores"][window], orient="index")
         st.dataframe(scores, width="stretch", column_config={
             "pinball_eur_mwh": st.column_config.NumberColumn("Quantile loss (€/MWh)", format="%.2f"),
             "q10_q90_coverage": st.column_config.NumberColumn("80% interval coverage", format="percent"),
         })
+        verified = probabilistic.get("verified_history")
+        if verified:
+            st.caption(f"{verified['training_days']} confirmed training days and {verified['calibration_days']} "
+                       f"calibration days supplied {verified['complete_rank_paths']} daily scenario patterns.")
     attribution = pd.read_csv(path.with_name("attribution.csv"))
     dates = attribution.loc[attribution["window"].eq(window)].copy()
     dates["gap_eur"] = dates["perfect_eur"] - dates["current_eur"]
@@ -595,7 +601,7 @@ def day_ahead_study() -> None:
     rows["net_mw"] = (rows["exported_mwh"] - rows["imported_mwh"]) * 60 / rows["duration_minutes"]
     defaults = list(dict.fromkeys([DAY_AHEAD_CURRENT, chosen, DAY_AHEAD_PERFECT]))
     strategies = (st.multiselect("Show strategies", list(summary.index), default=defaults, key="day_ahead_refit_plot")
-                  if "refits" in report else defaults)
+                  if probabilistic else defaults)
     selected = rows.loc[rows["strategy"].isin(strategies)]
     selection = px.line(selected, x="time", y="forecast_eur_mwh", color="strategy")
     selection.update_xaxes(type="category", nticks=12)
@@ -628,6 +634,7 @@ def stack_study() -> None:
     windows = stages[stage]
     window = st.selectbox("Comparison period", list(windows), index=len(windows) - 1) if len(windows) > 1 else next(iter(windows))
     summary = pd.DataFrame.from_dict(windows[window], orient="index")
+    control = report.get("control", DAY_AHEAD_CURRENT)
     tolerance = report["max_terminal_error_mwh"]
     st.caption(f"{window} · {int(summary.iloc[0]['days'])} days · Both policies use the same bidding rules, fees, and "
                f"{tolerance:g} MWh end-of-day charge tolerance. The forecast changes the starting day-ahead schedule.")
@@ -637,7 +644,7 @@ def stack_study() -> None:
     columns = ["profit_eur", "gain_eur", "worst_10pct_eur", "capture", "imbalance_mwh"]
     st.dataframe(summary[columns].dropna(axis=1, how="all"), width="stretch", column_config={
         "profit_eur": st.column_config.NumberColumn("Net profit", format="€%.2f"),
-        "gain_eur": st.column_config.NumberColumn("Change vs current forecast", format="€%.2f"),
+        "gain_eur": st.column_config.NumberColumn(f"Change vs {control}", format="€%.2f"),
         "worst_10pct_eur": st.column_config.NumberColumn("Average on worst 10% of days", format="€%.2f"),
         "capture": st.column_config.NumberColumn("Share of perfect foresight", format="percent"),
         "imbalance_mwh": st.column_config.NumberColumn("Total imbalance (MWh)", format="%.2f"),
@@ -645,11 +652,11 @@ def stack_study() -> None:
     daily = pd.read_csv(selected.with_name("daily.csv"))
     daily = daily.loc[daily["stage"].eq(stage) & daily["window"].eq(window)]
     paired = daily.pivot(index="date", columns="strategy", values="net_eur")
-    change = (paired[report["selection"]] - paired[DAY_AHEAD_CURRENT]).rename("change_eur").reset_index()
+    change = (paired[report["selection"]] - paired[control]).rename("change_eur").reset_index()
     change["outcome"] = change["change_eur"].ge(0).map({True: "Gain", False: "Loss"})
     figure = px.bar(change, x="date", y="change_eur", color="outcome",
                     color_discrete_map={"Gain": "#167d70", "Loss": "#a4454d"})
-    chart(figure, y="Daily change vs current forecast (€)", height=280)
+    chart(figure, y=f"Daily change vs {control} (€)", height=280)
 
 
 def publication_audit(scores) -> None:

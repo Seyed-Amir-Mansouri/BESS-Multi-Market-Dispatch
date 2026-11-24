@@ -12,7 +12,7 @@ import pandas as pd
 from .auction_history import confirmed_issues, gate_times
 from .auction_stack import bid_at_gate, fit_auction, settle
 from .dispatch import Battery, TradingCosts, make_solver, solve_dispatch
-from .forecast import FEATURES, FUNDAMENTALS, QUANTILES, feature_frame, fit_forecast
+from .forecast import FEATURES, FUNDAMENTALS, QUANTILES, calibrate_paths, feature_frame, fit_forecast
 from .ida1 import AuctionAssumptions
 from .market import Market
 from .omie import atomic_write
@@ -26,6 +26,9 @@ CANDIDATES = (BLEND, SHAPE)
 WINDOWS = ("Development", "November check", "New dates")
 FIXED_RISK = "Fixed quantiles with CVaR"
 MONTHLY_RISK = "Monthly refits with CVaR"
+PUBLISHED_SHAPE = "Verified-history daily shape"
+SHAPE_RISK = "Daily-shape scenarios with CVaR"
+SHAPE_RELATIVE_RISK = "Daily-shape scenarios with relative CVaR"
 DAY_AHEAD_RISK = 0.10
 SCENARIOS = 32
 
@@ -67,20 +70,46 @@ def confirmed_prices(frame):
     return issued.groupby(frame["date"]).transform("max").where(frame["date"].isin(complete))
 
 
-def fit_published_forecast(history, calibration_start, evaluation_start):
+def published_history(history, calibration_start, evaluation_start):
     dates, known = history["date"], history["known_at"]
     train_gate = pd.Timestamp(Market.DAY_AHEAD.auction_gate(calibration_start.date()))
     evaluation_gate = pd.Timestamp(Market.DAY_AHEAD.auction_gate(evaluation_start.date()))
     train = history.loc[dates.lt(calibration_start) & known.lt(train_gate)]
     calibration = history.loc[dates.ge(calibration_start) & dates.lt(evaluation_start) & known.lt(evaluation_gate)]
-    forecast = fit_forecast(train, calibration, use_gas=False, rolling=False)
     audit = {"train_cutoff_utc": train_gate.tz_convert("UTC").isoformat(),
              "calibration_cutoff_utc": evaluation_gate.tz_convert("UTC").isoformat(),
              "calibration_start": calibration_start.date().isoformat(),
              "training_days": train["date"].nunique(), "calibration_days": calibration["date"].nunique(),
              "latest_training_issue_utc": train["known_at"].max().isoformat(),
              "latest_calibration_issue_utc": calibration["known_at"].max().isoformat()}
+    return train, calibration, audit
+
+
+def fit_published_forecast(history, calibration_start, evaluation_start):
+    train, calibration, audit = published_history(history, calibration_start, evaluation_start)
+    forecast = fit_forecast(train, calibration, use_gas=False, rolling=False)
     return forecast, calibration, audit
+
+
+def compare_shape_risk(inputs, test, train_end, calibration_end):
+    history, features = shape_features(feature_frame(*inputs, as_of=Market.DAY_AHEAD))
+    history["known_at"] = confirmed_prices(history)
+    one_day = pd.Timedelta(days=1)
+    train, calibration, audit = published_history(history, train_end + one_day, calibration_end + one_day)
+    forecast = fit_forecast(train, calibration, use_gas=False, rolling=False, min_complete_days=0)
+    evaluation = history.set_index("delivery_utc").loc[test["delivery_utc"]].reset_index()
+    combined = pd.concat([calibration, evaluation], ignore_index=True)
+    raw = forecast.raw_quantiles(combined)
+    median = np.sort(raw + forecast.offsets, axis=1)[:, 4]
+    shape = predict_shapes(train, combined, median, features)
+    shifted = raw + (0.5 * (shape - median))[:, None]
+    offsets, ranks, dates = calibrate_paths(shifted[:len(calibration)], calibration)
+    calibrated = replace(forecast, offsets=offsets, residual_paths=ranks, residual_dates=dates)
+    estimates = np.sort(shifted[len(calibration):] + offsets, axis=1)
+    paths = {day: calibrated.scenarios(estimates[rows.index], rows["quarter"].to_numpy(),
+                                      SCENARIOS, int(day.strftime("%Y%m%d")))
+             for day, rows in evaluation.groupby("date", sort=True)}
+    return estimates, paths, {**audit, "complete_rank_paths": len(dates), "daily_shape_weight": 0.5}
 
 
 def compare_refits(inputs, test, train_end, calibration_end):
@@ -147,10 +176,16 @@ def replay(test, forecasts, settings, battery, costs, solver, *, final_import_fe
         hours = rows["duration_minutes"].to_numpy() / 60
         window = prices_for_window(day, settings["development_end"], settings["comparison_end"])
         profits = {}
+        shape_prices = forecasts.get(PUBLISHED_SHAPE)
+        shape_reference = (solve_dispatch(shape_prices[rows.index], hours, battery, all_costs, solver)
+                           if shape_prices is not None else None)
         for strategy, prices in forecasts.items():
             predicted = prices[rows.index]
             paths, risk = ((scenario_paths[strategy][day], DAY_AHEAD_RISK) if strategy in scenario_paths else (predicted, 0))
-            dispatch = solve_dispatch(paths, hours, battery, all_costs, solver, risk_weight=risk)
+            dispatch = shape_reference if strategy == PUBLISHED_SHAPE else solve_dispatch(
+                paths, hours, battery, all_costs, solver, risk_weight=risk,
+                risk_reference=shape_reference if strategy == SHAPE_RELATIVE_RISK else None,
+            )
             net = dispatch.settle(actual, all_costs)
             profits[strategy] = float(net.sum())
             if strategy == BASELINE:
@@ -184,12 +219,12 @@ def daily_metrics(data, battery):
     return values.reset_index()
 
 
-def summarize(daily):
+def summarize(daily, *, control=BASELINE):
     summaries = {}
     for window, block in daily.groupby("window", sort=False):
         policies = {}
         reference = block.loc[block["strategy"].eq(REFERENCE), "net_eur"].sum()
-        base = block.loc[block["strategy"].eq(BASELINE), "net_eur"].sum()
+        base = block.loc[block["strategy"].eq(control), "net_eur"].sum()
         for strategy, rows in block.groupby("strategy", sort=False):
             income = rows["net_eur"].sort_values().to_numpy()
             mass = len(income) * 0.10
@@ -263,6 +298,12 @@ def run(args, *, asset=None):
     if getattr(args, "compare_refits", False):
         quantiles, paths, folds = compare_refits(inputs, test, train_end, calibration_end)
         candidates.update({strategy: estimates[:, 4] for strategy, estimates in quantiles.items()})
+    shape_candidates = ()
+    if getattr(args, "compare_shape_risk", False):
+        estimates, shape_paths, audit = compare_shape_risk(inputs, test, train_end, calibration_end)
+        shape_candidates = (PUBLISHED_SHAPE, SHAPE_RISK, SHAPE_RELATIVE_RISK)
+        candidates.update({name: estimates[:, 4] for name in shape_candidates})
+        paths.update({name: shape_paths for name in (SHAPE_RISK, SHAPE_RELATIVE_RISK)})
     asset = {} if asset is None else asset
     battery = Battery(**asset.get("battery", {}))
     costs = TradingCosts(**asset.get("costs", {
@@ -276,7 +317,7 @@ def run(args, *, asset=None):
                                final_import_fee_eur_mwh=assumptions.final_import_fee_eur_mwh, scenario_paths=paths)
     daily = daily_metrics(data, battery)
     summary = summarize(daily)
-    chosen = assess(summary, (*CANDIDATES, *quantiles))
+    chosen = assess(summary, (*CANDIDATES, *quantiles, *shape_candidates))
     report = {**{key: value.date().isoformat() for key, value in settings.items()},
               "selection": chosen, "summary": summary, "import_fee_eur_mwh": assumptions.final_import_fee_eur_mwh,
               "battery": asdict(battery), "costs": asdict(costs), "auction_assumptions": asdict(assumptions),
@@ -284,6 +325,9 @@ def run(args, *, asset=None):
     if folds:
         report["refits"] = {"scenarios": SCENARIOS, "risk_weight": DAY_AHEAD_RISK, "folds": folds,
                             "forecast_scores": score_quantiles(test, quantiles, settings)}
+    if shape_candidates:
+        report["shape_risk"] = {"scenarios": SCENARIOS, "risk_weight": DAY_AHEAD_RISK, "verified_history": audit,
+                                "forecast_scores": score_quantiles(test, {PUBLISHED_SHAPE: estimates}, settings)}
     if args.check_ida1:
         print("Checking the selected day-ahead forecast with the existing IDA1 policy", flush=True)
         report["ida1_check"] = check_ida1(inputs, data, settings, chosen, battery, costs, assumptions, solver)
@@ -310,6 +354,8 @@ def main():
     parser.add_argument("--asset-config", type=Path, help="JSON with battery, costs and auction_assumptions settings")
     parser.add_argument("--check-ida1", action="store_true", help="Compare both schedules using the unchanged IDA1 policy")
     parser.add_argument("--compare-refits", action="store_true", help="Compare fixed and monthly quantile models with verified auction history")
+    parser.add_argument("--compare-shape-risk", action="store_true",
+                        help="Compare verified-history shape schedules and two downside objectives")
     args = parser.parse_args()
     asset = json.loads(args.asset_config.read_text(encoding="utf-8")) if args.asset_config else None
     if args.asset_config and (not isinstance(asset, dict) or set(asset) - {"battery", "costs", "auction_assumptions"}):

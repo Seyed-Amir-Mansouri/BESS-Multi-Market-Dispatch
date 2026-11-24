@@ -145,21 +145,25 @@ def fit_forecast(train: pd.DataFrame, calibration: pd.DataFrame, *, use_gas: boo
         models.append(model)
 
     forecast = Forecast(models, features, np.zeros(len(QUANTILES)), np.empty((0, 96)), rolling)
-    raw = forecast.raw_quantiles(calibration)
+    forecast.offsets, forecast.residual_paths, forecast.residual_dates = calibrate_paths(
+        forecast.raw_quantiles(calibration), calibration, scenario_quarters, min_complete_days,
+    )
+    return forecast
+
+
+def calibrate_paths(raw, calibration, scenario_quarters=range(96), min_complete_days=10):
+    """Calibrate the supplied price marginals and recover complete daily rank paths."""
     observed = calibration["price_eur_mwh"].to_numpy()
     offsets = quantile_offsets(observed[:, None] - raw)
+    if min_complete_days == 0:
+        return offsets, np.empty((0, 96)), None
     calibrated = np.sort(raw + offsets, axis=1)
     median = calibrated[:, 4]
     width = np.maximum(calibrated[:, 6] - calibrated[:, 2], 1.0)
-    forecast.offsets = offsets
-    if min_complete_days == 0:
-        return forecast
-    calibration["residual"] = (observed - median) / width
-    residuals = calibration.pivot_table(index="date", columns="quarter", values="residual")
+    errors = calibration.assign(residual=(observed - median) / width)
+    residuals = errors.pivot_table(index="date", columns="quarter", values="residual")
     residuals = residuals.reindex(columns=scenario_quarters).dropna()
     if len(residuals) < min_complete_days:
         raise ValueError("At least ten complete calibration days are required for correlated scenarios")
     ranks = ((residuals.rank(method="average") - 0.5) / len(residuals)).reindex(columns=range(96), fill_value=0.5)
-    forecast.residual_paths = ranks.to_numpy()
-    forecast.residual_dates = pd.DatetimeIndex(residuals.index)
-    return forecast
+    return offsets, ranks.to_numpy(), pd.DatetimeIndex(residuals.index)

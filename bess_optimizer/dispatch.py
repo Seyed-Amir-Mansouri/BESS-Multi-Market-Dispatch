@@ -120,6 +120,7 @@ def solve_dispatch(
     tail_probability: float = 0.10,
     *,
     max_discharge_mwh: float | None = None,
+    risk_reference: Dispatch | None = None,
 ) -> Dispatch:
     prices = np.atleast_2d(np.asarray(scenarios, dtype=float))
     hours = np.asarray(hours, dtype=float)
@@ -141,12 +142,18 @@ def solve_dispatch(
     mean_profit = profit(model, prices.mean(axis=0))
     objective = mean_profit
     if risk_weight:
+        reference_profit = np.zeros(len(prices))
+        if risk_reference is not None:
+            if (risk_reference.imported_mwh.shape != hours.shape or risk_reference.exported_mwh.shape != hours.shape
+                    or not np.isfinite([risk_reference.imported_mwh, risk_reference.exported_mwh]).all()):
+                raise ValueError("Risk reference must cover the same delivery intervals")
+            reference_profit = risk_reference.settle(prices, costs).sum(axis=1)
         model.scenario = pyo.RangeSet(0, len(prices) - 1)
         model.threshold = pyo.Var(domain=pyo.Reals)
         model.shortfall = pyo.Var(model.scenario, domain=pyo.NonNegativeReals)
         model.tail = pyo.Constraint(
             model.scenario,
-            rule=lambda m, s: m.shortfall[s] >= m.threshold - profit(m, prices[s]),
+            rule=lambda m, s: m.shortfall[s] >= m.threshold - profit(m, prices[s]) + reference_profit[s],
         )
         lower_tail = model.threshold - sum(model.shortfall.values()) / (tail_probability * len(prices))
         objective = (1 - risk_weight) * mean_profit + risk_weight * lower_tail

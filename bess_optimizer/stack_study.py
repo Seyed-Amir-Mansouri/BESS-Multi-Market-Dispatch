@@ -17,9 +17,10 @@ from .omie import atomic_write
 
 def run(args):
     study = json.loads((args.study / "study.json").read_text(encoding="utf-8"))
-    chosen = study["selection"]
-    if chosen == BASELINE:
-        raise ValueError("The day-ahead study did not select a different forecast to compare")
+    control = getattr(args, "control", BASELINE)
+    chosen = getattr(args, "challenger", None) or study["selection"]
+    if chosen == control or REFERENCE in (chosen, control):
+        raise ValueError("Compare two distinct trading strategies")
     settings = {key: study[key] for key in ("train_end", "calibration_end")}
     settings.update(test_start=args.test_start, test_end=args.test_end, scenarios=32)
     risk_weight, terminal_error_mwh = 0.10, 2.0
@@ -38,7 +39,7 @@ def run(args):
     expected = pd.date_range(start, end)
     if not reference.index.equals(expected):
         raise ValueError("Day-ahead study does not cover the requested delivery dates")
-    paired = dispatch.loc[dispatch["strategy"].isin([BASELINE, chosen])].join(
+    paired = dispatch.loc[dispatch["strategy"].isin([control, chosen])].join(
         archive, on="delivery_utc", validate="many_to_one",
     )
     if not np.isfinite(paired[["imbalance_up", "imbalance_down"]].to_numpy()).all():
@@ -64,12 +65,12 @@ def run(args):
 
     records, benchmarks = [], []
     for progress, (day, block) in enumerate(paired.groupby("date"), start=1):
-        original = block.loc[block["strategy"].eq(BASELINE)]
+        original = block.loc[block["strategy"].eq(control)]
         oracle = auction_oracle(original["price_eur_mwh"].to_numpy(), pd.DatetimeIndex(original["delivery_utc"]),
                                 stages, day, battery, costs, assumptions, solver)
         window = original["window"].iloc[0]
         benchmarks.append({"date": day, "window": window, "day_ahead_eur": reference.at[day], "all_auctions_eur": oracle})
-        for label in (BASELINE, chosen):
+        for label in (control, chosen):
             rows = block.loc[block["strategy"].eq(label)].reset_index(drop=True)
             for result in replay_auction_day(rows, stages, day, battery, costs, assumptions, solver,
                                              risk_weight, terminal_error_mwh):
@@ -92,9 +93,9 @@ def run(args):
             value = "day_ahead_eur" if stage == DAY_AHEAD_STAGE else "all_auctions_eur"
             ideal = benchmark[["date", "window", value]].rename(columns={value: "net_eur"})
             observed = pd.concat([observed, ideal.assign(strategy=REFERENCE, imbalance_mwh=0.0)], ignore_index=True)
-        summaries[stage] = summarize(observed)
+        summaries[stage] = summarize(observed, control=control)
 
-    output = {**settings, "selection": chosen, "summary": summaries, "solver": solver[0],
+    output = {**settings, "selection": chosen, "control": control, "summary": summaries, "solver": solver[0],
               "forecast_scores": forecast_scores,
               "battery": asdict(battery), "costs": asdict(costs), "auction_assumptions": asdict(assumptions),
               "risk_weight": risk_weight, "max_terminal_error_mwh": terminal_error_mwh}
@@ -115,6 +116,8 @@ def main():
         parser.add_argument(f"--{key}", type=Path, default=Path(default))
     parser.add_argument("--test-start", default="2026-08-01")
     parser.add_argument("--test-end", default="2026-11-12")
+    parser.add_argument("--control", default=BASELINE, help="Recorded day-ahead strategy used as the control")
+    parser.add_argument("--challenger", help="Recorded day-ahead strategy to compare with the control")
     parser.add_argument("--solver", default="auto", choices=("auto", "highs", "gurobi"))
     args = parser.parse_args()
     if args.study.resolve() == args.output.resolve():
