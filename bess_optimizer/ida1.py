@@ -118,10 +118,13 @@ def price_fill_fraction(improvement, marginal_fill):
 
 
 def estimate_bid_economics(da_prices, quantiles, price_paths, volume, recovery_premiums, battery, costs, assumptions,
-                           *, acceptance_quantile=None, settle_at_limit=False, execution_buffer=0.0):
+                           *, acceptance_quantile=None, settle_at_limit=False, execution_buffer=0.0, activity_paths=None):
     buy_limit, sell_limit = auction_quote_limits(quantiles, assumptions, acceptance_quantile)
     buys = price_fill_fraction(buy_limit - price_paths - execution_buffer, assumptions.marginal_fill)
     sells = price_fill_fraction(price_paths - sell_limit - execution_buffer, assumptions.marginal_fill)
+    if activity_paths is not None:
+        buys *= activity_paths
+        sells *= activity_paths
     # Cap orders using historical liquidity, before simulating price acceptance.
     caps = np.floor(volume * assumptions.opposing_volume_share * 10 + 1e-7) / 10
     # Value a late correction using known DA prices and adverse historical imbalance premiums.

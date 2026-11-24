@@ -14,7 +14,7 @@ import pandas as pd
 
 from .auction_history import confirmed_issues
 from .auction_stack import AUCTIONS, STACK_LABELS, bid_at_gate, fit_auction, recorded_ida1, settle
-from .continuous import SPAIN, execute_order
+from .continuous import SPAIN, TRADE_NUMBER, execute_order
 from .dispatch import Battery, TradingCosts, battery_for_delivery, make_solver
 from .forecast import QUANTILES
 from .ida1 import AuctionAssumptions, BASELINE, estimate_bid_economics, make_bids, scheduled_dispatch
@@ -24,10 +24,13 @@ from .reserve_activation import activation_ledger
 
 RECENT = "Continuous trading with recent prices"
 ANCHOR = "Continuous trading with day-ahead prices"
+CALIBRATED = "Continuous trading with calibrated prices"
 STEP = pd.Timedelta(minutes=30)
 LOOKBACK = pd.Timedelta(hours=1)
 LOOKAHEAD = pd.Timedelta(hours=4)
 LATENCY = pd.Timedelta(seconds=1)
+ORDER_COLUMNS = ["strategy", "delivery_utc", "decision_utc", "expiry_utc", "last_observation_utc", "forecast_eur_mwh",
+                 "bid_mw", "limit_eur_mwh", "filled_mwh", "trade_eur", "fee_eur"]
 
 
 def archive_days(book):
@@ -56,7 +59,10 @@ def read_tape(book, name, timeline, *, prior_session=None):
     trades.columns = ["contract", "buy_area", "sell_area", "price", "mw", "stamp"]
     trades = trades.loc[trades["contract"].isin(by_contract) & trades["buy_area"].eq(SPAIN) & trades["sell_area"].eq(SPAIN)].copy()
     for field in ("price", "mw"):
-        trades[field] = pd.to_numeric(trades[field].str.replace(",", ".", regex=False), errors="raise")
+        value = trades[field]
+        if not value.str.fullmatch(TRADE_NUMBER, na=False).all():
+            raise ValueError(f"Invalid continuous trade {field} in {name}")
+        trades[field] = pd.to_numeric(value.str.replace(".", "", regex=False).str.replace(",", ".", regex=False), errors="raise")
     if not np.isfinite(trades[["price", "mw"]].to_numpy()).all() or trades["mw"].le(0).any():
         raise ValueError(f"Invalid continuous trade price or size in {name}")
     stamps = pd.to_datetime(trades["stamp"], format="%d/%m/%Y %H:%M:%S", errors="coerce")
@@ -113,8 +119,11 @@ def fills_in_window(tape, product, decision, expiry, offered_mw, limit, share, s
 
 
 def reopening_time(stage, gate):
+    return reopening_after(gate, stage[0]["ida_published_at"].max())
+
+
+def reopening_after(gate, reported):
     normal = gate + pd.Timedelta(minutes=20)
-    reported = stage[0]["ida_published_at"].max()
     return normal if pd.isna(reported) else max(normal, reported)
 
 
@@ -156,10 +165,10 @@ def reserve_award_time(day):
 
 def replay_windows(schedule, cash, entries, timeline, tape, start, stop, known_at, battery, costs,
                    assumptions, solver, risk, tolerance, recovery_start, anchor, premiums, mode, slippage,
-                   *, require_reopening_prints=False, reserve=None, activation_observer=None):
+                   *, require_reopening_prints=False, reserve=None, activation_observer=None, price_model=None):
     hours = np.full(len(timeline), 0.25)
     for decision, quantiles, volume, observed, closes in continuous_windows(
-        timeline, tape, start, stop, anchor, assumptions.opposing_volume_share, use_recent=mode == RECENT,
+        timeline, tape, start, stop, anchor, assumptions.opposing_volume_share, use_recent=mode in (RECENT, CALIBRATED),
         require_reopening_prints=require_reopening_prints,
     ):
         if known_at is not None and (pd.isna(known_at) or known_at >= decision):
@@ -173,8 +182,11 @@ def replay_windows(schedule, cash, entries, timeline, tape, start, stop, known_a
             corrective = not feasible and activation_observer.corrective_trades
             if not feasible and not corrective:
                 continue
-        economics = estimate_bid_economics(anchor, quantiles, quantiles.T, volume, premiums, battery, costs, assumptions,
-                                            settle_at_limit=True, execution_buffer=slippage)
+        paths, activity = quantiles.T, None
+        if price_model is not None:
+            quantiles, paths, activity = price_model(timeline, decision, stop, closes, anchor, quantiles, volume, observed)
+        economics = estimate_bid_economics(anchor, quantiles, paths, volume, premiums, battery, costs, assumptions,
+                                          settle_at_limit=True, execution_buffer=slippage, activity_paths=activity)
         if corrective:
             offered, limits = activation_observer.quote_correction(position, hours, battery, economics, active_reserve,
                                                                     recovery_start, tolerance, solver, costs, assumptions, risk)
@@ -202,7 +214,7 @@ def replay_windows(schedule, cash, entries, timeline, tape, start, stop, known_a
 
 def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, continuous_assumptions, solver,
                risk, tolerance, mode, slippage, *, reserve=None, reserve_known_at=None, ida1_snapshot=None,
-               recovery_start=None, activation_observer=None, quote_quantiles=(), quote_seconds=5.):
+               recovery_start=None, activation_observer=None, quote_quantiles=(), quote_seconds=5., price_model=None):
     timeline = pd.DatetimeIndex(rows["delivery_utc"])
     if not timeline.equals(pd.DatetimeIndex(Market.DAY_AHEAD.periods(day.date()))):
         raise ValueError(f"Incomplete delivery schedule for {day:%Y-%m-%d}")
@@ -221,6 +233,8 @@ def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, c
         recovery_start = max(ordinary_recovery, recovery_start)
     if activation_observer is not None and (reserve is None or activation_observer.reserve is not reserve):
         raise ValueError("The charge observer requires the cleared reserve used by the replay")
+    if (mode == CALIBRATED) != (price_model is not None):
+        raise ValueError("Calibrated continuous replay requires its fitted price model")
     if reserve is not None:
         recovery_start = max(recovery_start, reserve.recovery_start)
         if reserve_known_at is None:
@@ -239,7 +253,7 @@ def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, c
             replay_windows(schedule, cash, entries, timeline, tape, start, gate, issue, battery, costs,
                            continuous_assumptions, solver, risk, tolerance, recovery_start,
                            anchor, premiums, mode, slippage, require_reopening_prints=True, reserve=reserve,
-                           activation_observer=activation_observer)
+                           activation_observer=activation_observer, price_model=price_model)
         stage = stages[market][day]
         if market == Market.IDA1 and ida1_snapshot is not None:
             fill, value, new_ledger, issue = recorded_ida1(timeline, da, ida1_snapshot)
@@ -260,7 +274,7 @@ def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, c
         replay_windows(schedule, cash, entries, timeline, tape, max(reopening, day_ahead_known), final_close, issue, battery, costs,
                        continuous_assumptions, solver, risk, tolerance, recovery_start,
                        anchor, premiums, mode, slippage, require_reopening_prints=True, reserve=reserve,
-                       activation_observer=activation_observer)
+                       activation_observer=activation_observer, price_model=price_model)
     if activation_observer is None:
         physical = settle(rows, da, schedule, cash, battery, costs, assumptions, solver, recovery_start)
     else:
@@ -347,9 +361,7 @@ def run(args):
                                       "prior_session_tape": True, "missing_prior_session_dates": missing_prior,
                                       "fee_eur_mwh": args.fee, "volume_share": args.share,
                                       "quote_buffer_eur_mwh": args.limit_buffer, "slippage_eur_mwh": args.slippage}
-    order_fields = ["strategy", "delivery_utc", "decision_utc", "expiry_utc", "last_observation_utc", "forecast_eur_mwh",
-                    "bid_mw", "limit_eur_mwh", "filled_mwh", "trade_eur", "fee_eur"]
-    atomic_write(args.output / "orders.csv", pd.DataFrame(orders, columns=order_fields).to_csv(index=False).encode("utf-8"))
+    atomic_write(args.output / "orders.csv", pd.DataFrame(orders, columns=ORDER_COLUMNS).to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "dispatch.csv", results.to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "run.json", json.dumps(settings, indent=2).encode("utf-8"))
     print(results.groupby("strategy")["net_eur"].sum().round(2).to_string())

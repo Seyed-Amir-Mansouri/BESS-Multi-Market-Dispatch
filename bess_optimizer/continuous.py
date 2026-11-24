@@ -18,6 +18,7 @@ from .omie import atomic_write
 
 CONTINUOUS = "Day-ahead + IDA1 + IDA2 + IDA3 + continuous recovery"
 CONTRACT = re.compile(r"(\d{8} \d{2}:\d{2})-(\d{8} \d{2}:\d{2})")
+TRADE_NUMBER = re.compile(r"[+-]?(?:\d+|\d{1,3}(?:\.\d{3})+)(?:,\d+)?")
 SPAIN = "10YES-REE------0"
 
 
@@ -71,7 +72,10 @@ def read_trades(path, timeline_by_day, *, near_gate=False):
                     continue
                 stamp = pd.to_datetime(fields[10], format="%d/%m/%Y %H:%M:%S").tz_localize(MADRID).tz_convert("UTC")
                 if start <= stamp < end:
-                    price, power = (float(fields[i].replace(",", ".")) for i in (8, 9))
+                    raw = fields[8:10]
+                    if not all(TRADE_NUMBER.fullmatch(value) for value in raw):
+                        raise ValueError(f"Invalid OMIE price or volume in {date_code}")
+                    price, power = (float(value.replace(".", "").replace(",", ".")) for value in raw)
                     if not np.isfinite([price, power]).all() or power <= 0:
                         raise ValueError(f"Invalid OMIE price or volume for {date_code}")
                     trades[delivery].append((stamp, price, power))

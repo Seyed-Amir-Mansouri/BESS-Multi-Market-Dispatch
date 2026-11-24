@@ -65,7 +65,7 @@ class RollingContinuousTest(unittest.TestCase):
     def test_omits_trade_with_no_timestamp_from_archive(self):
         timeline = pd.date_range("2026-08-16T21:00:00Z", periods=2, freq="15min")
         heading = "Fecha;Contrato;AgenteC;UnidadC;ZonaC;AgenteV;UnidadV;ZonaV;Precio;Cantidad;Momento casacion;"
-        fields = "16/08/2026;20260816 23:00-20260816 23:15;;;10YES-REE------0;;;10YES-REE------0;75,50;0,25;"
+        fields = "16/08/2026;20260816 23:00-20260816 23:15;;;10YES-REE------0;;;10YES-REE------0;-1.999,31;0,25;"
         raw = f"OMIE\n\n{heading}\n{fields}16/08/2026 21:01:10;\n{fields}16/08/2026;\n*\n"
         with ZipFile(BytesIO(), mode="w") as book:
             book.writestr("trades_20260816.1", raw)
@@ -73,7 +73,7 @@ class RollingContinuousTest(unittest.TestCase):
         self.assertEqual(omitted, 1)
         stamps, prices, volumes = tape[0]
         self.assertEqual(pd.Timestamp(stamps[0], unit="ns", tz="UTC"), pd.Timestamp("2026-08-16T19:01:10Z"))
-        np.testing.assert_array_equal(prices, [75.5])
+        np.testing.assert_array_equal(prices, [-1999.31])
         np.testing.assert_array_equal(volumes, [.25])
 
     def test_tape_includes_same_delivery_from_prior_session(self):
