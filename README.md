@@ -114,6 +114,8 @@ Use `--compare-recent-shape --output runs/day_ahead_shape_recent` to test rollin
 
 Use `--compare-spread-scale --output runs/day_ahead_shape_spreads` to also test the width of the within-day price shape. The multiplier uses the median ratio of realized to forecast daily interdecile spreads over the same confirmed dates. The calculation floors the forecast spread at €5/MWh, clips the ratio to 0.75–2.5, and moves 85% toward that ratio from 1. The adjustment preserves the forecast daily median and stretches or shrinks the price differences around it. The replay tests the adjusted median schedule with the same physical limits and costs.
 
+The spread run also writes `day_ahead_price_gap_diagnostic.csv` and displays it in the Day-ahead study tab. The diagnostic supplies the realized daily median or the realized within-day price differences to the current 50% daily-shape schedule one at a time. It settles both schedules at actual prices. The two comparisons attribute sensitivity to different forecast errors and use hindsight.
+
 ## Profit gap and coordination tests
 
 Create the November paired comparison with `python -m bess_optimizer.stack_study --test-start 2026-11-01 --output runs/day_ahead_stack_november --solver highs`, then run:

@@ -11,6 +11,7 @@ import streamlit as st
 from bess_optimizer.auction_stack import STACK_LABELS
 from bess_optimizer.continuous import CONTINUOUS
 from bess_optimizer.day_ahead_study import BASELINE as DAY_AHEAD_CURRENT, REFERENCE as DAY_AHEAD_PERFECT
+from bess_optimizer.day_ahead_study import BLEND as DAY_AHEAD_SHAPE
 from bess_optimizer.gap_study import COORDINATED as COORDINATED_ORACLE, CURRENT as GAP_CURRENT, IDEAL as GAP_IDEAL
 from bess_optimizer.ida1 import BASELINE, RECOVERY, REPLAY
 from bess_optimizer.market import MADRID
@@ -563,13 +564,15 @@ def day_ahead_study() -> None:
     windows = report["summary"]
     window = st.selectbox("Test period", list(windows), index=len(windows) - 1, key="day_ahead_study_window")
     summary = pd.DataFrame.from_dict(windows[window], orient="index")
+    control = DAY_AHEAD_SHAPE if "shape_risk" in report else DAY_AHEAD_CURRENT
+    summary["gain_eur"] = summary["profit_eur"] - summary.at[control, "profit_eur"]
     chosen = report["selection"]
     days = int(summary.loc[chosen, "days"])
     st.caption(f"{days} delivery days · Same battery, wear and import costs for every strategy. "
                f"Model selected on the development period: {chosen}.")
     st.dataframe(summary.drop(columns="days"), width="stretch", column_config={
         "profit_eur": st.column_config.NumberColumn("Net profit", format="€%.2f"),
-        "gain_eur": st.column_config.NumberColumn("Change vs current", format="€%.2f"),
+        "gain_eur": st.column_config.NumberColumn(f"Change vs {control}", format="€%.2f"),
         "worst_10pct_eur": st.column_config.NumberColumn("Average on worst 10% of days", format="€%.2f"),
         "capture": st.column_config.NumberColumn("Share of perfect foresight", format="percent"),
         "price_error_eur_mwh": st.column_config.NumberColumn("Average price error (€/MWh)", format="%.2f"),
@@ -586,6 +589,19 @@ def day_ahead_study() -> None:
         if verified:
             st.caption(f"{verified['training_days']} confirmed training days and {verified['calibration_days']} "
                        f"calibration days supplied {verified['complete_rank_paths']} daily scenario patterns.")
+    diagnostic_path = path.with_name("day_ahead_price_gap_diagnostic.csv")
+    if diagnostic_path.exists():
+        diagnostic = pd.read_csv(diagnostic_path)
+        diagnostic = diagnostic.loc[diagnostic["window"].eq(window)]
+        if not diagnostic.empty:
+            totals = diagnostic.sum(numeric_only=True)
+            st.subheader("Effect of knowing part of the price curve")
+            level, spreads = st.columns(2)
+            level.metric("Profit change with the true daily price level",
+                         money(totals["perfect_level_eur"] - totals["baseline_eur"]))
+            spreads.metric("Profit change with the true price differences within the day",
+                           money(totals["perfect_relative_spreads_eur"] - totals["baseline_eur"]))
+            st.caption("Each test gives the current schedule optimizer one piece of future price information and settles at actual prices.")
     attribution = pd.read_csv(path.with_name("attribution.csv"))
     dates = attribution.loc[attribution["window"].eq(window)].copy()
     dates["gap_eur"] = dates["perfect_eur"] - dates["current_eur"]
@@ -601,7 +617,7 @@ def day_ahead_study() -> None:
     rows = dispatch.loc[dispatch["date"].eq(day)].copy()
     rows["time"] = local_times(rows)
     rows["net_mw"] = (rows["exported_mwh"] - rows["imported_mwh"]) * 60 / rows["duration_minutes"]
-    defaults = list(dict.fromkeys([DAY_AHEAD_CURRENT, chosen, DAY_AHEAD_PERFECT]))
+    defaults = list(dict.fromkeys([control, chosen, DAY_AHEAD_PERFECT]))
     strategies = (st.multiselect("Show strategies", list(summary.index), default=defaults, key="day_ahead_refit_plot")
                   if probabilistic else defaults)
     selected = rows.loc[rows["strategy"].isin(strategies)]

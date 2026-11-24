@@ -268,6 +268,24 @@ def daily_metrics(data, battery):
     return values.reset_index()
 
 
+def diagnose_price_shape(data, battery, costs, solver, *, final_import_fee_eur_mwh):
+    """Give the optimizer the realized price level or within-day curve in isolation."""
+    all_costs = replace(costs, import_eur_mwh=costs.import_eur_mwh + final_import_fee_eur_mwh)
+    records = []
+    selected = data.loc[data["strategy"].eq(BLEND)]
+    for day, rows in selected.groupby("date", sort=True):
+        actual, predicted = rows[["price_eur_mwh", "forecast_eur_mwh"]].to_numpy().T
+        hours = rows["duration_minutes"].to_numpy() / 60
+        level_error = np.median(actual) - np.median(predicted)
+        record = {"date": day, "window": rows["window"].iat[0], "baseline_eur": float(rows["net_eur"].sum())}
+        for name, prices in (("perfect_level_eur", predicted + level_error),
+                             ("perfect_relative_spreads_eur", actual - level_error), ("perfect_fully_eur", actual)):
+            schedule = solve_dispatch(prices, hours, battery, all_costs, solver)
+            record[name] = float(schedule.settle(actual, all_costs).sum())
+        records.append(record)
+    return pd.DataFrame(records)
+
+
 def summarize(daily, *, control=BASELINE):
     summaries = {}
     for window, block in daily.groupby("window", sort=False):
@@ -396,7 +414,12 @@ def run(args, *, asset=None):
         print("Checking the selected day-ahead forecast with the existing IDA1 policy", flush=True)
         report["ida1_check"] = check_ida1(inputs, data, settings, chosen, battery, costs, assumptions, solver)
         print(pd.DataFrame.from_dict(report["ida1_check"], orient="index").round(3).to_string())
-    for name, table in (("dispatch.csv", data), ("daily.csv", daily), ("attribution.csv", attribution)):
+    tables = {"dispatch.csv": data, "daily.csv": daily, "attribution.csv": attribution}
+    if spread_scale:
+        tables["day_ahead_price_gap_diagnostic.csv"] = diagnose_price_shape(
+            data, battery, costs, solver, final_import_fee_eur_mwh=assumptions.final_import_fee_eur_mwh,
+        )
+    for name, table in tables.items():
         atomic_write(args.output / name, table.to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "study.json", json.dumps(report, indent=2).encode("utf-8"))
     for window, summary_rows in summary.items():
