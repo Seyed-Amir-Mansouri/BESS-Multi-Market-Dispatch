@@ -260,6 +260,7 @@ def balancing_screen() -> None:
     reserve_trading_replay()
     historical_afrr_awards()
     combined_reserve_replay()
+    afrr_energy_offer_study()
     charge_feedback_study()
 
 
@@ -406,6 +407,35 @@ def combined_reserve_replay() -> None:
         opportunity.metric("Gap with the same aFRR awards" if low is not None else "Gap to ceiling", gap)
         st.caption("Hindsight starts from the same day-ahead and IDA1 positions and reserve awards. It knows later fills and activations, "
                    "and can place fractional lots. The ceiling applies to the same delivery days with a fully delivered activation profile.")
+
+
+def afrr_energy_offer_study() -> None:
+    reports = {}
+    for path in (ROOT / "runs").glob("*/reserve_replay.json"):
+        run = json.loads(path.read_text(encoding="utf-8"))
+        if "energy_offer_sensitivity" in run:
+            reports[path] = run
+    if not reports:
+        return
+    st.subheader("aFRR backup energy offers")
+    path = st.selectbox("Backup energy test dates", sorted(reports, key=lambda p: reports[p]["first"], reverse=True),
+                        format_func=lambda p: f"{reports[p]['first']} to {reports[p]['last']}")
+    study = reports[path]["energy_offer_sensitivity"]
+    cash_range = study["paired_cash_change_eur"]
+    cash = "—"
+    if cash_range is not None:
+        low, high = cash_range
+        cash = money(low) if abs(high - low) < .01 else f"{money(low)} to {money(high)}"
+    change, deliveries, days = st.columns(3)
+    change.metric("Estimated change in activation and recovery cash", cash)
+    deliveries.metric("Full delivery and charge recovery", f"{study['fully_delivered_cases']} / {study['cases']}")
+    days.metric("Matched delivery days", study["matched_days"])
+    st.caption("Backup offers cover the simulated reserve awards. They use the known energy schedule and an earlier forecast "
+               "of charge recovery prices. Historical average prices approximate which offers would be called. The "
+               "estimate uses simulated activation and recovery at the same capacity awards.")
+    offers = path.with_name("afrr_energy_offers.csv")
+    if offers.exists():
+        st.download_button("Download backup energy offers", offers.read_bytes(), file_name=offers.name, mime="text/csv")
 
 
 def charge_feedback_study() -> None:

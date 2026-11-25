@@ -10,12 +10,13 @@ from zipfile import ZipFile
 import numpy as np
 import pandas as pd
 
+from .afrr_energy import EnergyPriceLimits, backup_offers, effective_price_profile
 from .auction_stack import AUCTIONS, STACK_LABELS, fit_auction, replay_auction_day
 from .continuous_forecast_study import CALIBRATION_ARCHIVE, TRAIN_ARCHIVE, digest, reproduce_model
 from .dispatch import DELIVERY_SOC_COLUMNS, Battery, TradingCosts, battery_for_delivery, make_solver
 from .five_market_benchmark import FixedReserve, available_batches, check_continuous_fills, solve_benchmark
 from .ida1 import BASELINE, AuctionAssumptions, dispatch_after_fills
-from .market import continuous_gate
+from .market import afrr_backup_deadline, continuous_gate
 from .omie import atomic_write
 from .reserve import QUARTER_HOURS, stress_margins
 from .reserve_activation import ActivationObserver, provider_profiles, replay_profile, system_profiles
@@ -138,12 +139,16 @@ def run(args):
         raise ValueError("Charge feedback comparison needs activation history")
     if (args.corrective_trades or args.cost_aware_correction) and not args.soc_feedback:
         raise ValueError("Correction comparisons require --soc-feedback")
+    if args.energy_price_limits and not (args.capacity_awards and (args.provider_activations or args.system_activations)):
+        raise ValueError("aFRR energy offer sensitivity needs modeled awards and observed activation profiles")
     with (ZipFile(args.continuous_archive) if args.continuous_archive else nullcontext()) as tape:
         run_replay(args, tape)
 
 
 def run_replay(args, book):
     compare_correction = args.corrective_trades or args.cost_aware_correction
+    energy_limits = (EnergyPriceLimits(**json.loads(args.energy_price_limits.read_text(encoding="utf-8-sig")))
+                     if args.energy_price_limits else None)
     settings = json.loads((args.baseline / "run.json").read_text(encoding="utf-8"))
     screen = json.loads((args.reserve / "reserve_screen.json").read_text(encoding="utf-8"))
     recovery_quarters = screen.get("recovery_quarters", 0)
@@ -188,7 +193,7 @@ def run_replay(args, book):
             model = reproduce_model(continuous_study, args.train_archive, args.calibration_archive, hashes, auctions, config,
                                     pd.Timestamp(continuous_study["first"]))
         tape_names, history = archive_days(book), recovery_history(archive, auctions)
-    elif args.cost_aware_correction:
+    elif args.cost_aware_correction or energy_limits is not None:
         history = recovery_history(archive, auctions)
     stages = {market: fit_auction(auctions, esios, gas, market, archive, settings)[0] for market in AUCTIONS}
     dispatch, offers = (pd.read_csv(path, parse_dates=["date"]) for path in (
@@ -220,6 +225,12 @@ def run_replay(args, book):
     missing_tape, missing_prior, orders, combined, bounds = [], [], [], [], []
     feedback_cases, feedback_decisions, feedback_intervals = [], [], []
     corrective_cases, corrective_decisions = [], []
+    energy_quotes, energy_cases = [], []
+    if energy_limits is not None:
+        proof = pd.read_csv(args.reserve / "reserve_daily.csv")
+        issue_times = proof.loc[proof["duration_minutes"].eq(args.minutes)].set_index("date")["last_position_issue_utc"]
+        if not issue_times.index.is_unique:
+            raise ValueError("aFRR offer pricing needs one confirmed energy position time per day")
     for day, booked in offers.groupby("date", sort=True):
         delivery_date = day.date().isoformat()
         if book is not None and day not in tape_names:
@@ -318,6 +329,16 @@ def run_replay(args, book):
         if receipts is not None:
             daily[-1].update(simulated_capacity_eur=receipts, offered_mw_intervals=float(sizes.sum()),
                              awarded_mw_intervals=float(awarded.sum()))
+        if energy_limits is not None:
+            periods = pd.DatetimeIndex(rows["delivery_utc"])
+            prices = forecast_recovery_prices(history, day, periods, rows["price_eur_mwh"].to_numpy(), recovery)
+            decision = pd.Timestamp(afrr_backup_deadline(day.date())).tz_convert("UTC") - pd.Timedelta(minutes=5)
+            quotes, ledger = backup_offers(
+                day.date(), periods, booked["scheduled_mwh"].to_numpy(), awarded, battery, costs, prices[recovery:],
+                energy_limits, award_received_at=reserve_award_time(day),
+                position_known_at=pd.Timestamp(issue_times.at[delivery_date]), decision_at=decision,
+            )
+            energy_quotes.extend(ledger)
         for profile_date, profile in profiles.items():
             if len(profile[0]) != len(rows):
                 continue
@@ -327,6 +348,14 @@ def run_replay(args, book):
                 keys = {"date": delivery_date, "profile_date": profile_date, "export_first": export_first}
                 margin = receipts + daily[-1]["energy_eur"] - daily[-1]["control_energy_eur"] + summary["energy_delta_eur"]
                 activation_cases.append({**keys, **summary, "margin_eur": margin if summary["fully_delivered"] else None})
+                if energy_limits is not None:
+                    filtered = effective_price_profile(profile, quotes)
+                    priced, _ = replay_profile(direct_protected, awarded, filtered, battery, costs, recovery,
+                                               export_first=export_first)
+                    energy_cases.append({**keys, **priced, "original_fully_delivered": summary["fully_delivered"],
+                                         "original_requested_mwh": summary["requested_mwh"],
+                                         "original_energy_delta_eur": summary["energy_delta_eur"],
+                                         "price_policy_change_eur": priced["energy_delta_eur"] - summary["energy_delta_eur"]})
                 if delivery_date == profile_date:
                     activation_intervals.append(ledger.assign(**keys))
                     if args.soc_feedback:
@@ -436,6 +465,22 @@ def run_replay(args, book):
                                             "gap_lower_fraction": (totals["feasible_eur"] - totals["replay_eur"]) / totals["feasible_eur"]
                                             if totals["feasible_eur"] > 0 else None}
         atomic_write(args.output / "fixed_award_hindsight.csv", gap.to_csv(index=False).encode("utf-8"))
+    if energy_limits is not None:
+        cases = pd.DataFrame(energy_cases)
+        same_day = cases.loc[cases["date"].eq(cases["profile_date"])]
+        passed = same_day.loc[same_day["fully_delivered"] & same_day["original_fully_delivered"]]
+        both_orders = passed.groupby("date")["export_first"].nunique()
+        paired = passed.loc[passed["date"].isin(both_orders.index[both_orders.eq(2)])]
+        totals = paired.groupby("export_first")["price_policy_change_eur"].sum()
+        report["energy_offer_sensitivity"] = {"cases": len(cases), "fully_delivered_cases": int(cases["fully_delivered"].sum()),
+                                              "offered_mw_intervals": float(sum(row["offered_mw"] for row in energy_quotes)),
+                                              "clipped_quotes": sum(bool(row["price_was_clipped"]) for row in energy_quotes),
+                                              "matched_days": int(paired["date"].nunique()),
+                                              "paired_cash_change_eur": [float(totals.min()), float(totals.max())] if len(totals) else None,
+                                              "profile_source": profile_source, "limits": vars(energy_limits),
+                                              "award_timing": "normal schedule, no receipt time", "acceptance": "quarter-hour effective-price proxy"}
+        atomic_write(args.output / "afrr_energy_offers.csv", pd.DataFrame(energy_quotes).to_csv(index=False).encode("utf-8"))
+        atomic_write(args.output / "afrr_energy_offer_cases.csv", cases.to_csv(index=False).encode("utf-8"))
     if args.soc_feedback:
         if not feedback_cases:
             raise ValueError("Charge feedback requires at least one matched same-day activation path")
@@ -502,6 +547,8 @@ def main():
     parser.add_argument("--train-archive", type=Path, default=TRAIN_ARCHIVE, help="Training tape for the calibrated continuous study")
     parser.add_argument("--calibration-archive", type=Path, default=CALIBRATION_ARCHIVE, help="Calibration tape for the calibrated continuous study")
     parser.add_argument("--hindsight-seconds", type=int, help="Time per day for the fixed day-ahead, IDA1 and reserve hindsight ceiling")
+    parser.add_argument("--energy-price-limits", type=Path,
+                        help="JSON bounds for the aFRR backup energy offer price sensitivity")
     parser.add_argument("--soc-feedback", action="store_true", help="Compare trading with simulated charge observations at each decision")
     correction = parser.add_mutually_exclusive_group()
     correction.add_argument("--corrective-trades", action="store_true", help="Test risk-reducing bids when the charge guard flags existing commitments")
