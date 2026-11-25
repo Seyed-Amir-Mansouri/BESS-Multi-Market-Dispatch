@@ -25,12 +25,14 @@ from .reserve_activation import activation_ledger
 RECENT = "Continuous trading with recent prices"
 ANCHOR = "Continuous trading with day-ahead prices"
 CALIBRATED = "Continuous trading with calibrated prices"
+ADAPTIVE = "Continuous trading with optimized limits"
+CONTINUOUS_QUOTE_LEVELS = (.25, .50, .75, .90)
 STEP = pd.Timedelta(minutes=30)
 LOOKBACK = pd.Timedelta(hours=1)
 LOOKAHEAD = pd.Timedelta(hours=4)
 LATENCY = pd.Timedelta(seconds=1)
 ORDER_COLUMNS = ["strategy", "delivery_utc", "decision_utc", "expiry_utc", "last_observation_utc", "forecast_eur_mwh",
-                 "bid_mw", "limit_eur_mwh", "filled_mwh", "trade_eur", "fee_eur"]
+                 "bid_mw", "limit_eur_mwh", "filled_mwh", "trade_eur", "fee_eur", "quote_solver_status"]
 
 
 def archive_days(book):
@@ -165,10 +167,11 @@ def reserve_award_time(day):
 
 def replay_windows(schedule, cash, entries, timeline, tape, start, stop, known_at, battery, costs,
                    assumptions, solver, risk, tolerance, recovery_start, anchor, premiums, mode, slippage,
-                   *, require_reopening_prints=False, reserve=None, activation_observer=None, price_model=None):
+                   *, require_reopening_prints=False, reserve=None, activation_observer=None, price_model=None,
+                   quote_seconds=2.):
     hours = np.full(len(timeline), 0.25)
     for decision, quantiles, volume, observed, closes in continuous_windows(
-        timeline, tape, start, stop, anchor, assumptions.opposing_volume_share, use_recent=mode in (RECENT, CALIBRATED),
+        timeline, tape, start, stop, anchor, assumptions.opposing_volume_share, use_recent=mode in (RECENT, CALIBRATED, ADAPTIVE),
         require_reopening_prints=require_reopening_prints,
     ):
         if known_at is not None and (pd.isna(known_at) or known_at >= decision):
@@ -187,14 +190,22 @@ def replay_windows(schedule, cash, entries, timeline, tape, start, stop, known_a
             quantiles, paths, activity = price_model(timeline, decision, stop, closes, anchor, quantiles, volume, observed)
         economics = estimate_bid_economics(anchor, quantiles, paths, volume, premiums, battery, costs, assumptions,
                                           settle_at_limit=True, execution_buffer=slippage, activity_paths=activity)
+        audit = {}
         if corrective:
             offered, limits = activation_observer.quote_correction(position, hours, battery, economics, active_reserve,
                                                                     recovery_start, tolerance, solver, costs, assumptions, risk)
             fills = np.zeros(len(timeline))
         else:
+            choices = ()
+            if mode == ADAPTIVE:
+                choices = tuple(estimate_bid_economics(
+                    anchor, quantiles, paths, volume, premiums, battery, costs, assumptions,
+                    acceptance_quantile=q, settle_at_limit=True, execution_buffer=slippage, activity_paths=activity,
+                ) for q in CONTINUOUS_QUOTE_LEVELS)
             planned = scheduled_dispatch(position, hours, battery, solver)
             offered, limits = make_bids(planned, hours, quantiles, battery, costs, assumptions, solver, economics,
-                                       risk, tolerance, recovery_start=recovery_start, reserve=active_reserve)
+                                       risk, tolerance, recovery_start=recovery_start, reserve=active_reserve,
+                                       quote_options=choices, quote_audit=audit, quote_seconds=quote_seconds)
         for t in np.flatnonzero(offered):
             expiry = min(decision + STEP, stop, closes[t])
             fill = fills_in_window(tape, t, decision, expiry, offered[t], limits[t], assumptions.opposing_volume_share, slippage)
@@ -207,14 +218,15 @@ def replay_windows(schedule, cash, entries, timeline, tape, start, stop, known_a
             entries.append({"strategy": mode, "delivery_utc": timeline[t], "decision_utc": decision, "expiry_utc": expiry,
                             "last_observation_utc": observed[t], "forecast_eur_mwh": quantiles[t, 4],
                             "bid_mw": offered[t], "limit_eur_mwh": limits[t], "filled_mwh": fill,
-                            "trade_eur": value, "fee_eur": fee})
+                            "trade_eur": value, "fee_eur": fee, "quote_solver_status": audit.get("status")})
         if corrective:
             activation_observer.record_correction(position, active_reserve, hours, battery, recovery_start, tolerance, offered, fills)
 
 
 def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, continuous_assumptions, solver,
                risk, tolerance, mode, slippage, *, reserve=None, reserve_known_at=None, ida1_snapshot=None,
-               recovery_start=None, activation_observer=None, quote_quantiles=(), quote_seconds=5., price_model=None):
+               recovery_start=None, activation_observer=None, quote_quantiles=(), quote_seconds=5., price_model=None,
+               continuous_quote_seconds=2.):
     timeline = pd.DatetimeIndex(rows["delivery_utc"])
     if not timeline.equals(pd.DatetimeIndex(Market.DAY_AHEAD.periods(day.date()))):
         raise ValueError(f"Incomplete delivery schedule for {day:%Y-%m-%d}")
@@ -253,7 +265,7 @@ def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, c
             replay_windows(schedule, cash, entries, timeline, tape, start, gate, issue, battery, costs,
                            continuous_assumptions, solver, risk, tolerance, recovery_start,
                            anchor, premiums, mode, slippage, require_reopening_prints=True, reserve=reserve,
-                           activation_observer=activation_observer, price_model=price_model)
+                           activation_observer=activation_observer, price_model=price_model, quote_seconds=continuous_quote_seconds)
         stage = stages[market][day]
         if market == Market.IDA1 and ida1_snapshot is not None:
             fill, value, new_ledger, issue = recorded_ida1(timeline, da, ida1_snapshot)
@@ -274,7 +286,7 @@ def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, c
         replay_windows(schedule, cash, entries, timeline, tape, max(reopening, day_ahead_known), final_close, issue, battery, costs,
                        continuous_assumptions, solver, risk, tolerance, recovery_start,
                        anchor, premiums, mode, slippage, require_reopening_prints=True, reserve=reserve,
-                       activation_observer=activation_observer, price_model=price_model)
+                       activation_observer=activation_observer, price_model=price_model, quote_seconds=continuous_quote_seconds)
     if activation_observer is None:
         physical = settle(rows, da, schedule, cash, battery, costs, assumptions, solver, recovery_start)
     else:
@@ -310,6 +322,7 @@ def run(args):
     if tolerance is None:
         raise ValueError("Use an auction baseline with an explicit terminal charge tolerance")
     solver = make_solver(args.solver)
+    comparison = ADAPTIVE if args.adaptive_quotes else ANCHOR
     dispatch = pd.read_csv(args.baseline / "dispatch.csv", parse_dates=["date"])
     dispatch["delivery_utc"] = pd.to_datetime(dispatch["delivery_utc"], utc=True, format="mixed")
     baseline = dispatch.loc[dispatch["strategy"].eq(BASELINE)].sort_values("delivery_utc")
@@ -342,18 +355,19 @@ def run(args):
             untimed_trades += untimed
             premiums = recovery_premiums(history, day)
             output.append(rows)
-            for mode in (None, ANCHOR, RECENT):
+            for mode in (None, RECENT, comparison):
                 result, ledger = replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions,
                                             continuous_assumptions, solver, risk, tolerance, mode, args.slippage,
                                             quote_quantiles=tuple(source.get("quote_quantiles", ())),
-                                            quote_seconds=source.get("quote_seconds", 5.))
+                                            quote_seconds=source.get("quote_seconds", 5.),
+                                            continuous_quote_seconds=args.continuous_quote_seconds)
                 output.append(result)
                 orders.extend(ledger)
             print(f"Replayed continuous trading on {day:%Y-%m-%d}", flush=True)
 
     results = pd.concat(output, ignore_index=True)
     settings.update(market="Auctions and rolling continuous trading", solver=solver[0])
-    settings["auction_stack"] = {**source, "strategies": [RECENT, ANCHOR, STACK_LABELS[-1], BASELINE]}
+    settings["auction_stack"] = {**source, "strategies": [RECENT, comparison, STACK_LABELS[-1], BASELINE]}
     for key in ("day_ahead_oracle_eur", "auction_oracle_eur"):
         settings["auction_stack"].pop(key, None)
     settings["rolling_continuous"] = {"archive": args.archive.name, "archive_sha256": hashlib.sha256(args.archive.read_bytes()).hexdigest(),
@@ -361,6 +375,9 @@ def run(args):
                                       "prior_session_tape": True, "missing_prior_session_dates": missing_prior,
                                       "fee_eur_mwh": args.fee, "volume_share": args.share,
                                       "quote_buffer_eur_mwh": args.limit_buffer, "slippage_eur_mwh": args.slippage}
+    if args.adaptive_quotes:
+        settings["rolling_continuous"]["adaptive_quote_levels"] = CONTINUOUS_QUOTE_LEVELS
+        settings["rolling_continuous"]["adaptive_quote_seconds"] = args.continuous_quote_seconds
     atomic_write(args.output / "orders.csv", pd.DataFrame(orders, columns=ORDER_COLUMNS).to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "dispatch.csv", results.to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "run.json", json.dumps(settings, indent=2).encode("utf-8"))
@@ -382,10 +399,13 @@ def main():
     parser.add_argument("--share", type=float, default=0.01)
     parser.add_argument("--limit-buffer", type=float, default=3.0)
     parser.add_argument("--slippage", type=float, default=2.0)
+    parser.add_argument("--adaptive-quotes", action="store_true", help="Compare recent-price fixed limits with optimized limits")
+    parser.add_argument("--continuous-quote-seconds", type=float, default=2., help="Solver time per continuous quote decision")
     args = parser.parse_args()
     if args.start is not None and args.end is not None and args.start > args.end:
         parser.error("The first delivery date must be no later than the last")
     if (args.output.resolve() == args.baseline.resolve() or not 0 < args.share <= 1
+            or not np.isfinite(args.continuous_quote_seconds) or args.continuous_quote_seconds <= 0
             or not all(np.isfinite(value) and value >= 0 for value in (args.fee, args.limit_buffer, args.slippage))):
         parser.error("Use separate input and output folders, a positive volume share, and finite nonnegative prices")
     run(args)

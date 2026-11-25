@@ -31,6 +31,12 @@ class FiveMarketBenchmarkTest(unittest.TestCase):
                               "Continuous")
         self.assertAlmostEqual(self.plan([window]), 48.0)
 
+    def test_hindsight_cannot_combine_the_best_limit_with_another_quotes_fill_size(self):
+        time = pd.Timestamp("2026-08-03T20:00:00Z")
+        offer = Opportunity(0, 0., 1., 0., 100., sell_tiers=((.5, 100.), (1., 60.)))
+        offset = Opportunity(1, 1., 0., 0., 0.)
+        self.assertAlmostEqual(self.plan([TradingBatch(time, (offer, offset), "Continuous")]), 60.)
+
     def test_hindsight_contains_an_adaptive_bid_that_could_not_fill_at_the_fixed_limit(self):
         timeline = pd.date_range("2026-08-03", periods=2, freq="15min", tz="UTC")
         rows = pd.DataFrame({"ida_status": "cleared", "ida_price": -20., "ida_buy_volume": 0., "ida_sell_volume": 8.},

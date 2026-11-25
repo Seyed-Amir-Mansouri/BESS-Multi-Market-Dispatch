@@ -18,7 +18,7 @@ from bess_optimizer.day_ahead_study import BLEND as DAY_AHEAD_SHAPE
 from bess_optimizer.gap_study import COORDINATED as COORDINATED_ORACLE, CURRENT as GAP_CURRENT, IDEAL as GAP_IDEAL
 from bess_optimizer.ida1 import BASELINE, RECOVERY, REPLAY
 from bess_optimizer.market import MADRID
-from bess_optimizer.rolling_continuous import ANCHOR, CALIBRATED, RECENT
+from bess_optimizer.rolling_continuous import ADAPTIVE, ANCHOR, CALIBRATED, RECENT
 
 ROOT = Path(__file__).resolve().parent
 COLORS = {
@@ -26,7 +26,7 @@ COLORS = {
     "Stochastic": "#167d70", "Stochastic + gas": "#6652bf",
     BASELINE: "#6278b0", REPLAY: "#bd7b38", RECOVERY: "#167d70",
     STACK_LABELS[1]: "#6652bf", STACK_LABELS[2]: "#167d70", CONTINUOUS: "#315e43",
-    ANCHOR: "#bd7b38", RECENT: "#6652bf", CALIBRATED: "#167d70",
+    ANCHOR: "#bd7b38", RECENT: "#6652bf", CALIBRATED: "#167d70", ADAPTIVE: "#315e43",
 }
 MARKETS = ["DA", "IDA1", "IDA2", "IDA3"]
 
@@ -849,12 +849,14 @@ def five_market_hindsight() -> None:
     if not paths:
         return
     reports = {path: json.loads(path.read_text(encoding="utf-8")) for path in paths}
-    paths.sort(key=lambda path: (bool(reports[path].get("prior_session_tape")), reports[path]["last"]), reverse=True)
+    paths.sort(key=lambda path: (bool(reports[path].get("prior_session_tape")), reports[path]["last"], reports[path]["days"]),
+               reverse=True)
     st.subheader("Five-market profit gap")
     def label(path):
         run = reports[path]
         tape = "both session files" if run.get("prior_session_tape") else "same-session file"
-        return f"{run['first']} to {run['last']} · {tape}"
+        quotes = " · Optimized limits" if "continuous_quote_levels" in run else ""
+        return f"{run['first']} to {run['last']} · {tape}{quotes}"
 
     selected = st.selectbox("Delivery dates", paths, key="five_market_hindsight",
                             format_func=label)
@@ -880,10 +882,28 @@ def five_market_hindsight() -> None:
                "aFRR is reported separately in Balancing.")
     if capture_label is not None:
         st.caption("The gap range uses the best hindsight solution found and the solver's upper bound.")
+    fixed_lower = totals["fixed_five_market_feasible_eur"]
+    fixed_upper = totals["fixed_five_market_eur"]
+    day_ahead_low = max(0., best_found - fixed_upper)
+    day_ahead_high = max(0., upper - fixed_lower)
+    if day_ahead_low > .5:
+        st.caption(f"Changing the day-ahead position adds {money(day_ahead_low)} to {money(day_ahead_high)} "
+                   "of hindsight profit compared with trading intraday around the existing day-ahead position.")
     st.caption("Hindsight can choose which modeled orders to fill. It uses the same quote prices and volume caps, "
                "with extra freedom to size trades and time the final charge correction.")
     if report["fractional_lots"]:
         st.caption("Hindsight can split trades below the market lot size. This raises the possible profit ceiling.")
+    if "adaptive_eur" in totals:
+        gap_range = report.get("adaptive_gap_range")
+        delta = totals["adaptive_eur"] - actual
+        detail = f"{'+' if delta >= 0 else '−'}€{abs(delta):,.2f} versus fixed limits"
+        st.metric("Continuous policy with optimized limits", money(totals["adaptive_eur"]), detail)
+        if gap_range is not None:
+            st.caption(f"The optimized-limit policy was {gap_range[0]:.1%}–{gap_range[1]:.1%} below the same hindsight benchmark. "
+                       "Hindsight uses one limit per contract and decision.")
+        labels["adaptive_eur"] = "Optimized continuous limits"
+    if report.get("uses_recorded_overnight_charge"):
+        st.caption("This comparison uses the recorded opening and closing charge for each delivery day.")
     daily = pd.read_csv(selected.with_name("five_market_daily.csv"))
     curves = daily.set_index("date")[list(labels)].rename(columns=labels).cumsum().reset_index()
     chart(px.line(curves, x="date", y=list(labels.values())), y="Cumulative after-cost profit (€)")

@@ -151,13 +151,15 @@ def add_quote_options(model, hours, base_net, battery, choices):
             seen = set()
             for q, choice in enumerate(choices):
                 fill = (choice.buy_paths if side < 0 else choice.sell_paths)[:, t]
-                if not fill.any() or fill.tobytes() in seen:
+                limits = choice.buy_limit if side < 0 else choice.sell_limit
+                limit = float(limits[t])
+                signature = (fill.tobytes(), limit if choice.settle_at_limit else None)
+                if not fill.any() or signature in seen:
                     continue
-                seen.add(fill.tobytes())
+                seen.add(signature)
                 key = (t, side, q)
                 values = choice.buy_value if side < 0 else choice.sell_value
-                limits = choice.buy_limit if side < 0 else choice.sell_limit
-                bids[key] = cap, fill, float(values[t]), float(limits[t])
+                bids[key] = cap, fill, float(values[t]), limit
                 grouped[side, t].append(key)
 
     model.quote = pyo.Set(initialize=tuple(bids), dimen=3)
@@ -195,9 +197,9 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
     buy_fill = np.ones(len(hours)) if economics is None else economics.buy_fill
     sell_fill = np.ones(len(hours)) if economics is None else economics.sell_fill
     if quote_options:
-        if economics is None or economics.settle_at_limit or any(
-                option.settle_at_limit or not np.array_equal(option.price_paths, economics.price_paths) for option in quote_options):
-            raise ValueError("Competing quotes require a shared auction clearing-price forecast")
+        if economics is None or any(option.settle_at_limit != economics.settle_at_limit
+                                    or not np.array_equal(option.price_paths, economics.price_paths) for option in quote_options):
+            raise ValueError("Competing quotes require shared price paths and a common settlement method")
         bids, grouped = add_quote_options(model, hours, base_net, battery, (economics, *quote_options))
         fills = {key: values[1].mean() for key, values in bids.items()}
         expected_position = {t: sum(k[1] * fills[k] * model.quote_volume[k] for k in grouped[-1, t] + grouped[1, t])
@@ -308,7 +310,8 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
         def path_shortfall(m, s):
             price = economics.price_paths[s]
             if quote_options:
-                cash = sum(values[1][s] * (key[1] * price[key[0]] - assumptions.fee_eur_mwh) * m.quote_volume[key]
+                cash = sum(values[1][s] * (key[1] * (values[3] if economics.settle_at_limit else price[key[0]])
+                                          - assumptions.fee_eur_mwh) * m.quote_volume[key]
                            for key, values in bids.items())
                 return m.tail_shortfall[s] >= m.tail_threshold - cash + m.recovery_cost[s]
             buy_price = economics.buy_limit if economics.settle_at_limit else price
@@ -329,7 +332,7 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
         condition = result.solver.termination_condition
         timeout = condition == pyo.TerminationCondition.maxTimeLimit
         if condition != pyo.TerminationCondition.optimal and not timeout:
-            raise RuntimeError(f"{name} returned {condition} while selecting auction quotes")
+            raise RuntimeError(f"{name} returned {condition} while selecting quotes")
         if quote_audit is not None:
             quote_audit["status"] = "fixed quotes used" if timeout and not len(result.solution) else (
                 "time limit with a feasible bid" if timeout else "optimal")

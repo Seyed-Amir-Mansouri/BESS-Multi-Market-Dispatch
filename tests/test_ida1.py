@@ -81,6 +81,22 @@ class IntradayReplayTest(unittest.TestCase):
         for realized, reference in zip(submitted, expected, strict=True):
             np.testing.assert_allclose(realized, reference, equal_nan=True)
 
+    def test_continuous_quote_keeps_a_better_limit_with_the_same_fills(self):
+        battery = Battery(charge_efficiency=1., discharge_efficiency=1.)
+        costs, assumptions = TradingCosts(wear_eur_mwh_discharged=0), AuctionAssumptions(opposing_volume_share=1.)
+        hours = np.full(2, .25)
+        baseline = solve_dispatch(np.zeros(2), hours, battery, costs, self.solver)
+        estimates = np.array([[0., 0., 10., 20., 30., 40., 50., 60., 70.], np.zeros(9)])
+        inputs = (np.zeros(2), estimates, np.array([[65., 0.], [65., 0.]]), np.array([[0., 4.], [0., 0.]]), [0., 0.])
+        fixed = estimate_bid_economics(*inputs, battery, costs, assumptions, settle_at_limit=True, execution_buffer=2.)
+        better = estimate_bid_economics(*inputs, battery, costs, assumptions, settle_at_limit=True, execution_buffer=2.,
+                                       acceptance_quantile=.25)
+        np.testing.assert_array_equal(fixed.sell_paths[:, 0], better.sell_paths[:, 0])
+        offered, prices = make_bids(baseline, hours, estimates, battery, costs, assumptions, self.solver, fixed, .2, 1.,
+                                    quote_options=(better,))
+        np.testing.assert_array_equal(offered, [4., 0.])
+        self.assertAlmostEqual(prices[0], 40.)
+
     def test_gate_is_previous_local_day_even_on_clock_change(self):
         self.assertEqual(gate_for_delivery(date(2026, 10, 25)).isoformat(), "2026-10-24T15:00:00+02:00")
         self.assertEqual(gate_for_delivery(date(2026, 10, 26)).isoformat(), "2026-10-25T15:00:00+01:00")

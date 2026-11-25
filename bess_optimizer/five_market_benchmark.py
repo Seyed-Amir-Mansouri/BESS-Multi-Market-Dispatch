@@ -14,11 +14,11 @@ import pyomo.environ as pyo
 
 from .auction_history import confirmed_issues
 from .auction_stack import AUCTIONS, STACK_LABELS, fit_auction
-from .dispatch import Battery, TradingCosts, battery_model, make_solver
-from .ida1 import AuctionAssumptions, BASELINE, auction_quote_limits, bid_limits, clear_bids, scheduled_dispatch
+from .dispatch import Battery, TradingCosts, battery_for_delivery, battery_model, make_solver
+from .ida1 import AuctionAssumptions, BASELINE, auction_quote_limits, clear_bids, scheduled_dispatch
 from .market import Market, continuous_gate
 from .omie import atomic_write
-from .rolling_continuous import RECENT, STEP, archive_days, continuous_windows, fills_in_window, read_tape, reopening_time
+from .rolling_continuous import ADAPTIVE, RECENT, STEP, archive_days, continuous_windows, fills_in_window, read_tape, reopening_time
 
 LOT_MWH = 0.025
 
@@ -30,6 +30,8 @@ class Opportunity:
     sell_mwh: float
     buy_cost: float
     sell_credit: float
+    buy_tiers: tuple[tuple[float, float], ...] = ()
+    sell_tiers: tuple[tuple[float, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -84,29 +86,43 @@ def submitted_caps(volume, battery, assumptions):
     return (np.floor(capped * 10 + 1e-7) / 10).T
 
 
-def continuous_batches(timeline, tape, start, stop, anchor, battery, assumptions, slippage):
+def quote_tiers(pairs, side):
+    """Discard quotes with both a worse price and no extra realized volume."""
+    best_volume = 0.
+    tiers = []
+    for mwh, price in sorted(pairs, key=lambda pair: (-side * pair[1], -pair[0])):
+        if mwh > best_volume:
+            best_volume = mwh
+            tiers.append((mwh, price))
+    return tuple(tiers)
+
+
+def continuous_batches(timeline, tape, start, stop, anchor, battery, assumptions, slippage, *, quote_levels=()):
     windows = continuous_windows(timeline, tape, start, stop, anchor, assumptions.opposing_volume_share,
                                  use_recent=True, require_reopening_prints=True)
     for decision, estimates, volume, _, closes in windows:
-        buy_limit = bid_limits(estimates[:, 4], -1, assumptions)
-        sell_limit = bid_limits(estimates[:, 4], 1, assumptions)
+        limits = [auction_quote_limits(estimates, assumptions, q) for q in (None, *quote_levels)]
         buy_mw, sell_mw = submitted_caps(volume, battery, assumptions)
         orders = []
         for t in np.flatnonzero((buy_mw > 0) | (sell_mw > 0)):
             expiry = min(decision + STEP, stop, closes[t])
-            buy = -fills_in_window(tape, t, decision, expiry, -buy_mw[t], buy_limit[t],
-                                   assumptions.opposing_volume_share, slippage)
-            sell = fills_in_window(tape, t, decision, expiry, sell_mw[t], sell_limit[t],
-                                   assumptions.opposing_volume_share, slippage)
-            if buy > 0 or sell > 0:
-                orders.append(Opportunity(int(t), buy, sell, buy_limit[t] + assumptions.fee_eur_mwh,
-                                          sell_limit[t] - assumptions.fee_eur_mwh))
+            buy = quote_tiers(((-fills_in_window(tape, t, decision, expiry, -buy_mw[t], price[t],
+                                                assumptions.opposing_volume_share, slippage), price[t] + assumptions.fee_eur_mwh)
+                               for price, _ in limits), -1)
+            sell = quote_tiers(((fills_in_window(tape, t, decision, expiry, sell_mw[t], price[t],
+                                                assumptions.opposing_volume_share, slippage), price[t] - assumptions.fee_eur_mwh)
+                                for _, price in limits), 1)
+            if buy or sell:
+                buy_mwh_cap, buy_price = (buy[-1][0], buy[0][1]) if buy else (0., 0.)
+                sell_mwh_cap, sell_price = (sell[-1][0], sell[0][1]) if sell else (0., 0.)
+                orders.append(Opportunity(int(t), buy_mwh_cap, sell_mwh_cap, buy_price, sell_price,
+                                          buy if len(buy) > 1 else (), sell if len(sell) > 1 else ()))
         if orders:
             yield TradingBatch(decision, tuple(orders), "Continuous")
 
 
 def available_batches(day, timeline, stages, tape, anchor, battery, auctions, continuous, slippage, *, reserve_known_at=None,
-                      quote_quantiles=()):
+                      quote_quantiles=(), continuous_quote_levels=()):
     earliest = stages[Market.IDA1][day][0]
     issue = confirmed_issues(earliest["volume_report_issued_at"], Market.DAY_AHEAD.auction_gate(day.date()))
     da_published = issue.max() if issue.notna().all() else pd.NaT
@@ -119,7 +135,7 @@ def available_batches(day, timeline, stages, tape, anchor, battery, auctions, co
             if reserve_known_at is not None:
                 start = max(start, reserve_known_at)
             yield from continuous_batches(timeline, tape, start, gate, anchor,
-                                          battery, continuous, slippage)
+                                          battery, continuous, slippage, quote_levels=continuous_quote_levels)
         orders = () if reserve_known_at is not None and market == Market.IDA1 else auction_opportunities(
             stage, timeline, battery, auctions, quote_quantiles=quote_quantiles,
         )
@@ -131,7 +147,7 @@ def available_batches(day, timeline, stages, tape, anchor, battery, auctions, co
     if pd.notna(da_published):
         last = pd.Timestamp(continuous_gate(timeline[-1]))
         yield from continuous_batches(timeline, tape, max(reopening, da_published), last, anchor,
-                                      battery, continuous, slippage)
+                                      battery, continuous, slippage, quote_levels=continuous_quote_levels)
 
 
 def reserve_meter(model, t, scheduled, reserve, battery):
@@ -230,6 +246,16 @@ def build_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
         both = [t for t, order in orders.items() if order.buy_mwh and order.sell_mwh and order.buy_cost < order.sell_credit]
         block.is_buy = pyo.Var(both, domain=pyo.Binary)
         block.choice = pyo.ConstraintList()
+        tiers = {(t, side, q): (int(round(mwh / LOT_MWH)), price)
+                 for t, order in orders.items() for side, options in ((-1, order.buy_tiers), (1, order.sell_tiers))
+                 for q, (mwh, price) in enumerate(options)}
+        if tiers:
+            block.tier = pyo.Set(initialize=tuple(tiers), dimen=3)
+            block.tier_lots = pyo.Var(block.tier, domain=lot_domain, bounds=lambda b, t, side, q: (0, tiers[t, side, q][0]))
+            block.tier_selected = pyo.Var(block.tier, domain=pyo.Binary)
+            for key, (volume, price) in tiers.items():
+                block.choice.add(block.tier_lots[key] <= volume * block.tier_selected[key])
+                trading_profit += LOT_MWH * key[1] * price * block.tier_lots[key]
         total_lots = sum(block.buy.values()) + sum(block.sell.values())
         max_lots = sum(block.buy[t].ub + block.sell[t].ub for t in orders)
         for release, submitted in pending_auctions:
@@ -266,7 +292,14 @@ def build_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
             else:
                 block.position.add(pyo.inequality(-max_buy, net, max_sell))
                 imports[t], exports[t] = (-net, 0) if high[t] <= 1e-9 else (0, net)
-            trading_profit += LOT_MWH * (order.sell_credit * block.sell[t] - order.buy_cost * block.buy[t])
+            for side, lots, options, price in ((-1, block.buy[t], order.buy_tiers, order.buy_cost),
+                                               (1, block.sell[t], order.sell_tiers, order.sell_credit)):
+                if options:
+                    keys = [(t, side, q) for q in range(len(options))]
+                    block.choice.add(lots == sum(block.tier_lots[key] for key in keys))
+                    block.choice.add(sum(block.tier_selected[key] for key in keys) <= 1)
+                else:
+                    trading_profit += LOT_MWH * side * price * lots
 
         first = min(orders)
         affected = range(first, periods)
@@ -364,8 +397,11 @@ def run(args):
         frame["delivery_utc"] = pd.to_datetime(frame["delivery_utc"], utc=True, format="mixed")
     archive = esios.set_index("delivery_utc")[["imbalance_up", "imbalance_down"]]
     stages = {market: fit_auction(auction_data, esios, gas, market, archive, settings)[0] for market in AUCTIONS}
-    battery, costs = Battery(**metadata["battery"]), TradingCosts(**metadata["costs"])
+    asset, costs = Battery(**metadata["battery"]), TradingCosts(**metadata["costs"])
     spec = metadata["auction_stack"]
+    continuous_quote_levels = tuple(config.get("adaptive_quote_levels", ()))
+    if continuous_quote_levels and ADAPTIVE not in daily:
+        raise ValueError("The adaptive comparison needs both recorded continuous policies")
     auctions = AuctionAssumptions(**spec["assumptions"])
     continuous = replace(auctions, fee_eur_mwh=config["fee_eur_mwh"], opposing_volume_share=config["volume_share"],
                          quote_buffer_eur_mwh=config["quote_buffer_eur_mwh"])
@@ -376,6 +412,7 @@ def run(args):
     with ZipFile(args.archive) as book:
         names = archive_days(book)
         for day, rows in data.loc[data["strategy"].eq(BASELINE)].groupby("date", sort=True):
+            battery = battery_for_delivery(asset, rows)
             timeline = pd.DatetimeIndex(rows["delivery_utc"])
             if not timeline.equals(pd.DatetimeIndex(Market.DAY_AHEAD.periods(day.date()))):
                 raise ValueError(f"The replay has an incomplete timeline on {day:%Y-%m-%d}")
@@ -391,7 +428,8 @@ def run(args):
             preceding = names.get(day - pd.Timedelta(days=1)) if config.get("prior_session_tape") else None
             tape, _ = read_tape(book, names[day], timeline, prior_session=preceding)
             batches = tuple(available_batches(day, timeline, stages, tape, prices, battery, auctions, continuous,
-                                               config["slippage_eur_mwh"], quote_quantiles=tuple(spec.get("quote_quantiles", ()))))
+                                               config["slippage_eur_mwh"], quote_quantiles=tuple(spec.get("quote_quantiles", ())),
+                                               continuous_quote_levels=continuous_quote_levels))
             shared = (recovery_start, spec["max_terminal_error_mwh"], battery, costs, auctions.final_import_fee_eur_mwh, solver)
             auction_only = tuple(batch for batch in batches if batch.market != "Continuous")
             options = {"fractional_lots": args.fractional_lots}
@@ -399,9 +437,10 @@ def run(args):
             fixed_five = solve_benchmark(prices, up, down, batches, *shared, fixed_day_ahead=fixed, **options)
             full_five = solve_benchmark(prices, up, down, batches, *shared, **options)
             forecast = float(daily.at[day, RECENT])
+            adaptive = float(daily.at[day, ADAPTIVE]) if continuous_quote_levels else forecast
             causal_auctions = float(daily.at[day, STACK_LABELS[-1]])
             auction_floor = max(value for value in (causal_auctions, fixed_auctions.feasible_eur) if value is not None)
-            fixed_floor = max(value for value in (forecast, auction_floor, fixed_five.feasible_eur) if value is not None)
+            fixed_floor = max(value for value in (forecast, adaptive, auction_floor, fixed_five.feasible_eur) if value is not None)
             full_floor = max(value for value in (fixed_floor, full_five.feasible_eur) if value is not None)
             if (auction_floor > fixed_auctions.upper_eur + 0.02 or fixed_floor > fixed_five.upper_eur + 0.02
                     or full_floor > full_five.upper_eur + 0.02):
@@ -411,6 +450,8 @@ def run(args):
                             "fixed_five_market_eur": fixed_five.upper_eur, "full_five_market_eur": full_five.upper_eur,
                             "fixed_auction_feasible_eur": auction_floor, "fixed_five_market_feasible_eur": fixed_floor,
                             "full_five_market_feasible_eur": full_floor})
+            if continuous_quote_levels:
+                records[-1]["adaptive_eur"] = adaptive
             print(f"{day:%Y-%m-%d}  rolling €{forecast:.2f}  fixed-day-ahead bound €{fixed_five.upper_eur:.2f}  "
                   f"full bound €{full_five.upper_eur:.2f}", flush=True)
     ledger = pd.DataFrame(records)
@@ -430,6 +471,12 @@ def run(args):
               "solver": solver[0], "time_limit_per_solve_seconds": args.time_limit,
               "fractional_lots": args.fractional_lots, "prior_session_tape": bool(config.get("prior_session_tape")),
               "replay": args.replay.name, "archive_sha256": config["archive_sha256"]}
+    if continuous_quote_levels:
+        report["continuous_quote_levels"] = continuous_quote_levels
+        report["adaptive_gap_range"] = [1 - totals["adaptive_eur"] / totals[key]
+                                         for key in ("full_five_market_feasible_eur", "full_five_market_eur")
+                                         ] if totals["adaptive_eur"] > 0 else None
+    report["uses_recorded_overnight_charge"] = "opening_soc_mwh" in data
     atomic_write(args.output / "five_market_daily.csv", ledger.to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "five_market_benchmark.json", json.dumps(report, indent=2).encode("utf-8"))
     print(json.dumps(report, indent=2))
