@@ -2,7 +2,7 @@
 
 import argparse
 import json
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import lightgbm as lgb
@@ -13,7 +13,7 @@ from .auction_history import confirmed_issues, gate_times
 from .auction_calibration import MINIMUM_DAYS, MINIMUM_WIDTH_EUR_MWH, RECENT_WEIGHT, WINDOW_DAYS
 from .auction_stack import bid_at_gate, fit_auction, settle
 from .dispatch import Battery, TradingCosts, make_solver, solve_dispatch
-from .forecast import FEATURES, FUNDAMENTALS, QUANTILES, calibrate_paths, feature_frame, fit_forecast, quantile_offsets
+from .forecast import FEATURES, FUNDAMENTALS, QUANTILES, Forecast, calibrate_paths, feature_frame, fit_forecast, quantile_offsets
 from .ida1 import AuctionAssumptions
 from .market import Market
 from .omie import atomic_write
@@ -137,7 +137,19 @@ def recently_calibrated_prices(raw, history, fixed_offsets, evaluation_start, *,
     return result, records
 
 
-def compare_shape_risk(inputs, test, train_end, calibration_end, *, recent=False, scale_spreads=False, timing=False):
+@dataclass(frozen=True)
+class ShapeFit:
+    train: pd.DataFrame
+    calibration: pd.DataFrame
+    evaluation: pd.DataFrame
+    combined: pd.DataFrame
+    shifted: np.ndarray
+    forecast: Forecast
+    features: list[str]
+    audit: dict
+
+
+def fitted_shape(inputs, test, train_end, calibration_end):
     history, features = shape_features(feature_frame(*inputs, as_of=Market.DAY_AHEAD))
     history["known_at"] = confirmed_prices(history)
     one_day = pd.Timedelta(days=1)
@@ -151,6 +163,18 @@ def compare_shape_risk(inputs, test, train_end, calibration_end, *, recent=False
     shifted = raw + (0.5 * (shape - median))[:, None]
     offsets, ranks, dates = calibrate_paths(shifted[:len(calibration)], calibration)
     calibrated = replace(forecast, offsets=offsets, residual_paths=ranks, residual_dates=dates)
+    return ShapeFit(train, calibration, evaluation, combined, shifted, calibrated, features, audit)
+
+
+def compare_shape_risk(inputs, test, train_end, calibration_end, *, recent=False, scale_spreads=False, timing=False):
+    fitted = fitted_shape(inputs, test, train_end, calibration_end)
+    return shape_risk_comparison(fitted, recent=recent, scale_spreads=scale_spreads, timing=timing)
+
+
+def shape_risk_comparison(fitted, *, recent=False, scale_spreads=False, timing=False):
+    calibration, evaluation, combined = fitted.calibration, fitted.evaluation, fitted.combined
+    shifted, calibrated = fitted.shifted, fitted.forecast
+    offsets, dates = calibrated.offsets, calibrated.residual_dates
     estimates = {PUBLISHED_SHAPE: np.sort(shifted[len(calibration):] + offsets, axis=1)}
     recent_audit = []
     if recent:
@@ -158,14 +182,14 @@ def compare_shape_risk(inputs, test, train_end, calibration_end, *, recent=False
         estimates.update(updated)
     if timing:
         calibrated_spreads = estimates[SCALED_SHAPE]
-        interval_ranks = rank_timing(train, evaluation, features)
+        interval_ranks = rank_timing(fitted.train, evaluation, fitted.features)
         ranked_median = apply_timing(calibrated_spreads[:, 4], evaluation["date"], interval_ranks)
         estimates[TAIL_TIMING] = calibrated_spreads + (ranked_median - calibrated_spreads[:, 4])[:, None]
     paths = {name: {day: calibrated.scenarios(values[rows.index], rows["quarter"].to_numpy(),
                                             SCENARIOS, int(day.strftime("%Y%m%d")))
                     for day, rows in evaluation.groupby("date", sort=True)}
              for name, values in estimates.items() if name in (PUBLISHED_SHAPE, RECENT_SHAPE)}
-    return estimates, paths, {**audit, "complete_rank_paths": len(dates), "daily_shape_weight": 0.5}, recent_audit
+    return estimates, paths, {**fitted.audit, "complete_rank_paths": len(dates), "daily_shape_weight": 0.5}, recent_audit
 
 
 def compare_refits(inputs, test, train_end, calibration_end):

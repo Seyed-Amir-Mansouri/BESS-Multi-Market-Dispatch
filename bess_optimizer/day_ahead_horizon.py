@@ -8,10 +8,15 @@ from pathlib import Path
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
+import pyomo.environ as pyo
 
 from .auction_calibration import WINDOW_DAYS
-from .day_ahead_study import PUBLISHED_SHAPE, RECENT_SHAPE, compare_shape_risk, confirmed_prices, published_history, summarize
-from .dispatch import Battery, PrefixCashLimit, TradingCosts, make_solver, solve_dispatch
+from .day_ahead_recourse import paired_history, solve_recourse
+from .day_ahead_study import (
+    DAY_AHEAD_RISK, PUBLISHED_SHAPE, RECENT_SHAPE, SCENARIOS, confirmed_prices, fitted_shape, published_history,
+    shape_risk_comparison, summarize,
+)
+from .dispatch import Battery, PrefixCashLimit, TradingCosts, battery_model, load_solution, make_solver, solve_dispatch, trade_profit
 from .forecast import feature_frame, verified_day_ahead_lags
 from .market import MADRID, Market
 from .omie import atomic_write
@@ -21,6 +26,8 @@ CARRY = "Rolling two-day plan"
 ALIGNED_CARRY = "Rolling plan with aligned price levels"
 GUARDED_CARRY = "Rolling plan with a charge buffer"
 CASH_LIMITED_CARRY = "Rolling plan with a cash limit"
+SCENARIO_CARRY = "Two-day scenarios with one plan"
+RECOURSE_CARRY = "Two-day scenarios with a forecast update"
 OVERNIGHT_MARGIN_FRACTION = 0.25
 CASH_TAIL_PROBABILITY = 0.10
 RESET_ORACLE = "Perfect foresight with daily reset"
@@ -47,12 +54,14 @@ def forward_forecast(inputs, settings, timeline):
     return prices, rows["price_eur_mwh"].to_numpy(), audit
 
 
-def simulate(data, battery, costs, solver, *, cash_paths=None, cash_budget_eur=None):
+def simulate(data, battery, costs, solver, *, cash_paths=None, cash_budget_eur=None, paired_paths=None, recourse_seconds=6.):
     """Commit one day's schedule, carrying its charge into the next solve."""
     if battery.target_soc_mwh != battery.initial_soc_mwh:
         raise ValueError("The comparison needs equal charge at the start and end of the full evaluation")
     if (cash_paths is None) != (cash_budget_eur is None):
         raise ValueError("Supply both cash scenarios and a cash budget")
+    if paired_paths is not None and cash_paths is None:
+        raise ValueError("The two-day scenario comparison requires the same first-day cash limit")
     actual = data["price_eur_mwh"].to_numpy()
     duration = data["duration_minutes"].to_numpy() / 60
     current_prices = data["forecast_eur_mwh"].to_numpy()
@@ -62,6 +71,8 @@ def simulate(data, battery, costs, solver, *, cash_paths=None, cash_budget_eur=N
     strategies = (CARRY, ALIGNED_CARRY, GUARDED_CARRY)
     if cash_paths is not None:
         strategies += (CASH_LIMITED_CARRY,)
+    if paired_paths is not None:
+        strategies += (SCENARIO_CARRY, RECOURSE_CARRY)
     soc = dict.fromkeys(strategies, battery.initial_soc_mwh)
     margin = battery.usable_mwh * OVERNIGHT_MARGIN_FRACTION
     low, high = max(0., battery.initial_soc_mwh - margin), min(battery.usable_mwh, battery.initial_soc_mwh + margin)
@@ -81,29 +92,38 @@ def simulate(data, battery, costs, solver, *, cash_paths=None, cash_budget_eur=N
         # two price curves on the same scale. Tomorrow retains the forward
         # model's own change in level between the delivery days.
         alignment = float(np.median(forecast) - np.median(forward_prices[today]))
-        forecast_cash_tail = None
+        forecast_cash_tail, optimize_status = {}, {}
         for strategy in strategies:
             shift = 0. if strategy == CARRY else alignment
             prices = np.concatenate([forecast, forward_prices[tomorrow] + shift])
             opening = soc[strategy]
-            guarded = strategy in (GUARDED_CARRY, CASH_LIMITED_CARRY)
+            cash_guarded = strategy in (CASH_LIMITED_CARRY, SCENARIO_CARRY, RECOURSE_CARRY)
+            guarded = cash_guarded or strategy == GUARDED_CARRY
             bounds = (len(today) - 1, low, high) if guarded and tomorrow.size else None
             opening_battery = replace(battery, initial_soc_mwh=opening, terminal_soc_mwh=battery.target_soc_mwh)
             cash_limit = None
-            if strategy == CASH_LIMITED_CARRY and tomorrow.size:
+            rolling = None
+            if cash_guarded and tomorrow.size:
                 day = pd.Timestamp(data["date"].iloc[today[0]])
                 scenarios = cash_paths[day]
                 reference = solve_dispatch(forecast, hours, opening_battery, costs, solver)
                 cash_limit = PrefixCashLimit(scenarios, reference.settle(scenarios, costs).sum(axis=1), cash_budget_eur)
-            rolling = solve_dispatch(prices, future_hours, opening_battery, costs, solver,
-                                     interim_soc_bounds=bounds, cash_limit=cash_limit, tail_probability=CASH_TAIL_PROBABILITY)
+                if strategy in (SCENARIO_CARRY, RECOURSE_CARRY):
+                    rolling, optimize_status[strategy] = solve_recourse(
+                        paired_paths[day], hours, duration[tomorrow], opening_battery, costs, solver, (low, high), cash_limit,
+                        risk_weight=DAY_AHEAD_RISK, tail_probability=CASH_TAIL_PROBABILITY, time_limit=recourse_seconds,
+                        allow_replan=strategy == RECOURSE_CARRY,
+                    )
+            if rolling is None:
+                rolling = solve_dispatch(prices, future_hours, opening_battery, costs, solver,
+                                         interim_soc_bounds=bounds, cash_limit=cash_limit, tail_probability=CASH_TAIL_PROBABILITY)
             if cash_limit is not None:
                 n = len(today)
                 committed = replace(rolling, imported_mwh=rolling.imported_mwh[:n], exported_mwh=rolling.exported_mwh[:n])
                 relative = committed.settle(scenarios, costs).sum(axis=1) - cash_limit.reference_eur
                 weights = np.clip(len(relative) * CASH_TAIL_PROBABILITY - np.arange(len(relative)), 0., 1.)
-                forecast_cash_tail = float(weights @ np.sort(relative) / weights.sum())
-                if forecast_cash_tail < -cash_budget_eur - 1e-4:
+                forecast_cash_tail[strategy] = float(weights @ np.sort(relative) / weights.sum())
+                if forecast_cash_tail[strategy] < -cash_budget_eur - 1e-4:
                     raise RuntimeError(f"{day:%Y-%m-%d}: forecast cash limit failed an independent check")
             comparison.append((strategy, rolling, opening, slice(len(today)), shift if tomorrow.size else 0.))
             soc[strategy] = float(np.clip(rolling.soc_mwh[len(today) - 1], 0., battery.usable_mwh))
@@ -116,9 +136,41 @@ def simulate(data, battery, costs, solver, *, cash_paths=None, cash_budget_eur=N
                 second_day_level_correction_eur_mwh=shift,
             )
             if cash_paths is not None:
-                rows["cash_tail_vs_reset_eur"] = forecast_cash_tail if strategy == CASH_LIMITED_CARRY else None
+                rows["cash_tail_vs_reset_eur"] = forecast_cash_tail.get(strategy)
+            if paired_paths is not None:
+                rows["two_day_solver_status"] = optimize_status.get(strategy)
             output.append(rows)
     return pd.concat(output, ignore_index=True)
+
+
+def attribute_day_ahead(ledger, asset, costs, solver):
+    """Measure the hindsight gains from trade timing and from changing overnight charge."""
+    reference = ledger.loc[ledger["strategy"].eq(CASH_LIMITED_CARRY)]
+    hours = reference["duration_minutes"].to_numpy() / 60
+    prices = reference["price_eur_mwh"].to_numpy()
+    model = battery_model(hours, asset)
+    margin = asset.usable_mwh * OVERNIGHT_MARGIN_FRACTION
+    bounds = max(0., asset.initial_soc_mwh - margin), min(asset.usable_mwh, asset.initial_soc_mwh + margin)
+    for today in list(reference.groupby("date", sort=False).indices.values())[:-1]:
+        model.soc[int(today[-1])].bounds = bounds
+    model.objective = pyo.Objective(expr=trade_profit(model, prices, costs), sense=pyo.maximize)
+    load_solution(model, solver)
+    full = float(pyo.value(model.objective))
+    attribution = {}
+    for policy in (CASH_LIMITED_CARRY, SCENARIO_CARRY, RECOURSE_CARRY):
+        schedule = ledger.loc[ledger["strategy"].eq(policy)]
+        fixed = 0.
+        for _, today in schedule.groupby("date", sort=False):
+            battery = replace(asset, initial_soc_mwh=today["opening_soc_mwh"].iat[0], terminal_soc_mwh=today["soc_mwh"].iat[-1])
+            actual = today["price_eur_mwh"].to_numpy()
+            result = solve_dispatch(actual, today["duration_minutes"].to_numpy() / 60, battery, costs, solver)
+            fixed += float(result.settle(actual, costs).sum())
+        net = float(schedule["net_eur"].sum())
+        if net > fixed + .02 or fixed > full + .02:
+            raise RuntimeError("The day-ahead charge or timing benchmark excludes a feasible schedule")
+        attribution[policy] = {"same_overnight_charge_eur": fixed,
+                               "timing_gain_eur": max(0., fixed - net), "overnight_gain_eur": max(0., full - fixed)}
+    return {"flexible_overnight_eur": full, "overnight_bounds_mwh": bounds, "policies": attribution}
 
 
 def run(args):
@@ -139,15 +191,12 @@ def run(args):
         raise ValueError("The day-ahead study must cover every requested quarter-hour")
 
     inputs = tuple(pd.read_csv(path) for path in (args.auctions, args.esios, args.gas))
-    prices, actual, training = forward_forecast(inputs, settings, pd.DatetimeIndex(data["delivery_utc"]))
-    if not np.allclose(actual, data["price_eur_mwh"], rtol=0, atol=1e-8):
-        raise ValueError("Day-ahead clearing prices differ between the study and the archives")
-    data["forward_price_eur_mwh"] = prices
     battery, costs = Battery(**settings["battery"]), TradingCosts(**settings["costs"])
     fee = settings["auction_assumptions"]["final_import_fee_eur_mwh"]
     all_costs = replace(costs, import_eur_mwh=costs.import_eur_mwh + fee)
     solver = make_solver(args.solver)
     cash_paths, budget, cash_audit = None, None, None
+    paired_paths, paired_audit = None, None
     if args.cash_guard_eur_per_mwh is not None:
         frozen_start = pd.Timestamp(settings["calibration_end"]) + pd.Timedelta(days=1)
         warm_start = max(frozen_start, dates[0] - pd.Timedelta(days=WINDOW_DAYS))
@@ -155,16 +204,41 @@ def run(args):
                           & source["date"].between(warm_start.date().isoformat(), args.end)].copy()
         warm["delivery_utc"] = pd.to_datetime(warm["delivery_utc"], utc=True, format="mixed")
         warm = warm.sort_values("delivery_utc").reset_index(drop=True)
-        estimates, paths, audit, recent = compare_shape_risk(
-            inputs, warm, pd.Timestamp(settings["train_end"]), pd.Timestamp(settings["calibration_end"]), recent=True,
-        )
+        fitted = fitted_shape(inputs, warm, pd.Timestamp(settings["train_end"]), pd.Timestamp(settings["calibration_end"]))
+        estimates, paths, audit, recent = shape_risk_comparison(fitted, recent=True)
         if not np.allclose(warm["forecast_eur_mwh"], estimates[PUBLISHED_SHAPE][:, 4], rtol=0, atol=1e-7):
             raise ValueError("Cash scenarios must be generated from the same day-ahead price model as the study")
         cash_paths = paths[RECENT_SHAPE]
         budget = args.cash_guard_eur_per_mwh * battery.usable_mwh
         cash_audit = {**audit, "daily_budget_eur": budget, "budget_eur_per_usable_mwh": args.cash_guard_eur_per_mwh,
                       "tail_probability": CASH_TAIL_PROBABILITY, "recent_calibration": recent}
-    ledger = simulate(data, battery, all_costs, solver, cash_paths=cash_paths, cash_budget_eur=budget)
+    timeline = pd.DatetimeIndex(data["delivery_utc"])
+    if args.replan_tomorrow:
+        timeline = timeline.union(pd.DatetimeIndex(fitted.calibration["delivery_utc"]))
+    prices, actual, training = forward_forecast(inputs, settings, timeline)
+    forward = pd.Series(prices, index=timeline)
+    actual = pd.Series(actual, index=timeline).reindex(data["delivery_utc"]).to_numpy()
+    if not np.allclose(actual, data["price_eur_mwh"], rtol=0, atol=1e-8):
+        raise ValueError("Day-ahead clearing prices differ between the study and the archives")
+    data["forward_price_eur_mwh"] = forward.reindex(data["delivery_utc"]).to_numpy()
+    if args.replan_tomorrow:
+        samples = paired_history(fitted, forward)
+        local = data["delivery_utc"].dt.tz_convert(MADRID)
+        quarters = (local.dt.hour * 4 + local.dt.minute // 15).to_numpy()
+        marginal = pd.DataFrame(estimates[RECENT_SHAPE], index=warm["delivery_utc"]).reindex(data["delivery_utc"]).to_numpy()
+        fixed = data["forecast_eur_mwh"].to_numpy()
+        early = data["forward_price_eur_mwh"].to_numpy()
+        days = list(data.groupby("date", sort=True).indices.values())
+        paired_paths = {}
+        for current, following in zip(days[:-1], days[1:], strict=True):
+            day = pd.Timestamp(data["date"].iat[current[0]])
+            shift = np.median(fixed[current]) - np.median(early[current])
+            paired_paths[day] = samples.paths(marginal[current], quarters[current], early[following] + shift, quarters[following],
+                                             SCENARIOS, int(day.strftime("%Y%m%d")))
+        paired_audit = {**samples.audit, "scenario_count": SCENARIOS, "risk_weight": DAY_AHEAD_RISK,
+                        "time_limit_seconds": args.recourse_seconds}
+    ledger = simulate(data, battery, all_costs, solver, cash_paths=cash_paths, cash_budget_eur=budget,
+                      paired_paths=paired_paths, recourse_seconds=args.recourse_seconds)
     daily = ledger.groupby(["date", "strategy"], as_index=False).agg(
         net_eur=("net_eur", "sum"), closing_soc_mwh=("soc_mwh", "last"), opening_soc_mwh=("opening_soc_mwh", "first"),
     )
@@ -180,6 +254,11 @@ def run(args):
               "summary": results}
     if cash_audit is not None:
         report["cash_guard"] = cash_audit
+    if paired_audit is not None:
+        statuses = ledger[["date", "strategy", "two_day_solver_status"]].dropna().drop_duplicates()
+        report["two_day_scenarios"] = {**paired_audit, "solver_outcomes": {
+            strategy: rows["two_day_solver_status"].value_counts().to_dict() for strategy, rows in statuses.groupby("strategy")}}
+        report["timing_attribution"] = attribute_day_ahead(ledger, battery, all_costs, solver)
     for name, table in (("dispatch.csv", ledger), ("daily.csv", daily)):
         atomic_write(args.output / name, table.to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "horizon_study.json", json.dumps(report, indent=2).encode("utf-8"))
@@ -197,11 +276,17 @@ def main():
     parser.add_argument("--end", required=True)
     parser.add_argument("--solver", choices=("auto", "highs", "gurobi"), default="auto")
     parser.add_argument("--cash-guard-eur-per-mwh", type=float, help="First-day cash risk budget per usable MWh")
+    parser.add_argument("--replan-tomorrow", action="store_true", help="Compare fixed and adaptive plans for the next day")
+    parser.add_argument("--recourse-seconds", type=float, default=6., help="Solver time per two-day scenario plan")
     args = parser.parse_args()
     if args.study.resolve() == args.output.resolve():
         parser.error("Use a separate output directory")
     if args.cash_guard_eur_per_mwh is not None and (not np.isfinite(args.cash_guard_eur_per_mwh) or args.cash_guard_eur_per_mwh < 0):
         parser.error("Use a finite nonnegative cash risk budget")
+    if args.replan_tomorrow and args.cash_guard_eur_per_mwh is None:
+        parser.error("The scenario comparison needs the first-day cash risk budget")
+    if not 0 < args.recourse_seconds < np.inf:
+        parser.error("Use a finite positive solver time")
     run(args)
 
 

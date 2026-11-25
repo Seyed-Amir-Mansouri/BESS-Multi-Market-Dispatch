@@ -12,7 +12,9 @@ import numpy as np
 import pandas as pd
 
 from .auction_stack import AUCTIONS, STACK_LABELS, fit_auction, replay_auction_day
-from .day_ahead_horizon import CASH_LIMITED_CARRY, GUARDED_CARRY, OVERNIGHT_MARGIN_FRACTION, RESET
+from .day_ahead_horizon import (
+    CASH_LIMITED_CARRY, GUARDED_CARRY, OVERNIGHT_MARGIN_FRACTION, RECOURSE_CARRY, RESET, SCENARIO_CARRY,
+)
 from .day_ahead_study import SCENARIOS, summarize
 from .dispatch import Battery, TradingCosts, battery_for_delivery, make_solver
 from .five_market_benchmark import available_batches, solve_benchmark
@@ -76,6 +78,11 @@ def replay_window(args, book):
     if args.cash_guard and "cash_guard" not in source:
         raise ValueError("Prepare a horizon with the cash limit before replaying that policy")
     policies = {RESET: "reset", carry_policy: "carry"}
+    if args.replan_tomorrow:
+        if "two_day_scenarios" not in source:
+            raise ValueError("Prepare the two-day scenario comparison before replaying those plans")
+        carry_policy = RECOURSE_CARRY
+        policies = {RESET: "reset", CASH_LIMITED_CARRY: "cash", SCENARIO_CARRY: "scenario", carry_policy: "carry"}
     asset, costs = Battery(**source["battery"]), TradingCosts(**source["costs"])
     assumptions = AuctionAssumptions(**source["auction_assumptions"])
     continuous = replace(assumptions, quote_buffer_eur_mwh=3.)
@@ -153,7 +160,7 @@ def replay_window(args, book):
                 feasible = max(net, solution.feasible_eur) if solution.feasible_eur is not None else net
                 row.update(hindsight_feasible_eur=feasible, hindsight_upper_eur=max(feasible, solution.upper_eur))
             daily.append(row)
-        print(f"Replayed both charge policies through {day:%Y-%m-%d}", flush=True)
+        print(f"Replayed {len(policies)} charge policies through {day:%Y-%m-%d}", flush=True)
 
     results = value_overnight_inventory(pd.DataFrame(daily), schedule, asset, costs, carry_policy=carry_policy)
     summary = summarize(results.assign(window="evaluation"), control=RESET)["evaluation"]
@@ -169,8 +176,10 @@ def replay_window(args, book):
               "hindsight_seconds": args.hindsight_seconds, "recovery_window": "after last continuous close",
               "starting_and_final_soc_mwh": asset.initial_soc_mwh, "carry_policy": carry_policy,
               "overnight_margin_fraction": source.get("overnight_margin_fraction", OVERNIGHT_MARGIN_FRACTION)}
-    if args.cash_guard:
+    if args.cash_guard or args.replan_tomorrow:
         report["cash_risk_budget_eur"] = source["cash_guard"]["daily_budget_eur"]
+    if args.replan_tomorrow:
+        report["two_day_scenarios"] = source["two_day_scenarios"]
     continuous_settings = None
     if args.archive is not None:
         with args.archive.open("rb") as handle:
@@ -207,7 +216,9 @@ def main():
     for key, path in paths.items():
         parser.add_argument(f"--{key}", type=Path, default=Path(path))
     parser.add_argument("--archive", type=Path, help="Replay continuous intraday with an OMIE trade archive")
-    parser.add_argument("--cash-guard", action="store_true", help="Replay the horizon's cash-limited carry candidate")
+    policy = parser.add_mutually_exclusive_group()
+    policy.add_argument("--cash-guard", action="store_true", help="Replay the horizon's cash-limited carry candidate")
+    policy.add_argument("--replan-tomorrow", action="store_true", help="Replay the matched two-day scenario policies")
     parser.add_argument("--solver", choices=("auto", "highs", "gurobi"), default="auto")
     parser.add_argument("--hindsight-seconds", type=float, default=0., help="Solver budget per conditional hindsight benchmark")
     args = parser.parse_args()
