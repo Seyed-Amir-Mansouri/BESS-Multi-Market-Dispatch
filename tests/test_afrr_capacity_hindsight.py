@@ -57,6 +57,34 @@ class JointCapacityHindsightTest(unittest.TestCase):
                 for span in menu[0, 0] for x in range(span.last_mw - span.first_mw + 1)]
         self.assertEqual(seen, [(0, 0, 0.), (1, 1, 10.), (2, 1, 10.), (3, 1, 10.), (4, 1, 10.), (5, 2, 20.)])
 
+    def test_common_quotes_include_real_causal_prices_and_other_possible_awards(self):
+        timeline = pd.date_range("2026-08-05T00:00Z", periods=2, freq="15min")
+        key = timeline[0], "up"
+        curves = {key: pd.DataFrame({"offer_eur_mw": [1., 3.], "offered_mw": [3., 7.], "indicator": ""})}
+        saved = pd.DataFrame({"matched": [True], "quote_eur_mw": [4.], "offer_mw": [1.], "public_award_mw": [5.],
+                              "public_price_eur_mw": [3.], "simulated_award_mw": [0.], "simulated_capacity_eur": [0.]},
+                             index=pd.MultiIndex.from_tuples([key]))
+        causal = np.array([[1., 0.], [0., 0.]])
+        self.assertEqual(capacity_menus(timeline, curves, saved, causal, (1, 0), 1), {})
+        combined = capacity_menus(timeline, curves, saved, causal, (1, 0), 1, {key: (2., 4.)})
+        self.assertEqual(combined[0, 0], capacity_segments([(0, 0, 0.), (1, 1, 3.)]))
+        with self.assertRaisesRegex(ValueError, "common forecast menu"):
+            capacity_menus(timeline, curves, saved, causal, (1, 0), 1, {key: (2.,)})
+
+    def test_joint_repeated_call_limits_cover_the_full_offered_amount(self):
+        zeros = np.zeros(3)
+        battery = Battery(import_mw=8, export_mw=8, usable_mwh=10, initial_soc_mwh=5,
+                          charge_efficiency=1, discharge_efficiency=1)
+        menu = {(t, 0): capacity_segments([(mw, mw, 10. * mw) for mw in range(5)]) for t in range(2)}
+        reserve = JointReserve(pd.Timestamp("2026-08-04T14:00Z"), menu, np.zeros((3, 2)), np.zeros((3, 2)),
+                               EnergyPriceLimits(-1000., 1000.), True, False, terminal_margin_mwh=1.)
+        options = zeros, zeros, zeros, (), 2, 0., battery, TradingCosts(), 0., self.solver
+        original = solve_benchmark(*options, joint_reserve=reserve)
+        guarded = replace(reserve, repeat_fractions=np.tile([.75, 0.], (3, 1)))
+        updated = solve_benchmark(*options, joint_reserve=guarded)
+        self.assertAlmostEqual(original.feasible_eur, 80.)
+        self.assertAlmostEqual(updated.feasible_eur, 50.)
+
     def test_joint_clearing_changes_day_ahead_to_leave_capacity_for_a_call(self):
         battery = Battery(4, 4, 2, 1, 1, 1)
         costs = TradingCosts(wear_eur_mwh_discharged=0.)

@@ -487,7 +487,10 @@ def joint_reserve_hindsight() -> None:
     def label(path):
         run, joint = reports[path]
         markets = "Auctions and continuous" if joint["continuous"] else "Auctions"
-        pricing = " · updated reserve prices" if run.get("capacity_gate_forecast") else ""
+        if joint.get("common_capacity_quote_forecasts"):
+            pricing = " · shared capacity quotes"
+        else:
+            pricing = " · updated reserve prices" if run.get("capacity_gate_forecast") else ""
         rounding = " · rounded MW" if run.get("curve_award_replay", {}).get("award_rounding") else ""
         return f"{run['first']} to {run['last']} · {markets}{pricing}{rounding}"
 
@@ -503,8 +506,12 @@ def joint_reserve_hindsight() -> None:
     worst = joint["worst_day_profit_eur"]
     st.caption(f"{len(joint['matched_days'])} matched days. The lowest daily profit was "
                f"{money(worst['rolling_profit_eur'])} with forecasts and {money(worst['hindsight_profit_eur'])} in the best hindsight plans found.")
-    st.caption("Hindsight can change energy trades, aFRR capacity quantities and activation bid prices. Both use the same "
-               "capacity offer prices, matching public clearing data, charge endpoints and recovery rule.")
+    if joint.get("common_capacity_quote_forecasts"):
+        st.caption("Hindsight can choose from the same capacity bid prices as the tested strategies. The comparison uses "
+                   "matching public clearing data, charge endpoints, repeated-call limits and charge recovery.")
+    else:
+        st.caption("Hindsight can change energy trades, aFRR capacity quantities and activation bid prices. Both use the same "
+                   "capacity offer prices, matching public clearing data, charge endpoints and recovery rule.")
     if joint["fractional_lots"]:
         st.caption("The hindsight benchmark allows trades smaller than the intraday lot size.")
     ledger = selected.with_name("joint_hindsight.csv")
@@ -520,7 +527,11 @@ def reserve_planning_study() -> None:
     st.subheader("aFRR reserve planning and pricing tests")
     def period(path):
         result = reports[path]
-        if "capacity_gate_forecast" in result:
+        if "capacity_book_scenarios" in result:
+            test = "predicted reserve awards"
+            if result["reference_capacity_payment_model"] != "Day-ahead median price":
+                test += " versus updated prices"
+        elif "capacity_gate_forecast" in result:
             test = "updated reserve prices"
         else:
             test = "repeated-call limits" if "repeat_call_guard" in result["reserve_model"] else "single-call limits"
@@ -533,8 +544,22 @@ def reserve_planning_study() -> None:
     if pricing:
         st.caption(f"The reserve forecast used confirmed day-ahead prices on {pricing['known_day_ahead_prices']:,} quarters "
                    f"and first intraday auction prices on {pricing['known_ida1_spreads']:,} quarters before bidding.")
+    books = report.get("capacity_book_scenarios")
+    if books:
+        first_book = min(day["first_book_date"] for day in books["history_used"])
+        last_book = max(day["last_book_date"] for day in books["history_used"])
+        st.caption(f"The optimizer estimated accepted MW and payments from earlier auction books ({first_book} to {last_book}).")
+    awards = report.get("award_forecast")
+    if awards and awards["predicted_award_fraction"] is not None:
+        st.caption(f"On {awards['days']} dates with matching public clears, the model expected "
+                   f"{awards['predicted_award_fraction']:.1%} of offered MW to clear. The replay cleared "
+                   f"{awards['replayed_award_fraction']:.1%}.")
     st.caption(f"{report['paired_days']} days had matching activation data. The tested strategy failed delivery or charge checks "
                f"in {report['candidate_incomplete_cases']} of {2 * report['paired_days']} cases.")
+    failed = report.get("candidate_failed_days", [])
+    if failed:
+        st.caption(f"Dates with failed checks for the tested strategy ({', '.join(failed)}). "
+                   f"The reference failed on {len(report['reference_failed_days'])} comparable dates.")
     if report["net_change_eur"] is None:
         st.warning("Profit comparison unavailable. The two strategies did not both deliver under both activation orders on a common date.")
         return
@@ -551,7 +576,8 @@ def reserve_planning_study() -> None:
     if "reference" in gaps and "candidate" in gaps:
         old = "–".join(f"{value:.1%}" for value in gaps["reference"])
         new = "–".join(f"{value:.1%}" for value in gaps["candidate"])
-        st.caption(f"Gap to the same joint perfect-foresight benchmark went from {old} to {new} on these dates.")
+        st.caption(f"On {len(report.get('hindsight_days', report['matched_days']))} matched days, the reference gap to perfect "
+                   f"foresight was {old}. The tested strategy's gap was {new}.")
 
 
 def charge_feedback_study() -> None:

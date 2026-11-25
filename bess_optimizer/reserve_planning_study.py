@@ -34,6 +34,8 @@ def compare(reference, candidate, benchmark=None):
     checked = paired.loc[paired["matched"]]
     result = {"matched_days": sorted(days.tolist()), "reference_days": int(reference["date"].nunique()),
               "candidate_days": int(candidate["date"].nunique()), "paired_days": int(paired["date"].nunique()),
+              "reference_failed_days": sorted(paired.loc[~paired["fully_delivered_reference"], "date"].unique()),
+              "candidate_failed_days": sorted(paired.loc[~paired["fully_delivered_candidate"], "date"].unique()),
               "candidate_incomplete_cases": int((~paired["fully_delivered_candidate"]).sum()),
               "largest_candidate_shortfall_mwh": float(paired["missed_mwh_candidate"].max()) if len(paired) else None,
               "paired_cash_eur": {}, "net_change_eur": None, "capacity_change_eur": None, "worst_day_eur": {}}
@@ -47,12 +49,17 @@ def compare(reference, candidate, benchmark=None):
     worst = checked[columns[:2]].min().to_dict()
     result.update(paired_cash_eur=ranges, net_change_eur=[float(change.min()), float(change.max())],
                   capacity_change_eur=[float(capacity.min()), float(capacity.max())], worst_day_eur=worst)
-    if benchmark is not None and checked["hindsight_upper_eur"].notna().all():
+    if benchmark is not None:
+        comparable = checked.loc[checked[["hindsight_profit_eur", "hindsight_upper_eur"]].notna().all(axis=1)]
+        both_orders = comparable.groupby("date")["export_first"].nunique()
+        checked = comparable.loc[comparable["date"].isin(both_orders.index[both_orders.eq(2)])]
+    if benchmark is not None and not checked.empty:
         higher = checked[columns[:2]].max(axis=1)
         if (higher > checked["hindsight_upper_eur"] + .02).any():
             raise ValueError("The existing hindsight benchmark does not cover one of the matched reserve policies")
         values = checked.assign(feasible=np.maximum(higher, checked["hindsight_profit_eur"])).groupby("export_first").sum(numeric_only=True)
         result["hindsight_gap"] = {}
+        result["hindsight_days"] = sorted(checked["date"].unique())
         for policy, name in zip(("reference", "candidate"), columns[:2], strict=True):
             if (values["feasible"] > 0).all() and (values["hindsight_upper_eur"] > 0).all():
                 low = (1 - values[name] / values["feasible"]).min()
@@ -74,24 +81,55 @@ def verify_capacity_positions(paths, minutes):
         raise ValueError("Both capacity forecast policies must use the same confirmed energy position, charge and call limits")
 
 
+def award_forecast(candidate, offers, minutes):
+    rows = pd.read_csv(offers / "reserve_intervals.csv")
+    fields = ["expected_reserve_up_mw", "expected_reserve_down_mw", "expected_capacity_eur"]
+    submitted = ["reserve_up_mw", "reserve_down_mw"]
+    daily = rows.loc[rows["duration_minutes"].eq(minutes)].groupby("date")[fields + submitted].sum()
+    replay = pd.read_csv(candidate / "reserve_replay_daily.csv").set_index("date")
+    values = daily.loc[replay.index]
+    if not np.allclose(values[submitted].sum(axis=1), replay["offered_mw_intervals"], rtol=0, atol=1e-7):
+        raise ValueError("Use the offer ledger that produced the replayed capacity award forecasts")
+    expected = float(values[fields[:2]].to_numpy().sum())
+    awarded = float(replay["awarded_mw_intervals"].sum())
+    offered = float(replay["offered_mw_intervals"].sum())
+    return {"days": len(replay), "predicted_award_fraction": expected / offered if offered else None,
+            "replayed_award_fraction": awarded / offered if offered else None,
+            "predicted_capacity_eur": float(values["expected_capacity_eur"].sum()),
+            "replayed_capacity_eur": float(replay["simulated_capacity_eur"].sum())}
+
+
+def same_replay_conditions(reference, candidate):
+    return (all(reference[key] == candidate[key] for key in ("activation_minutes", "recovery_quarters"))
+            and reference["activation_replay"]["profile_source"] == candidate["activation_replay"]["profile_source"]
+            and reference["energy_offer_sensitivity"]["limits"] == candidate["energy_offer_sensitivity"]["limits"]
+            and reference["curve_award_replay"].get("award_rounding") == candidate["curve_award_replay"].get("award_rounding")
+            and all(reference.get("continuous_replay", {}).get(key) == candidate.get("continuous_replay", {}).get(key)
+                    for key in ("archive_sha256", "forecast_study_inputs_sha256")))
+
+
 def run(args):
     reference, before = read_run(args.reference)
     candidate, after = read_run(args.candidate)
     horizon = json.loads((args.replay / "overnight_replay.json").read_text(encoding="utf-8"))
-    if (any(reference[key] != candidate[key] for key in ("activation_minutes", "recovery_quarters"))
-            or reference["activation_replay"]["profile_source"] != candidate["activation_replay"]["profile_source"]
-            or reference["energy_offer_sensitivity"]["limits"] != candidate["energy_offer_sensitivity"]["limits"]
-            or reference["curve_award_replay"].get("award_rounding") != candidate["curve_award_replay"].get("award_rounding")
-            or any(reference.get("continuous_replay", {}).get(key) != candidate.get("continuous_replay", {}).get(key)
-                   for key in ("archive_sha256", "forecast_study_inputs_sha256"))):
+    if not same_replay_conditions(reference, candidate):
         raise ValueError("Both reserve plans must use matching activation, offer limits and market data")
     endpoints = pd.read_csv(args.replay / "daily.csv")
     if args.compare_capacity_forecast:
         verify_capacity_positions(args.compare_capacity_forecast, candidate["activation_minutes"])
-        if ("capacity_gate_forecast" in reference or "capacity_gate_forecast" not in candidate
+        if ("capacity_gate_forecast" not in candidate or "capacity_book_scenarios" in reference
+                or ("capacity_gate_forecast" in reference and "capacity_book_scenarios" not in candidate)
                 or reference.get("repeat_call_guard") != candidate.get("repeat_call_guard")):
-            raise ValueError("Provide the original and updated capacity forecasts with the same repeated-call rules")
+            raise ValueError("Provide comparable capacity bidding policies with the same repeated-call rules")
         benchmark = None
+        if args.common_hindsight:
+            audit = json.loads((args.common_hindsight / "reserve_replay.json").read_text(encoding="utf-8"))
+            joint = audit["joint_hindsight"]
+            if (not joint.get("common_capacity_quote_forecasts") or not joint.get("repeat_call_protection")
+                    or reference.get("repeat_call_guard") != audit.get("repeat_call_guard")
+                    or not same_replay_conditions(audit, candidate)):
+                raise ValueError("Supply a common quote benchmark using matching replay and repeated-call rules")
+            benchmark = pd.read_csv(args.common_hindsight / "joint_hindsight.csv")
     else:
         positions = endpoints.pivot(index="date", columns="strategy", values=["opening_soc_mwh", "target_soc_mwh"])
         if not np.allclose(positions.xs(CASH_LIMITED_CARRY, axis=1, level="strategy"),
@@ -108,6 +146,11 @@ def run(args):
                       first=report["reserve_model"]["forecast_start"], last=report["reserve_model"]["forecast_end"])
     if candidate["curve_award_replay"].get("award_rounding"):
         report["award_rounding"] = candidate["curve_award_replay"]["award_rounding"]
+    if "capacity_book_scenarios" in candidate:
+        report["capacity_book_scenarios"] = candidate["capacity_book_scenarios"]
+        report["reference_capacity_payment_model"] = reference.get("capacity_payment_model", "Day-ahead median price")
+        if args.compare_capacity_forecast:
+            report["award_forecast"] = award_forecast(args.candidate, args.compare_capacity_forecast[1], candidate["activation_minutes"])
     atomic_write(args.output / "reserve_planning_cases.csv", paired.to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "reserve_planning.json", json.dumps(report, indent=2, allow_nan=False).encode("utf-8"))
     print(json.dumps(report, indent=2), flush=True)
@@ -119,7 +162,11 @@ def main():
         parser.add_argument(f"--{name}", type=Path, required=True)
     parser.add_argument("--compare-capacity-forecast", nargs=2, type=Path, metavar=("ORIGINAL_OFFERS", "UPDATED_OFFERS"),
                         help="Compare the reserve gate forecast with the original on the same confirmed energy position")
-    run(parser.parse_args())
+    parser.add_argument("--common-hindsight", type=Path, help="Use a shared capacity quote benchmark for both strategies")
+    args = parser.parse_args()
+    if args.common_hindsight and not args.compare_capacity_forecast:
+        parser.error("A shared quote benchmark needs a matched capacity forecast comparison")
+    run(args)
 
 
 if __name__ == "__main__":

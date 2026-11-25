@@ -6,6 +6,7 @@ import numpy as np
 import pandas as pd
 
 from .afrr_public import read_curves, verify_curves, whole_capacity_award
+from .auction_history import report_times
 from .forecast import QUANTILES
 from .market import MADRID
 
@@ -58,7 +59,9 @@ def read_capacity_books(paths, market):
     if data["date"].nunique() != len(paths):
         raise ValueError("Select one reserve offer curve revision per history date")
     indicators = pd.read_csv(market)
-    indicators["delivery_utc"] = pd.to_datetime(indicators["delivery_utc"], utc=True, format="mixed")
+    indicators["delivery_utc"] = report_times(indicators["delivery_utc"])
+    if not indicators["delivery_utc"].is_unique or indicators["delivery_utc"].isna().any():
+        raise ValueError("Historical reserve indicators need unique, offset-aware delivery times")
     checked = verify_curves(data, indicators.set_index("delivery_utc")).set_index(["delivery_utc", "direction"])
     books = {}
     for (stamp, side), offers in data.groupby(["delivery_utc", "direction"], sort=False):

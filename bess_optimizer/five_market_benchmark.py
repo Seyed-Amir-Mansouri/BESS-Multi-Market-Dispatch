@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 import pyomo.environ as pyo
 
+from .activation_risk import protect_repeated_calls
 from .afrr_capacity_hindsight import add_capacity_bids, guard_capacity, guard_single_call
 from .auction_history import confirmed_issues
 from .auction_stack import AUCTIONS, STACK_LABELS, fit_auction
@@ -21,6 +22,7 @@ from .market import Market, continuous_gate
 from .omie import atomic_write
 from .reserve import stress_margins
 from .reserve_activation import activation_ledger, clamp_recovery_soc
+from .reserve_commitment import ReserveCommitment
 from .rolling_continuous import ADAPTIVE, RECENT, STEP, archive_days, continuous_windows, fills_in_window, read_tape, reopening_time
 
 LOT_MWH = 0.025
@@ -275,6 +277,13 @@ def build_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
         reserve_periods = sorted({t for t, _ in joint_reserve.menus})
         model.reserve_gate = pyo.Block(concrete=True)
 
+        def protect_repeat(block, availability):
+            if joint_reserve.repeat_fractions is not None:
+                sizes = {key: getattr(value, availability) for key, value in model.capacity.items()}
+                up, down = ([sizes.get((t, side), 0.) for t in model.period] for side in range(2))
+                protect_repeated_calls(block, inventory, up, down, joint_reserve.repeat_fractions,
+                                       battery, joint_reserve.terminal_margin_mwh, recovery_start)
+
         def before_awards():
             positions = {t: exports[t] - imports[t] for t in reserve_periods}
             model.reserve_gate.nominal = pyo.Expression(model.period, rule=lambda _, t: exports[t] - imports[t])
@@ -283,6 +292,7 @@ def build_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
             guard_single_call(model.reserve_gate, model.capacity, imports, exports, inventory, battery, recovery_start,
                               availability="offered", allow_mode_switch=joint_reserve.allow_mode_switch,
                               terminal_margin_mwh=joint_reserve.terminal_margin_mwh)
+            protect_repeat(model.reserve_gate, "offered")
             model.reserve_gate.pending = pyo.ConstraintList()
             for t, side in joint_reserve.menus:
                 offered = model.capacity[t, side].offered * hours[t]
@@ -400,6 +410,7 @@ def build_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
         guard_single_call(model.reserve_delivery, model.capacity, imports, exports, inventory, battery, recovery_start,
                           availability="award", allow_mode_switch=joint_reserve.allow_mode_switch,
                           terminal_margin_mwh=joint_reserve.terminal_margin_mwh)
+        protect_repeat(model.reserve_delivery, "award")
     # Always close physical delivery at the target SOC. Allow only real imbalance in the recovery window.
     late = range(recovery_start, periods)
     repair_limit = max_buy + max_sell
@@ -492,6 +503,11 @@ def solve_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
             margins = stress_margins(position, obligation[:, 0], obligation[:, 1], battery, 1, joint_reserve.terminal_margin_mwh)
             if min(margins) < -1e-6:
                 raise RuntimeError("The joint hindsight schedule failed the full-call reserve check")
+            if joint_reserve.repeat_fractions is not None:
+                guard = ReserveCommitment(obligation[:, 0], obligation[:, 1], 1, joint_reserve.terminal_margin_mwh,
+                                          joint_reserve.allow_mode_switch, joint_reserve.repeat_fractions)
+                if not guard.baseline_is_feasible(position, np.full(len(position), .25), battery, recovery_start, None):
+                    raise RuntimeError("The joint hindsight schedule failed the repeated-call charge check")
         rows = pd.DataFrame({"delivery_utc": range(len(schedule)), "scheduled_mwh": schedule,
                              "imbalance_up": up, "imbalance_down": down})
         audit, cash = activation_ledger(rows, awards, (fractions, joint_reserve.rates), battery, costs, recovery_start,

@@ -30,6 +30,7 @@ class JointReserve:
     export_first: bool
     allow_mode_switch: bool
     terminal_margin_mwh: float = 2.0
+    repeat_fractions: np.ndarray | None = None
 
 
 def capacity_segments(points):
@@ -52,7 +53,7 @@ def capacity_segments(points):
     return tuple(result)
 
 
-def capacity_menus(timeline, curves, saved, causal_mw, qualified, recovery_start):
+def capacity_menus(timeline, curves, saved, causal_mw, qualified, recovery_start, additional_quotes=None):
     """Use only compatible public curves and verify the recorded bid on each curve."""
     menus = {}
     for t, stamp in enumerate(timeline[:recovery_start]):
@@ -77,23 +78,30 @@ def capacity_menus(timeline, curves, saved, causal_mw, qualified, recovery_start
                     or abs(clearing - row["public_price_eur_mw"]) > .005 or row["offer_mw"] != submitted
                     or submitted > qualified[side]):
                 raise ValueError("The reserve curve or offer limits differ from the recorded replay")
-            points = [(0, 0, 0.)]
             rounded = "unrounded_award_mw" in row
             recorded_raw = row["unrounded_award_mw"] if rounded else row["simulated_award_mw"]
             if not np.isfinite(recorded_raw):
                 raise ValueError("The public curve replay needs the simulated award before rounding")
-            for offered in range(1, int(qualified[side]) + 1):
-                raw_award, price = merit_order(prices, volumes, target, quote=limit, offer_mw=offered)
-                award = whole_capacity_award(raw_award) if rounded else raw_award
-                cash = price * award
-                if offered == submitted and (abs(raw_award - recorded_raw) > 1e-7
-                                             or abs(award - row["simulated_award_mw"]) > 1e-7
-                                             or abs(cash - row["simulated_capacity_eur"]) > 1e-6):
-                    raise ValueError("The public curve does not reproduce the original capacity award and cash")
-                if award > 0 and abs(award - round(award)) < 1e-7:
-                    points.append((offered, round(award), float(cash)))
-            if len(points) > 1:
-                menus[t, side] = capacity_segments(points)
+            alternatives = additional_quotes.get(key, ()) if additional_quotes is not None else ()
+            if additional_quotes is not None and (not alternatives or (submitted > 0 and limit not in alternatives)):
+                raise ValueError("Every eligible product and submitted quote must appear in the common forecast menu")
+            options = []
+            for quote in dict.fromkeys((limit, *alternatives)):
+                points = [(0, 0, 0.)]
+                for offered in range(1, int(qualified[side]) + 1):
+                    raw_award, price = merit_order(prices, volumes, target, quote=quote, offer_mw=offered)
+                    award = whole_capacity_award(raw_award) if rounded else raw_award
+                    cash = price * award
+                    if quote == limit and offered == submitted and (abs(raw_award - recorded_raw) > 1e-7
+                                                   or abs(award - row["simulated_award_mw"]) > 1e-7
+                                                   or abs(cash - row["simulated_capacity_eur"]) > 1e-6):
+                        raise ValueError("The public curve does not reproduce the original capacity award and cash")
+                    if award > 0 and abs(award - round(award)) < 1e-7:
+                        points.append((offered, round(award), float(cash)))
+                if len(points) > 1:
+                    options.extend(capacity_segments(points))
+            if options:
+                menus[t, side] = tuple(dict.fromkeys(options))
     return menus
 
 
