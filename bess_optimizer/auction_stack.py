@@ -327,7 +327,7 @@ def recorded_ida1(timeline, da, snapshot):
 
 def replay_auction_day(rows, stages, day, battery, costs, assumptions, solver, risk_weight,
                        max_terminal_error_mwh=None, *, acceptance_quantile=None, order_policy=None, reserve=None,
-                       recovery_start=0, ida1_snapshot=None, quote_quantiles=(), quote_seconds=5.):
+                       recovery_start=0, ida1_snapshot=None, quote_quantiles=(), quote_seconds=5., planned_reserve=None):
     """Settle each stage of a delivery day from the same starting day-ahead schedule."""
     timeline = pd.DatetimeIndex(rows["delivery_utc"])
     if (not timeline.equals(pd.DatetimeIndex(Market.DAY_AHEAD.periods(day.date())))
@@ -341,7 +341,7 @@ def replay_auction_day(rows, stages, day, battery, costs, assumptions, solver, r
     first_period, issue, ledger = 0, None, {}
     yield rows.assign(**settle(rows, da, schedule, cash, battery, costs, assumptions, solver, 0), strategy=BASELINE)
     for market, label in zip(AUCTIONS, STACK_LABELS, strict=True):
-        protected = reserve if market != Market.IDA1 else None
+        protected = reserve if market != Market.IDA1 else planned_reserve
         recovery = max(recovery_start, protected.recovery_start if protected is not None else 0)
         stage = stages[market][day]
         if market == Market.IDA1 and ida1_snapshot is not None:

@@ -10,6 +10,7 @@ from zipfile import ZipFile
 import numpy as np
 import pandas as pd
 
+from .activation_risk import REPEAT_FIELDS
 from .afrr_capacity_hindsight import JointReserve, capacity_menus
 from .afrr_energy import EnergyPriceLimits, backup_offers, effective_price_profile, offer_updates, rolling_offer_profile
 from .afrr_public import read_curves
@@ -223,8 +224,9 @@ def run_replay(args, book):
         config = policy["rolling_continuous"]
         if digest(args.continuous_archive) != config["archive_sha256"]:
             raise ValueError("Continuous replay needs the same trade archive as the recorded policy")
-        keys = ("costs", "train_end", "calibration_end")
-        if (asset != Battery(**policy["battery"]) or any(settings[key] != policy[key] for key in keys)
+        keys = ("train_end", "calibration_end")
+        if (asset != Battery(**policy["battery"]) or costs != TradingCosts(**policy["costs"])
+                or any(settings[key] != policy[key] for key in keys)
                 or any(params[key] != policy["auction_stack"][key] for key in ("assumptions", "risk_weight", "max_terminal_error_mwh"))
                 or quote_quantiles != tuple(policy["auction_stack"].get("quote_quantiles", ()))
                 or (quote_quantiles and quote_seconds != policy["auction_stack"].get("quote_seconds", 5.))):
@@ -272,6 +274,7 @@ def run_replay(args, book):
     baseline = dispatch.loc[dispatch["strategy"].eq(BASELINE)].sort_values("delivery_utc")
     ida1 = dispatch.loc[dispatch["strategy"].eq(STACK_LABELS[0])].sort_values("delivery_utc")
     daily, control_intervals, unmatched_awards = [], [], []
+    fractional_awards = []
     activation_cases, activation_intervals = [], []
     missing_tape, missing_prior, orders, combined, bounds = [], [], [], [], []
     feedback_cases, feedback_decisions, feedback_intervals = [], [], []
@@ -303,8 +306,14 @@ def run_replay(args, book):
                 unmatched_awards.append(delivery_date)
                 continue
             awarded, receipts = priced
+            if energy_limits is not None and not np.allclose(awarded, np.rint(awarded), rtol=0, atol=1e-7):
+                # The clearing proxy can split a MW. The backup energy quote
+                # replay takes whole-MW awards.
+                fractional_awards.append(delivery_date)
+                continue
+        duty = booked[list(REPEAT_FIELDS)].to_numpy() if "repeat_call_guard" in screen else None
         award = ReserveCommitment(awarded[:, 0], awarded[:, 1], args.minutes // 15,
-                                  screen["terminal_margin_mwh"], screen["allow_mode_switch"])
+                                  screen["terminal_margin_mwh"], screen["allow_mode_switch"], duty)
         recovery = len(rows) - recovery_quarters
         if award.recovery_start > recovery:
             raise ValueError("Reserve remains active during the planned charge recovery window")
@@ -327,7 +336,8 @@ def run_replay(args, book):
             try:
                 state = stress_margins(position, award.up_mw, award.down_mw,
                                        battery, award.duration_periods, award.terminal_margin_mwh)
-                return min(state) >= -1e-6
+                return min(state) >= -1e-6 and (duty is None or award.baseline_is_feasible(
+                    position, np.full(len(rows), QUARTER_HOURS), battery, recovery, tolerance))
             except ValueError:
                 return False
 
@@ -548,6 +558,8 @@ def run_replay(args, book):
               "unprotected_days_at_risk": int((~data["control_can_deliver"]).sum()),
               "worst_recovery_eur": data["worst_recovery_eur"].max(), "largest_recovery_mwh": data["max_recovery_mwh"].max(),
               "activation_cases": int(data["activation_cases"].sum())}
+    if "repeat_call_guard" in screen:
+        report["repeat_call_guard"] = screen["repeat_call_guard"]
     if combined:
         report["continuous_replay"] = {**config, "replayed_days": len(data), "missing_trade_dates": missing_tape,
                                        "prior_session_tape": config.get("prior_session_tape", True),
@@ -568,7 +580,8 @@ def run_replay(args, book):
         report["capacity_scenario"] = capacity_comparison(offers, data, args.market_prices)
     if simulated is not None:
         totals = {key: float(data[key].sum()) for key in ("simulated_capacity_eur", "offered_mw_intervals", "awarded_mw_intervals")}
-        report["curve_award_replay"] = {**totals, "excluded_days": unmatched_awards,
+        report["curve_award_replay"] = {**totals, "excluded_days": sorted(unmatched_awards + fractional_awards),
+                                      "fractional_award_days": fractional_awards,
                                       "modeled_margin_eur_under_stress": totals["simulated_capacity_eur"]
                                       + report["energy_eur"] - report["control_energy_eur"] - data["worst_additional_cost_eur"].sum()}
     if profiles:

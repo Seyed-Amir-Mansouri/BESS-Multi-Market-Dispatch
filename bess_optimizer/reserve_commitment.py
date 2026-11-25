@@ -5,6 +5,8 @@ from dataclasses import dataclass
 import numpy as np
 import pyomo.environ as pyo
 
+from .activation_risk import validate_fractions
+
 
 def charge_change(net_mwh, battery):
     return np.maximum(-net_mwh, 0) * battery.charge_efficiency - np.maximum(net_mwh, 0) / battery.discharge_efficiency
@@ -17,6 +19,7 @@ class ReserveCommitment:
     duration_periods: int
     terminal_margin_mwh: float
     allow_mode_switch: bool = False
+    repeat_fractions: np.ndarray | None = None
 
     @property
     def recovery_start(self):
@@ -48,6 +51,10 @@ class ReserveCommitment:
 
         loss = worst_burst(base_change - charge_change(baseline + up, battery))
         gain = worst_burst(charge_change(baseline - down, battery) - base_change)
+        if self.repeat_fractions is not None:
+            duty = validate_fractions(self.repeat_fractions, len(baseline))
+            repeated = np.cumsum(np.column_stack((up, down)) * duty / battery.discharge_efficiency, axis=0)
+            loss, gain = np.maximum(loss, repeated[:, 0]), np.maximum(gain, repeated[:, 1])
         return lower, upper, loss, gain
 
     def baseline_is_feasible(self, baseline, hours, battery, recovery_start, terminal_tolerance):
@@ -83,7 +90,7 @@ class ReserveCommitment:
         return minimum, maximum
 
     def protect_orders(self, model, baseline, hours, battery, recovery_start):
-        """Use worst partial fills and the most adverse single activation at each checkpoint."""
+        """Protect against adverse partial fills and the configured activation risks."""
         lower, upper, loss, gain = self.protection(baseline, hours, battery)
         if (baseline < lower - 1e-6).any() or (baseline > upper + 1e-6).any():
             raise ValueError("The known energy position already conflicts with the awarded reserve")

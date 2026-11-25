@@ -8,12 +8,13 @@ import numpy as np
 import pandas as pd
 import pyomo.environ as pyo
 
+from .activation_risk import REPEAT_FIELDS, REPEAT_HISTORY, protect_repeated_calls, read_activation_history, repeat_call_fractions
 from .auction_history import confirmed_issues, gate_times, report_times
 from .auction_stack import STACK_LABELS
 from .dispatch import DELIVERY_SOC_COLUMNS, Battery, battery_for_delivery, load_solution, make_solver
 from .market import MADRID, Market, afrr_capacity_times
 from .omie import atomic_write
-from .reserve_commitment import charge_change
+from .reserve_commitment import ReserveCommitment, charge_change
 
 QUARTER_HOURS = 0.25
 RESERVE_DURATIONS = (15, 30, 60)
@@ -41,8 +42,8 @@ def stress_margins(schedule, up, down, battery, periods, terminal_margin):
 
 
 def reserve_plan(schedule, price, battery, periods, terminal_margin, solver, *, allow_mode_switch=False, qualified_mw=None,
-                 recovery_periods=0):
-    """Maximize forecast-weighted MW while protecting the day against one full reserve burst."""
+                 recovery_periods=0, repeat_fractions=None):
+    """Maximize forecast-weighted MW subject to activation and recovery limits."""
     schedule = np.asarray(schedule, dtype=float)
     price = np.asarray(price, dtype=float)
     if (schedule.ndim != 1 or not len(schedule) or price.shape != (len(schedule), 2)
@@ -119,6 +120,9 @@ def reserve_plan(schedule, price, battery, periods, terminal_margin, solver, *, 
                                       else (lower[end], upper[end]))
             model.margins.add(sum(model.loss[t] for t in range(first, end + 1)) <= loss_limit)
             model.margins.add(sum(model.gain[t] for t in range(first, end + 1)) <= gain_limit)
+    recovery_start = len(schedule) - recovery_periods if recovery_periods else 0
+    if repeat_fractions is not None:
+        protect_repeated_calls(model, soc, model.up, model.down, repeat_fractions, battery, terminal_margin, recovery_start)
     model.objective = pyo.Objective(expr=sum(price[t, 0] * model.up[t] + price[t, 1] * model.down[t]
                                              for t in model.period), sense=pyo.maximize)
     load_solution(model, solver)
@@ -126,6 +130,10 @@ def reserve_plan(schedule, price, battery, periods, terminal_margin, solver, *, 
     margins = stress_margins(schedule, up, down, battery, periods, terminal_margin)
     if min(margins) < -1e-6:
         raise RuntimeError("Independent activation replay failed the reserve schedule's charge limits")
+    if repeat_fractions is not None:
+        commitment = ReserveCommitment(up, down, periods, terminal_margin, allow_mode_switch, repeat_fractions)
+        if not commitment.baseline_is_feasible(schedule, np.full(len(schedule), QUARTER_HOURS), battery, recovery_start, None):
+            raise RuntimeError("Independent charge check failed the repeated-call limits")
     return up, down, margins
 
 
@@ -152,6 +160,7 @@ def run(args):
     dispatch = dispatch.join(da[["da_available_at"]], on="delivery_utc", validate="one_to_one")
     dispatch = dispatch.merge(values, on="delivery_utc", validate="one_to_one", how="left").sort_values("delivery_utc")
     solver = make_solver(args.solver)
+    history = read_activation_history(args.activation_history) if args.activation_history else None
     entries, capacity, skipped = [], [], []
     for day, rows in dispatch.groupby("date", sort=True):
         battery = battery_for_delivery(asset, rows)
@@ -176,10 +185,18 @@ def run(args):
             continue
         last_issue = pd.concat([rows["da_available_at"], ida_published.loc[ida_submitted]]).max()
         evidence = rows[["date", "delivery_utc", "scheduled_mwh", *(c for c in DELIVERY_SOC_COLUMNS if c in rows)]]
+        duty = None
+        if history is not None:
+            duty = repeat_call_fractions(history, pd.DatetimeIndex(rows["delivery_utc"]))
+            if duty is None:
+                skipped.append({"date": day.date().isoformat(), "reason": "Insufficient prior activation history"})
+                continue
+            evidence = evidence.assign(**dict(zip(REPEAT_FIELDS, duty.T, strict=True)))
         for minutes in RESERVE_DURATIONS:
             up, down, (physical, terminal) = reserve_plan(schedule, price, battery, minutes // 15,
                                                           args.terminal_margin, solver, allow_mode_switch=args.allow_mode_switch,
-                                                          qualified_mw=qualified, recovery_periods=args.recovery_quarters)
+                                                          qualified_mw=qualified, recovery_periods=args.recovery_quarters,
+                                                          repeat_fractions=duty)
             entries.append(evidence.assign(duration_minutes=minutes, reserve_up_mw=up, reserve_down_mw=down))
             capacity.append({"date": day.date().isoformat(), "duration_minutes": minutes, "min_soc_margin_mwh": physical,
                              "min_terminal_margin_mwh": terminal, "decision_cutoff_utc": pd.Timestamp(cutoff).tz_convert("UTC"),
@@ -198,6 +215,8 @@ def run(args):
               "max_up_mw": qualified[0], "max_down_mw": qualified[1],
               "recovery_quarters": args.recovery_quarters,
               "train_end": forecast["train_end"], "calibration_end": forecast["calibration_end"]}
+    if history is not None:
+        report["repeat_call_guard"] = REPEAT_HISTORY
     for name, result in (("reserve_intervals.csv", data), ("reserve_daily.csv", pd.DataFrame(capacity))):
         atomic_write(args.output / name, result.to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "reserve_screen.json", json.dumps(report, indent=2).encode("utf-8"))
@@ -214,6 +233,7 @@ def main():
     parser.add_argument("--max-up-mw", type=float, help="Site's qualified upward capacity")
     parser.add_argument("--max-down-mw", type=float, help="Site's qualified downward capacity")
     parser.add_argument("--recovery-quarters", type=int, default=0, help="Leave these final periods free of reserve awards")
+    parser.add_argument("--activation-history", type=Path, help="Guard against repeated calls using prior public system activations")
     parser.add_argument("--solver", default="auto", choices=("auto", "highs", "gurobi"))
     args = parser.parse_args()
     limits = [args.terminal_margin, *(mw for mw in (args.max_up_mw, args.max_down_mw) if mw is not None)]

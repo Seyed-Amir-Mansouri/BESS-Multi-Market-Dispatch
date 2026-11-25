@@ -5,6 +5,7 @@ import numpy as np
 import pandas as pd
 
 from bess_optimizer.dispatch import Battery, TradingCosts, make_solver
+from bess_optimizer.activation_risk import REPEAT_FIELDS, repeat_call_fractions
 from bess_optimizer.ida1 import AuctionAssumptions, make_bids, scheduled_dispatch
 from bess_optimizer.reserve import reserve_plan, stress_margins
 from bess_optimizer.reserve_commitment import ReserveCommitment
@@ -27,6 +28,28 @@ class ReservePlanTest(unittest.TestCase):
         self.assertAlmostEqual(long[0].mean(), 2.)
         self.assertAlmostEqual(long[1].mean(), 2.)
         self.assertLess(stress_margins(schedule, short[0], short[1], battery, 4, 2.)[0], 0.)
+
+    def test_repeated_calls_allow_less_capacity_in_one_direction(self):
+        battery = Battery(usable_mwh=10, initial_soc_mwh=5, charge_efficiency=1, discharge_efficiency=1)
+        schedule = np.zeros(8)
+        prices = np.ones((8, 2))
+        duty = np.tile([.5, 0.], (8, 1))
+        up, down, _ = reserve_plan(schedule, prices, battery, 1, 2., self.solver, repeat_fractions=duty)
+        self.assertAlmostEqual(.25 * (duty[:, 0] @ up), 2.)
+        np.testing.assert_allclose(down, 8.)
+        one_call = ReserveCommitment(np.full(8, 8), down, 1, 2., repeat_fractions=duty)
+        self.assertEqual(one_call.position_status(schedule, np.full(8, .25), battery, 0, None), (False, False))
+
+    def test_activation_forecast_excludes_recent_and_future_days(self):
+        day = pd.Timestamp("2026-10-25")
+        periods = pd.date_range("2026-10-25 00:00", periods=100, freq="15min", tz="Europe/Madrid").tz_convert("UTC")
+        quarters = np.tile(np.arange(96), 12)
+        dates = np.repeat(pd.date_range(day - pd.Timedelta(days=10), periods=12).to_numpy(), 96)
+        history = pd.DataFrame({"date": dates, "quarter": quarters, REPEAT_FIELDS[0]: .25, REPEAT_FIELDS[1]: .125})
+        history.loc[history["date"].gt(day - pd.Timedelta(days=3)), list(REPEAT_FIELDS)] = 1.
+        fractions = repeat_call_fractions(history, periods)
+        np.testing.assert_allclose(fractions, np.tile([.25, .125], (100, 1)))
+        self.assertIsNone(repeat_call_fractions(history.loc[history["quarter"].ne(3)], periods))
 
     def test_charge_shift_can_hit_a_limit_after_activation(self):
         battery = Battery(usable_mwh=2, initial_soc_mwh=1, charge_efficiency=1, discharge_efficiency=1)

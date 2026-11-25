@@ -281,7 +281,8 @@ def build_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
             guard_capacity(model.reserve_gate, model.capacity, positions, reserve_periods, max_buy, max_sell,
                            availability="offered", allow_mode_switch=joint_reserve.allow_mode_switch)
             guard_single_call(model.reserve_gate, model.capacity, imports, exports, inventory, battery, recovery_start,
-                              joint_reserve, availability="offered")
+                              availability="offered", allow_mode_switch=joint_reserve.allow_mode_switch,
+                              terminal_margin_mwh=joint_reserve.terminal_margin_mwh)
             model.reserve_gate.pending = pyo.ConstraintList()
             for t, side in joint_reserve.menus:
                 offered = model.capacity[t, side].offered * hours[t]
@@ -397,7 +398,8 @@ def build_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
         guard_capacity(model.reserve_delivery, model.capacity, positions, reserve_periods, max_buy, max_sell,
                        availability="award", allow_mode_switch=joint_reserve.allow_mode_switch)
         guard_single_call(model.reserve_delivery, model.capacity, imports, exports, inventory, battery, recovery_start,
-                          joint_reserve, availability="award")
+                          availability="award", allow_mode_switch=joint_reserve.allow_mode_switch,
+                          terminal_margin_mwh=joint_reserve.terminal_margin_mwh)
     # Always close physical delivery at the target SOC. Allow only real imbalance in the recovery window.
     late = range(recovery_start, periods)
     repair_limit = max_buy + max_sell

@@ -150,7 +150,8 @@ def guard_capacity(block, capacity, positions, periods, max_buy, max_sell, *, av
         block.capacity_limits.add(net + up <= ceiling)
 
 
-def guard_single_call(block, capacity, imports, exports, inventory, battery, recovery_start, reserve, *, availability):
+def guard_single_call(block, capacity, imports, exports, inventory, battery, recovery_start, *, availability,
+                      allow_mode_switch, terminal_margin_mwh):
     """Protect the full nominal SOC trajectory against any one full 15-minute call."""
     count = len(inventory)
     block.loss = pyo.Var(range(count), domain=pyo.NonNegativeReals)
@@ -159,8 +160,8 @@ def guard_single_call(block, capacity, imports, exports, inventory, battery, rec
     charge, discharge = battery.charge_efficiency, 1 / battery.discharge_efficiency
     max_change = (battery.import_mw + battery.export_mw) * .25
     slack = (discharge - charge) * max_change
-    if reserve.allow_mode_switch:
-        block.down_charging = pyo.Var([t for t, side in reserve.menus if side == 1], domain=pyo.Binary)
+    if allow_mode_switch:
+        block.down_charging = pyo.Var([t for t, side in capacity if side == 1], domain=pyo.Binary)
     for t in range(count):
         if t:
             block.call_soc.add(block.loss[t] >= block.loss[t - 1])
@@ -175,7 +176,7 @@ def guard_single_call(block, capacity, imports, exports, inventory, battery, rec
                 block.call_soc.add(block.loss[t] >= nominal + slope * raised)
         if (t, 1) in capacity:
             down = getattr(capacity[t, 1], availability) * .25
-            if reserve.allow_mode_switch:
+            if allow_mode_switch:
                 reduced = exports[t] - imports[t] - down
                 nominal = charge * imports[t] - discharge * exports[t]
                 charging = block.down_charging[t]
@@ -187,7 +188,7 @@ def guard_single_call(block, capacity, imports, exports, inventory, battery, rec
                 block.call_soc.add(block.gain[t] >= charge * down)
                 block.call_soc.add(block.gain[t] >= discharge * down - slack * (1 - block.export_mode[t]))
     last = count - 1
-    target, margin = battery.target_soc_mwh, reserve.terminal_margin_mwh
+    target, margin = battery.target_soc_mwh, terminal_margin_mwh
     block.call_soc.add(inventory[last] >= target - margin + block.loss[last])
     block.call_soc.add(inventory[last] <= target + margin - block.gain[last])
     if recovery_start:

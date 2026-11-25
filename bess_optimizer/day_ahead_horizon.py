@@ -21,6 +21,8 @@ from .forecast import feature_frame, verified_day_ahead_lags
 from .market import MADRID, Market
 from .omie import atomic_write
 from .price_timing import timing_scores
+from .activation_risk import REPEAT_FIELDS, REPEAT_HISTORY, read_activation_history, repeat_call_fractions
+from .reserve_day_ahead import capacity_forecast, plan_reserve_before_auction
 from .weighted_price_timing import weighted_timing
 
 RESET = "Daily charge reset"
@@ -31,6 +33,7 @@ CASH_LIMITED_CARRY = "Rolling plan with a cash limit"
 SCENARIO_CARRY = "Two-day scenarios with one plan"
 RECOURSE_CARRY = "Two-day scenarios with a forecast update"
 TIMED_CARRY = "Rolling plan with trade-weighted prices"
+RESERVE_CARRY = "Day-ahead plan with aFRR headroom"
 OVERNIGHT_MARGIN_FRACTION = 0.25
 CASH_TAIL_PROBABILITY = 0.10
 RESET_ORACLE = "Perfect foresight with daily reset"
@@ -58,19 +61,22 @@ def forward_forecast(inputs, settings, timeline):
 
 
 def simulate(data, battery, costs, solver, *, cash_paths=None, cash_budget_eur=None, paired_paths=None, recourse_seconds=6.,
-             timing_prices=None):
+             timing_prices=None, reserve_prices=None, reserve_solver=None, reserve_recovery_quarters=8,
+             activation_history=None):
     """Commit one day's schedule, carrying its charge into the next solve."""
     if battery.target_soc_mwh != battery.initial_soc_mwh:
         raise ValueError("The comparison needs equal charge at the start and end of the full evaluation")
     if (cash_paths is None) != (cash_budget_eur is None):
         raise ValueError("Supply both cash scenarios and a cash budget")
-    if (paired_paths is not None or timing_prices is not None) and cash_paths is None:
+    if (paired_paths is not None or timing_prices is not None or reserve_prices is not None) and cash_paths is None:
         raise ValueError("The experimental plans require the same first-day cash limit")
     actual = data["price_eur_mwh"].to_numpy()
     duration = data["duration_minutes"].to_numpy() / 60
     current_prices = data["forecast_eur_mwh"].to_numpy()
     if timing_prices is not None and (timing_prices.shape != current_prices.shape or not np.isfinite(timing_prices).all()):
         raise ValueError("Trade-weighted prices must cover each delivery interval")
+    if reserve_prices is not None and reserve_prices.shape != (len(data), 2):
+        raise ValueError("Reserve forecasts must align with both directions of the delivery day")
     forward_prices = data["forward_price_eur_mwh"].to_numpy()
     horizon_oracle = solve_dispatch(actual, duration, battery, costs, solver)
     days = list(data.groupby("date", sort=True).indices.values())
@@ -101,6 +107,8 @@ def simulate(data, battery, costs, solver, *, cash_paths=None, cash_budget_eur=N
         # model's own change in level between the delivery days.
         alignment = float(np.median(forecast) - np.median(forward_prices[today]))
         forecast_cash_tail, optimize_status = {}, {}
+        reserve_result = None
+        duty = None
         for strategy in strategies:
             shift = 0. if strategy == CARRY else alignment
             today_prices = timing_prices[today] if strategy == TIMED_CARRY else forecast
@@ -136,6 +144,24 @@ def simulate(data, battery, costs, solver, *, cash_paths=None, cash_budget_eur=N
                     raise RuntimeError(f"{day:%Y-%m-%d}: forecast cash limit failed an independent check")
             comparison.append((strategy, rolling, opening, slice(len(today)), shift if tomorrow.size else 0.))
             soc[strategy] = float(np.clip(rolling.soc_mwh[len(today) - 1], 0., battery.usable_mwh))
+            if strategy == CASH_LIMITED_CARRY and reserve_prices is not None:
+                portion = slice(len(today))
+                reference = replace(rolling, imported_mwh=rolling.imported_mwh[portion], exported_mwh=rolling.exported_mwh[portion],
+                                    soc_mwh=rolling.soc_mwh[portion])
+                median = reserve_prices[today]
+                if activation_history is not None:
+                    duty = repeat_call_fractions(activation_history, pd.DatetimeIndex(data["delivery_utc"].iloc[today]))
+                if not np.isfinite(median).all():
+                    reserve_result = reference, np.zeros_like(median), "missing forecast", 0.
+                elif activation_history is not None and duty is None:
+                    reserve_result = reference, np.zeros_like(median), "missing activation history", 0.
+                else:
+                    day = pd.Timestamp(data["date"].iat[today[0]])
+                    asset = replace(opening_battery, terminal_soc_mwh=soc[strategy])
+                    reserve_result = plan_reserve_before_auction(median, forecast, cash_paths[day], reference, asset, costs,
+                                                                 cash_budget_eur, CASH_TAIL_PROBABILITY, reserve_recovery_quarters,
+                                                                 reserve_solver, solver, repeat_fractions=duty)
+                comparison.append((RESERVE_CARRY, reserve_result[0], opening, portion, shift if tomorrow.size else 0.))
         for strategy, dispatch, start, periods, shift in comparison:
             committed = replace(dispatch, imported_mwh=dispatch.imported_mwh[periods],
                                 exported_mwh=dispatch.exported_mwh[periods], soc_mwh=dispatch.soc_mwh[periods])
@@ -150,6 +176,13 @@ def simulate(data, battery, costs, solver, *, cash_paths=None, cash_budget_eur=N
                 rows["two_day_solver_status"] = optimize_status.get(strategy)
             if strategy == TIMED_CARRY:
                 rows["forecast_eur_mwh"] = timing_prices[today]
+            if strategy == RESERVE_CARRY:
+                _, sizes, status, receipts = reserve_result
+                rows = rows.assign(planned_up_mw=sizes[:, 0], planned_down_mw=sizes[:, 1], reserve_plan_status=status,
+                                   expected_capacity_eur=receipts)
+                if activation_history is not None:
+                    values = duty if duty is not None else np.zeros_like(sizes)
+                    rows = rows.assign(**dict(zip(REPEAT_FIELDS, values.T, strict=True)))
             output.append(rows)
     return pd.concat(output, ignore_index=True)
 
@@ -232,6 +265,18 @@ def run(args):
             timing_prices, timing_audit = weighted_timing(fitted, battery, all_costs, solver)
             timing_prices = pd.Series(timing_prices, index=warm["delivery_utc"]).reindex(data["delivery_utc"]).to_numpy()
     timeline = pd.DatetimeIndex(data["delivery_utc"])
+    reserve_prices, reserve_audit, reserve_solver = None, None, None
+    activation_history = read_activation_history(args.activation_history) if args.activation_history else None
+    if args.reserve_forecast is not None:
+        reserve_prices, metadata = capacity_forecast(args.reserve_forecast, timeline, settings)
+        reserve_solver = make_solver(solver[0])
+        reserve_solver[1].options["TimeLimit" if solver[0] == "gurobi" else "time_limit"] = args.reserve_seconds
+        reserve_audit = {"forecast": args.reserve_forecast.name, "forecast_start": metadata["test_start"],
+                         "forecast_end": metadata["test_end"], "recovery_quarters": args.reserve_recovery_quarters,
+                         "expected_capacity_receipt_fraction": .5, "terminal_margin_mwh": 2.,
+                         "energy_cash_budget_eur": budget, "time_limit_seconds": args.reserve_seconds}
+        if activation_history is not None:
+            reserve_audit["repeat_call_guard"] = REPEAT_HISTORY
     if args.replan_tomorrow:
         timeline = timeline.union(pd.DatetimeIndex(fitted.calibration["delivery_utc"]))
     prices, actual, training = forward_forecast(inputs, settings, timeline)
@@ -257,7 +302,9 @@ def run(args):
         paired_audit = {**samples.audit, "scenario_count": SCENARIOS, "risk_weight": DAY_AHEAD_RISK,
                         "time_limit_seconds": args.recourse_seconds}
     ledger = simulate(data, battery, all_costs, solver, cash_paths=cash_paths, cash_budget_eur=budget,
-                      paired_paths=paired_paths, recourse_seconds=args.recourse_seconds, timing_prices=timing_prices)
+                      paired_paths=paired_paths, recourse_seconds=args.recourse_seconds, timing_prices=timing_prices,
+                      reserve_prices=reserve_prices, reserve_solver=reserve_solver, reserve_recovery_quarters=args.reserve_recovery_quarters,
+                      activation_history=activation_history)
     daily = ledger.groupby(["date", "strategy"], as_index=False).agg(
         net_eur=("net_eur", "sum"), closing_soc_mwh=("soc_mwh", "last"), opening_soc_mwh=("opening_soc_mwh", "first"),
     )
@@ -273,6 +320,9 @@ def run(args):
               "summary": results}
     if cash_audit is not None:
         report["cash_guard"] = cash_audit
+    if reserve_audit is not None:
+        statuses = ledger.loc[ledger["strategy"].eq(RESERVE_CARRY), ["date", "reserve_plan_status"]].drop_duplicates()
+        report["reserve_day_ahead_plan"] = {**reserve_audit, "solver_outcomes": statuses["reserve_plan_status"].value_counts().to_dict()}
     if paired_audit is not None:
         statuses = ledger[["date", "strategy", "two_day_solver_status"]].dropna().drop_duplicates()
         report["two_day_scenarios"] = {**paired_audit, "solver_outcomes": {
@@ -305,12 +355,21 @@ def main():
     experiment = parser.add_mutually_exclusive_group()
     experiment.add_argument("--replan-tomorrow", action="store_true", help="Compare fixed and adaptive plans for the next day")
     experiment.add_argument("--trade-timing", action="store_true", help="Test prices trained on feasible battery trades")
+    experiment.add_argument("--reserve-forecast", type=Path, help="Day-ahead aFRR capacity price forecasts for joint planning")
+    parser.add_argument("--reserve-seconds", type=float, default=8., help="Time limit for each day-ahead reserve plan")
+    parser.add_argument("--reserve-recovery-quarters", type=int, default=8, help="Reserve-free quarters at the end of delivery")
+    parser.add_argument("--activation-history", type=Path, help="Guard planned reserve against repeated calls")
     parser.add_argument("--recourse-seconds", type=float, default=6., help="Solver time per two-day scenario plan")
     args = parser.parse_args()
+    if args.activation_history is not None and args.reserve_forecast is None:
+        parser.error("An activation history must be used with a reserve forecast")
     if args.study.resolve() == args.output.resolve():
         parser.error("Use a separate output directory")
     if args.cash_guard_eur_per_mwh is not None and (not np.isfinite(args.cash_guard_eur_per_mwh) or args.cash_guard_eur_per_mwh < 0):
         parser.error("Use a finite nonnegative cash risk budget")
+    if args.reserve_forecast is not None and (args.cash_guard_eur_per_mwh is None or not np.isfinite(args.reserve_seconds)
+                                             or args.reserve_seconds <= 0 or args.reserve_recovery_quarters < 1):
+        parser.error("Reserve planning needs the cash risk budget, a positive solver time and a recovery window")
     if (args.replan_tomorrow or args.trade_timing) and args.cash_guard_eur_per_mwh is None:
         parser.error("The comparison needs the first-day cash risk budget")
     if not 0 < args.recourse_seconds < np.inf:

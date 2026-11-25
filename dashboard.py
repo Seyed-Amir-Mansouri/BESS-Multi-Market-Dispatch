@@ -12,7 +12,7 @@ from bess_optimizer.auction_stack import STACK_LABELS
 from bess_optimizer.continuous import CONTINUOUS
 from bess_optimizer.day_ahead_horizon import (
     ALIGNED_CARRY, CARRY as TWO_DAY_PLAN, CASH_LIMITED_CARRY, GUARDED_CARRY, RECOURSE_CARRY, RESET as DAILY_RESET,
-    SCENARIO_CARRY, TIMED_CARRY,
+    RESERVE_CARRY, SCENARIO_CARRY, TIMED_CARRY,
 )
 from bess_optimizer.day_ahead_study import BASELINE as DAY_AHEAD_CURRENT, REFERENCE as DAY_AHEAD_PERFECT
 from bess_optimizer.day_ahead_study import BLEND as DAY_AHEAD_SHAPE
@@ -262,6 +262,7 @@ def balancing_screen() -> None:
     combined_reserve_replay()
     afrr_energy_offer_study()
     joint_reserve_hindsight()
+    reserve_planning_study()
     charge_feedback_study()
 
 
@@ -507,6 +508,40 @@ def joint_reserve_hindsight() -> None:
     ledger = selected.with_name("joint_hindsight.csv")
     if ledger.exists():
         st.download_button("Download joint profit comparison", ledger.read_bytes(), file_name=ledger.name, mime="text/csv")
+
+
+def reserve_planning_study() -> None:
+    reports = {path: json.loads(path.read_text(encoding="utf-8"))
+               for path in (ROOT / "runs").glob("*/reserve_planning.json")}
+    if not reports:
+        return
+    st.subheader("Planning aFRR capacity before day-ahead")
+    def period(path):
+        result = reports[path]
+        guard = "repeated-call limits" if "repeat_call_guard" in result["reserve_model"] else "single-call limits"
+        return f"{result['first']} to {result['last']} · {guard}"
+
+    selected = st.selectbox("Reserve planning test dates", sorted(reports, key=period), format_func=period)
+    report = reports[selected]
+    st.caption(f"{report['paired_days']} days had matching activation data. Early reserve planning missed some "
+               f"requested delivery in {report['candidate_incomplete_cases']} of {2 * report['paired_days']} tested cases.")
+    if report["net_change_eur"] is None:
+        st.warning("Profit comparison unavailable. The two strategies did not both deliver under both activation orders on a common date.")
+        return
+    change, capacity, downside = st.columns(3)
+    change.metric("Change in profit after modeled costs", money(report["net_change_eur"][0]))
+    capacity.metric("Change in capacity payments", money(report["capacity_change_eur"][0]))
+    downside.metric("Lowest daily profit with early planning", money(report["worst_day_eur"]["rolling_profit_eur_candidate"]))
+    dates = ", ".join(report["matched_days"])
+    st.caption(f"Profit shown for the dates when both strategies delivered under both activation orders ({dates}). "
+               f"The original strategy's lowest daily profit was "
+               f"{money(report['worst_day_eur']['rolling_profit_eur_reference'])}. The original and candidate "
+               f"had {report['reference_days']} and {report['candidate_days']} same-day activation records, respectively.")
+    gaps = report.get("hindsight_gap", {})
+    if "reference" in gaps and "candidate" in gaps:
+        old = "–".join(f"{value:.1%}" for value in gaps["reference"])
+        new = "–".join(f"{value:.1%}" for value in gaps["candidate"])
+        st.caption(f"Gap to the same joint perfect-foresight benchmark went from {old} to {new} on these dates.")
 
 
 def charge_feedback_study() -> None:
@@ -784,13 +819,14 @@ def day_ahead_horizon() -> None:
         report = reports[path]
         note = (" · Trade-weighted prices" if "trade_weighted_forecast" in report
                 else " · Tomorrow forecast update" if "two_day_scenarios" in report
+                else " · aFRR headroom" if "reserve_day_ahead_plan" in report
                 else " · Cash limit" if "cash_guard" in report else "")
         return f"{report['first']} to {report['last']}{note}"
 
     selected = st.selectbox("Two-day planning period", paths, format_func=label)
     report = reports[selected]
     summary = report["summary"]
-    forecast_plans = [name for name in (CASH_LIMITED_CARRY, TIMED_CARRY, RECOURSE_CARRY, SCENARIO_CARRY, GUARDED_CARRY,
+    forecast_plans = [name for name in (CASH_LIMITED_CARRY, RESERVE_CARRY, TIMED_CARRY, RECOURSE_CARRY, SCENARIO_CARRY, GUARDED_CARRY,
                                         ALIGNED_CARRY, TWO_DAY_PLAN) if name in summary]
     strategy = st.selectbox("Compare rolling policy", forecast_plans)
     reset, rolling, perfect = st.columns(3)
@@ -823,6 +859,8 @@ def day_ahead_horizon() -> None:
         control = scores[CASH_LIMITED_CARRY]["selected_spread_eur_mwh"]
         st.caption(f"The trade-weighted forecast selected eight cheap and eight expensive intervals per day with an average "
                    f"realized spread of €{spread:.2f}/MWh. The current forecast selected a spread of €{control:.2f}/MWh.")
+    if strategy == RESERVE_CARRY:
+        st.caption("This view shows day-ahead energy profit. The Balancing tab compares the plans after including capacity and activation.")
     daily = pd.read_csv(selected.with_name("daily.csv"))
     display = daily.loc[daily["strategy"].isin((DAILY_RESET, strategy))]
     chart(px.line(display, x="date", y="closing_soc_mwh", color="strategy", markers=True),
@@ -843,19 +881,21 @@ def overnight_market_study() -> None:
         markets = "Auctions and continuous" if report["continuous"] else "Four auctions"
         note = (" · Trade-weighted prices" if "trade_weighted_forecast" in report
                 else " · Tomorrow forecast update" if "two_day_scenarios" in report
+                else " · aFRR headroom" if "reserve_day_ahead_plan" in report
                 else " · Cash limit" if "cash_risk_budget_eur" in report else "")
         return f"{report['test_start']} to {report['test_end']} · {markets}{note}"
 
     selected = st.selectbox("Overnight market replay", paths, format_func=label)
     report = reports[selected]
     carry_policy = report.get("carry_policy", GUARDED_CARRY)
-    experiment = carry_policy in (TIMED_CARRY, RECOURSE_CARRY)
-    control_policy = CASH_LIMITED_CARRY if experiment else DAILY_RESET
+    experiment = carry_policy in (TIMED_CARRY, RECOURSE_CARRY, RESERVE_CARRY)
+    control_policy = report.get("control_policy") or (CASH_LIMITED_CARRY if experiment else DAILY_RESET)
     control, carry = (report["summary"][name] for name in (control_policy, carry_policy))
     fixed, rolling, downside = st.columns(3)
     fixed.metric("Current cash-limit plan" if experiment else DAILY_RESET, money(control["profit_eur"]))
     strategy_label = {CASH_LIMITED_CARRY: "Carry with cash limit", RECOURSE_CARRY: "Carry with tomorrow's forecast update",
-                      TIMED_CARRY: "Carry with trade-weighted prices"}.get(carry_policy, "Carry within the charge buffer")
+                      TIMED_CARRY: "Carry with trade-weighted prices", RESERVE_CARRY: "Carry with aFRR headroom"}.get(
+                          carry_policy, "Carry within the charge buffer")
     rolling.metric(strategy_label, money(carry["profit_eur"]), money(carry["profit_eur"] - control["profit_eur"]))
     change = carry["worst_10pct_eur"] - control["worst_10pct_eur"]
     marked = carry.get("worst_10pct_with_inventory_eur")
