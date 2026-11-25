@@ -2,11 +2,12 @@ import unittest
 from datetime import date, timedelta
 
 import numpy as np
+import pandas as pd
 
-from bess_optimizer.afrr_energy import EnergyPriceLimits, backup_offers, effective_price_profile
+from bess_optimizer.afrr_energy import EnergyPriceLimits, backup_offers, effective_price_profile, offer_updates, rolling_offer_profile
 from bess_optimizer.afrr_public import delivery_periods
 from bess_optimizer.dispatch import Battery, TradingCosts
-from bess_optimizer.market import afrr_backup_deadline, afrr_capacity_times
+from bess_optimizer.market import afrr_backup_deadline, afrr_capacity_times, afrr_energy_gate
 
 
 class AFRREnergyTest(unittest.TestCase):
@@ -51,3 +52,64 @@ class AFRREnergyTest(unittest.TestCase):
         accepted, settlement = effective_price_profile((fractions, prices), quote)
         np.testing.assert_allclose(accepted, [[.2, 0.], [0., .4], [0., .75]])
         np.testing.assert_array_equal(settlement, prices)
+
+    def empty_settlement(self):
+        frame = pd.DataFrame({"scheduled_mwh": np.zeros(len(self.timeline))})
+        for market in ("ida2", "ida3"):
+            frame[f"{market}_bid_mw"] = 0.
+            frame[f"{market}_filled_mwh"] = 0.
+            frame[f"{market}_position_known_at"] = pd.Series(pd.NaT, index=frame.index, dtype="datetime64[ns, UTC]")
+        return frame
+
+    def test_rolling_update_uses_continuous_fill_only_after_its_window_expires(self):
+        active = self.awards.copy()
+        active[4] = [2., 0.]
+        settled = self.empty_settlement()
+        settled.loc[4, "scheduled_mwh"] = 1.
+        first_gate = afrr_energy_gate(self.timeline[0]) - pd.Timedelta(minutes=1)
+        order = {"delivery_utc": self.timeline[4], "decision_utc": first_gate - pd.Timedelta(minutes=5),
+                 "expiry_utc": first_gate + pd.Timedelta(minutes=5), "filled_mwh": 1.}
+        known = self.times["position_known_at"]
+        initial = np.zeros(len(self.timeline))
+        first, second = offer_updates(self.day, self.timeline, initial, settled, [order], active, known)
+        self.assertEqual(first.schedule[4], 0.)
+        self.assertEqual(second.schedule[4], 1.)
+        self.assertEqual(second.last_confirmation, order["expiry_utc"])
+
+    def test_unconfirmed_auction_keeps_backup_quote_at_the_exact_update_time(self):
+        settled = self.empty_settlement()
+        now = afrr_energy_gate(self.timeline[0]) - pd.Timedelta(minutes=1)
+        settled.loc[0, ["scheduled_mwh", "ida2_bid_mw", "ida2_filled_mwh"]] = [1., 4., 1.]
+        settled.loc[0, "ida2_position_known_at"] = now
+        backup, _ = self.plan()
+        update, = offer_updates(self.day, self.timeline, np.zeros(len(self.timeline)), settled, [], self.awards,
+                                self.times["position_known_at"])
+        self.assertIsNone(update.schedule)
+        _, ledger = rolling_offer_profile([update], self.timeline, (np.zeros_like(self.awards), np.zeros_like(self.awards)),
+                                          backup, self.awards, self.battery, self.costs, np.array([[80., 40.]]),
+                                          EnergyPriceLimits(-1000., 1000.), export_first=True)
+        self.assertTrue(ledger[0]["used_backup"])
+        self.assertEqual(ledger[0]["limit_eur_mwh"], backup[0, 0])
+
+    def test_rolling_offer_only_uses_prior_accepted_calls_for_battery_charge(self):
+        self.awards[4] = [0., 2.]
+        backup, _ = self.plan()
+        updates = offer_updates(self.day, self.timeline, np.zeros(len(self.timeline)), self.empty_settlement(), [], self.awards,
+                                self.times["position_known_at"])
+        fractions, prices = np.zeros_like(self.awards), np.zeros_like(self.awards)
+        fractions[0, 0] = fractions[4, 1] = 1.
+        prices[0, 0], prices[4, 1] = 90., 36.
+
+        def replay():
+            return rolling_offer_profile(updates, self.timeline, (fractions, prices), backup, self.awards, self.battery, self.costs,
+                                         np.array([[80., 40.]]), EnergyPriceLimits(-1000., 1000.), export_first=True)
+
+        (requested, _), ledger = replay()
+        self.assertEqual(ledger[-1]["limit_eur_mwh"], 40.)
+        self.assertAlmostEqual(ledger[-1]["observed_soc_mwh"], 19.375)
+        self.assertLess(ledger[-1]["soc_observed_utc"], ledger[-1]["decision_utc"])
+        self.assertEqual(requested[4, 1], 1.)
+        prices[4, 1] = 1000.
+        self.assertEqual(replay()[1][-1]["limit_eur_mwh"], 40.)
+        fractions[0, 0] = 0.
+        self.assertEqual(replay()[1][-1]["limit_eur_mwh"], backup[4, 1])

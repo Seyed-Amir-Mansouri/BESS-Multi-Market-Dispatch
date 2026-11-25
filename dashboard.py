@@ -413,14 +413,17 @@ def afrr_energy_offer_study() -> None:
     reports = {}
     for path in (ROOT / "runs").glob("*/reserve_replay.json"):
         run = json.loads(path.read_text(encoding="utf-8"))
-        if "energy_offer_sensitivity" in run:
-            reports[path] = run
+        if "energy_offer_sensitivity" not in run:
+            continue
+        window = run["first"], run["last"], run["energy_offer_sensitivity"]["profile_source"]
+        if window not in reports or "rolling_energy_offers" in run:
+            reports[window] = path, run
     if not reports:
         return
     st.subheader("aFRR backup energy offers")
-    path = st.selectbox("Backup energy test dates", sorted(reports, key=lambda p: reports[p]["first"], reverse=True),
-                        format_func=lambda p: f"{reports[p]['first']} to {reports[p]['last']}")
-    study = reports[path]["energy_offer_sensitivity"]
+    selected = st.selectbox("Backup energy test dates", sorted(reports, reverse=True), format_func=lambda d: f"{d[0]} to {d[1]}")
+    path, run = reports[selected]
+    study = run["energy_offer_sensitivity"]
     cash_range = study["paired_cash_change_eur"]
     cash = "—"
     if cash_range is not None:
@@ -436,6 +439,23 @@ def afrr_energy_offer_study() -> None:
     offers = path.with_name("afrr_energy_offers.csv")
     if offers.exists():
         st.download_button("Download backup energy offers", offers.read_bytes(), file_name=offers.name, mime="text/csv")
+    rolling = run.get("rolling_energy_offers")
+    if rolling:
+        cash = rolling["paired_cash_change_eur"]
+        change, deliveries, updates = st.columns(3)
+        change.metric("Cash change with rolling prices", "—" if cash is None else (
+            money(cash[0]) if abs(cash[1] - cash[0]) < .01 else f"{money(cash[0])} to {money(cash[1])}"))
+        deliveries.metric("Rolling cases fully delivered", f"{rolling['fully_delivered_cases']} / {rolling['cases']}")
+        updates.metric("Quote decisions with a price change", rolling["changed_quote_cases"])
+        worst = rolling.get("worst_day_profit_eur")
+        if worst:
+            st.caption(f"Lowest daily profit was {money(worst['backup'])} with backup prices and "
+                       f"{money(worst['rolling'])} with rolling prices on the matched days.")
+        st.caption("Rolling prices use confirmed energy trades and simulated charge before each bid closes. Both policies "
+                   "use the same reserve awards and energy trades.")
+        ledger = path.with_name("afrr_energy_updates.csv")
+        if ledger.exists():
+            st.download_button("Download rolling energy quotes", ledger.read_bytes(), file_name=ledger.name, mime="text/csv")
 
 
 def charge_feedback_study() -> None:
