@@ -196,6 +196,8 @@ Run `python -m bess_optimizer.five_market_benchmark --solver highs --time-limit 
 
 OMIE can extend the monthly files as additional sessions become public. Save each revision at a separate path to reproduce earlier reports. Pass the same `--archive` to `rolling_continuous` and `five_market_benchmark`. The benchmark checks the archive hash against the replay. When the solver has a range for the five-market hindsight result, the Profit gap tab shows the gap implied by the best solution found and by its upper bound.
 
+Run `python -m bess_optimizer.continuous_forecast_study --solver highs` to compare the recent-trade policy with calibrated LightGBM forecasts. The default run trains on the June tape, calibrates on July, and tests on the saved August overnight replay. Each forecast uses prices and volume observed before the decision. It predicts whether the next order window has enough volume for one lot at the modeled participation rate and estimates the volume-weighted price when it does. The fitting code discards windows still open at each cutoff. Calibration corrects price quantiles and activity probabilities. The optimizer samples 32 price paths correlated across contracts at a decision and includes cases with insufficient activity. Both policies face the same historical execution test, order size caps, costs, and start and finish charge limits. Compare profit and the worst-day average in the Profit gap tab before using the candidate. The setup uses the public trade tape as evidence for a simulated fill.
+
 ## Balancing forecasts and physical reserve
 
 ```powershell

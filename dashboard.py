@@ -18,7 +18,7 @@ from bess_optimizer.day_ahead_study import BLEND as DAY_AHEAD_SHAPE
 from bess_optimizer.gap_study import COORDINATED as COORDINATED_ORACLE, CURRENT as GAP_CURRENT, IDEAL as GAP_IDEAL
 from bess_optimizer.ida1 import BASELINE, RECOVERY, REPLAY
 from bess_optimizer.market import MADRID
-from bess_optimizer.rolling_continuous import ANCHOR, RECENT
+from bess_optimizer.rolling_continuous import ANCHOR, CALIBRATED, RECENT
 
 ROOT = Path(__file__).resolve().parent
 COLORS = {
@@ -26,7 +26,7 @@ COLORS = {
     "Stochastic": "#167d70", "Stochastic + gas": "#6652bf",
     BASELINE: "#6278b0", REPLAY: "#bd7b38", RECOVERY: "#167d70",
     STACK_LABELS[1]: "#6652bf", STACK_LABELS[2]: "#167d70", CONTINUOUS: "#315e43",
-    ANCHOR: "#bd7b38", RECENT: "#6652bf",
+    ANCHOR: "#bd7b38", RECENT: "#6652bf", CALIBRATED: "#167d70",
 }
 MARKETS = ["DA", "IDA1", "IDA2", "IDA3"]
 
@@ -819,6 +819,31 @@ def publication_audit(scores) -> None:
             })
 
 
+def continuous_forecast_study() -> None:
+    reports = {path: json.loads(path.read_text(encoding="utf-8"))
+               for path in (ROOT / "runs").glob("*/continuous_forecast_study.json")}
+    if not reports:
+        return
+    st.subheader("Continuous trading forecast test")
+    paths = sorted(reports, key=lambda path: reports[path]["last"], reverse=True)
+    selected = st.selectbox("Continuous forecast test dates", paths,
+                            format_func=lambda path: f"{reports[path]['first']} to {reports[path]['last']}")
+    run = reports[selected]
+    base, candidate = (run["summary"][name] for name in (RECENT, CALIBRATED))
+    original, learned, tail = st.columns(3)
+    original.metric("Recent-trade policy", money(base["profit_eur"]))
+    learned.metric("Calibrated policy", money(candidate["profit_eur"]), money(candidate["gain_eur"]))
+    tail_change = candidate["worst_10pct_eur"] - base["worst_10pct_eur"]
+    tail.metric("Calibrated worst 10% of days", money(candidate["worst_10pct_eur"]), money(tail_change))
+    baseline_score, modeled_score = (run["scores"][name] for name in (RECENT, CALIBRATED))
+    st.caption(f"Average price error was €{baseline_score['median_mae_eur_mwh']:.2f}/MWh with recent trades "
+               f"and €{modeled_score['median_mae_eur_mwh']:.2f}/MWh with calibration. Both policies began with the same "
+               f"day-ahead position and used the same tape, fees, and limits on order size.")
+    plot = pd.read_csv(selected.with_name("daily.csv")).pivot(index="date", columns="strategy", values="net_eur")
+    difference = (plot[CALIBRATED] - plot[RECENT]).cumsum().rename("gain_eur").reset_index()
+    chart(px.line(difference, x="date", y="gain_eur", markers=True), y="Cumulative change in profit (€)", height=270)
+
+
 def five_market_hindsight() -> None:
     paths = sorted((ROOT / "runs").glob("*/five_market_benchmark.json"))
     if not paths:
@@ -1137,6 +1162,7 @@ def main() -> None:
         day_ahead_study()
     with gap_tab:
         profit_gap()
+        continuous_forecast_study()
 
 
 if __name__ == "__main__":
