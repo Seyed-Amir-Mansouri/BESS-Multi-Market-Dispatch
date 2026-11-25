@@ -19,6 +19,7 @@ from .omie import atomic_write
 
 ARCHIVES = {"Curvas_Ofertas_aFRR": "afrr_curves_{day}.xls", "liquicierresrs": "afrr_closing_{day}.xml"}
 DIRECTIONS = {"Subir": "up", "Bajar": "down"}
+QUOTE_FIELDS = ("reserve_up_quote_eur_mw", "reserve_down_quote_eur_mw")
 
 
 def delivery_periods(day):
@@ -194,12 +195,21 @@ def run(args):
         raise ValueError("The system indicator archive needs unique offset-aware delivery timestamps")
     bids = None
     if args.offers:
-        offers, forecasts = pd.read_csv(args.offers), pd.read_csv(args.forecast)
-        for frame in (offers, forecasts):
-            frame["delivery_utc"] = report_times(frame["delivery_utc"])
-        quotes = ["delivery_utc", "afrr_reserve_up_price_q50", "afrr_reserve_down_price_q50"]
-        bids = offers.loc[offers["duration_minutes"].eq(args.minutes)].merge(forecasts[quotes], on="delivery_utc", how="left",
-                                                                           validate="one_to_one").set_index("delivery_utc")
+        offers = pd.read_csv(args.offers)
+        offers = offers.loc[offers["duration_minutes"].eq(args.minutes)].copy()
+        offers["delivery_utc"] = report_times(offers["delivery_utc"])
+        quotes = ["afrr_reserve_up_price_q50", "afrr_reserve_down_price_q50"]
+        if all(field in offers for field in QUOTE_FIELDS):
+            offers = offers.rename(columns=dict(zip(QUOTE_FIELDS, quotes, strict=True)))
+        elif args.forecast:
+            forecasts = pd.read_csv(args.forecast, usecols=["delivery_utc", *quotes])
+            forecasts["delivery_utc"] = report_times(forecasts["delivery_utc"])
+            offers = offers.merge(forecasts, on="delivery_utc", how="left", validate="one_to_one")
+        else:
+            raise ValueError("Supply explicit reserve quotes with the offers or a historical price forecast")
+        bids = offers.set_index("delivery_utc")
+        if not bids.index.is_unique or bids.index.hasnans:
+            raise ValueError("Reserve offers need unique, offset-aware delivery timestamps")
     prices = verify_curves(curves, market, bids, round_awards=args.round_awards)
     report = {"curve_days": int(curves["date"].nunique()), "directional_intervals": len(prices),
               "matching_clears": int(prices["matched"].sum())}
@@ -255,8 +265,8 @@ def main():
             parser.error("Provide an ordered date range")
         download(args.start, args.end, args.output)
     else:
-        if bool(args.offers) != bool(args.forecast):
-            parser.error("Provide both the historical offer volume and price forecast files")
+        if args.forecast and args.offers is None:
+            parser.error("A price forecast needs a historical offer volume file")
         if args.round_awards and args.offers is None:
             parser.error("Award rounding needs a simulated offer")
         run(args)

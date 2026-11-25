@@ -9,18 +9,19 @@ import pandas as pd
 import pyomo.environ as pyo
 
 from .activation_risk import REPEAT_FIELDS, REPEAT_HISTORY, protect_repeated_calls, read_activation_history, repeat_call_fractions
+from .afrr_public import QUOTE_FIELDS
 from .auction_history import confirmed_issues, gate_times, report_times
 from .auction_stack import STACK_LABELS
 from .balancing import CAPACITY_GATE, CAPACITY_QUANTILE_FIELDS, expected_capacity_payment
 from .dispatch import DELIVERY_SOC_COLUMNS, Battery, battery_for_delivery, load_solution, make_solver
 from .market import MADRID, Market, afrr_capacity_times
 from .omie import atomic_write
+from .reserve_acceptance import BID_QUANTILES, CURVE_DELAY_DAYS, CURVE_LOOKBACK_DAYS, capacity_offers, read_capacity_books
 from .reserve_commitment import ReserveCommitment, charge_change
 
 QUARTER_HOURS = 0.25
 RESERVE_DURATIONS = (15, 30, 60)
 PRICE_FIELDS = ("afrr_reserve_up_price_q50", "afrr_reserve_down_price_q50")
-QUOTE_FIELDS = ("reserve_up_quote_eur_mw", "reserve_down_quote_eur_mw")
 
 
 def stress_margins(schedule, up, down, battery, periods, terminal_margin):
@@ -43,8 +44,24 @@ def stress_margins(schedule, up, down, battery, periods, terminal_margin):
     return float(physical), float(terminal)
 
 
+def bid_menu_cash(model, limits, menu):
+    choices = {(t, side): [bid for bid in menu[t, side] if bid.mw <= limits[t, side]]
+               for t in model.period for side in range(2)}
+    model.offers = pyo.Block(choices.keys())
+    payment = 0.
+    for (t, side), bids in choices.items():
+        block = model.offers[t, side]
+        quantity = model.up[t] if side == 0 else model.down[t]
+        block.selected = pyo.Var(range(len(bids)), domain=pyo.Binary)
+        if len(bids) > 1:
+            block.one_offer = pyo.Constraint(expr=sum(block.selected.values()) <= 1)
+        block.quantity = pyo.Constraint(expr=quantity == sum(bid.mw * block.selected[i] for i, bid in enumerate(bids)))
+        payment += sum(bid.expected_capacity_eur * block.selected[i] for i, bid in enumerate(bids))
+    return payment
+
+
 def reserve_plan(schedule, price, battery, periods, terminal_margin, solver, *, allow_mode_switch=False, qualified_mw=None,
-                 recovery_periods=0, repeat_fractions=None):
+                 recovery_periods=0, repeat_fractions=None, offer_menu=None):
     """Maximize forecast-weighted MW subject to activation and recovery limits."""
     schedule = np.asarray(schedule, dtype=float)
     price = np.asarray(price, dtype=float)
@@ -69,8 +86,9 @@ def reserve_plan(schedule, price, battery, periods, terminal_margin, solver, *, 
     if not allow_mode_switch:
         up_cap = np.where(power < -1e-8, np.minimum(up_cap, -power), up_cap)
         down_cap = np.where(power > 1e-8, np.minimum(down_cap, power), down_cap)
-    up_cap = np.where(price[:, 0] > 0, np.floor(up_cap + 1e-7), 0)
-    down_cap = np.where(price[:, 1] > 0, np.floor(down_cap + 1e-7), 0)
+    up_cap, down_cap = np.floor(up_cap + 1e-7), np.floor(down_cap + 1e-7)
+    if offer_menu is None:
+        up_cap, down_cap = np.where(price[:, 0] > 0, up_cap, 0), np.where(price[:, 1] > 0, down_cap, 0)
     if recovery_periods:
         up_cap[-recovery_periods:] = 0
         down_cap[-recovery_periods:] = 0
@@ -125,8 +143,9 @@ def reserve_plan(schedule, price, battery, periods, terminal_margin, solver, *, 
     recovery_start = len(schedule) - recovery_periods if recovery_periods else 0
     if repeat_fractions is not None:
         protect_repeated_calls(model, soc, model.up, model.down, repeat_fractions, battery, terminal_margin, recovery_start)
-    model.objective = pyo.Objective(expr=sum(price[t, 0] * model.up[t] + price[t, 1] * model.down[t]
-                                             for t in model.period), sense=pyo.maximize)
+    payment = (sum(price[t, 0] * model.up[t] + price[t, 1] * model.down[t] for t in model.period)
+               if offer_menu is None else bid_menu_cash(model, np.column_stack((up_cap, down_cap)), offer_menu))
+    model.objective = pyo.Objective(expr=payment, sense=pyo.maximize)
     load_solution(model, solver)
     up, down = (np.rint([pyo.value(var[t]) for t in model.period]).astype(int) for var in (model.up, model.down))
     margins = stress_margins(schedule, up, down, battery, periods, terminal_margin)
@@ -147,6 +166,8 @@ def run(args):
     at_capacity_gate = forecast["price_feature_cutoff"] == CAPACITY_GATE
     if at_capacity_gate and any(forecast[key] != metadata[key] for key in ("train_end", "calibration_end")):
         raise ValueError("The reserve gate forecast must use the same training and calibration dates")
+    if args.curve_history and not at_capacity_gate:
+        raise ValueError("Historical auction books need the capacity gate price quantiles")
     asset = Battery(**metadata["battery"])
     qualified = (asset.export_mw if args.max_up_mw is None else args.max_up_mw,
                  asset.import_mw if args.max_down_mw is None else args.max_down_mw)
@@ -167,7 +188,9 @@ def run(args):
     dispatch = dispatch.merge(values, on="delivery_utc", validate="one_to_one", how="left").sort_values("delivery_utc")
     solver = make_solver(args.solver)
     history = read_activation_history(args.activation_history) if args.activation_history else None
+    books = read_capacity_books(args.curve_history, args.curve_indicators) if args.curve_history else None
     entries, capacity, skipped = [], [], []
+    book_audit = []
     for day, rows in dispatch.groupby("date", sort=True):
         battery = battery_for_delivery(asset, rows)
         if (not rows["duration_minutes"].eq(15).all()
@@ -191,6 +214,7 @@ def run(args):
             continue
         last_issue = pd.concat([rows["da_available_at"], ida_published.loc[ida_submitted]]).max()
         evidence = rows[["date", "delivery_utc", "scheduled_mwh", *(c for c in DELIVERY_SOC_COLUMNS if c in rows)]]
+        menu = None
         if at_capacity_gate:
             quantiles = np.stack([rows[list(fields)].to_numpy() for fields in CAPACITY_QUANTILE_FIELDS], axis=1)
             if not np.isfinite(quantiles).all() or (np.diff(quantiles, axis=2) < 0).any():
@@ -205,12 +229,32 @@ def run(args):
                 skipped.append({"date": day.date().isoformat(), "reason": "Insufficient prior activation history"})
                 continue
             evidence = evidence.assign(**dict(zip(REPEAT_FIELDS, duty.T, strict=True)))
+        if books is not None:
+            inputs = capacity_offers(books, pd.DatetimeIndex(rows["delivery_utc"]), quantiles, qualified)
+            if inputs is None:
+                skipped.append({"date": day.date().isoformat(), "reason": "Insufficient earlier auction books"})
+                continue
+            menu, used = inputs
+            book_audit.append({"date": day.date().isoformat(), **used})
         for minutes in RESERVE_DURATIONS:
             up, down, (physical, terminal) = reserve_plan(schedule, price, battery, minutes // 15,
                                                           args.terminal_margin, solver, allow_mode_switch=args.allow_mode_switch,
                                                           qualified_mw=qualified, recovery_periods=args.recovery_quarters,
-                                                          repeat_fractions=duty)
-            entries.append(evidence.assign(duration_minutes=minutes, reserve_up_mw=up, reserve_down_mw=down))
+                                                          repeat_fractions=duty, offer_menu=menu)
+            bids = evidence.assign(duration_minutes=minutes, reserve_up_mw=up, reserve_down_mw=down)
+            if menu is not None:
+                selected_quotes = quotes.copy()
+                expected_awards, expected_cash = np.zeros_like(quotes), np.zeros_like(quotes)
+                for t, side in np.argwhere(np.column_stack((up, down)) > 0):
+                    size = up[t] if side == 0 else down[t]
+                    selected = next(bid for bid in menu[t, side] if bid.mw == size)
+                    selected_quotes[t, side] = selected.quote_eur_mw
+                    expected_awards[t, side] = selected.expected_award_mw
+                    expected_cash[t, side] = selected.expected_capacity_eur
+                bids = bids.assign(**dict(zip(QUOTE_FIELDS, selected_quotes.T, strict=True)),
+                                   expected_reserve_up_mw=expected_awards[:, 0], expected_reserve_down_mw=expected_awards[:, 1],
+                                   expected_capacity_eur=expected_cash.sum(axis=1))
+            entries.append(bids)
             capacity.append({"date": day.date().isoformat(), "duration_minutes": minutes, "min_soc_margin_mwh": physical,
                              "min_terminal_margin_mwh": terminal, "decision_cutoff_utc": pd.Timestamp(cutoff).tz_convert("UTC"),
                              "last_position_issue_utc": last_issue})
@@ -233,6 +277,10 @@ def run(args):
     if at_capacity_gate:
         report["capacity_gate_forecast"] = forecast["capacity_gate_features"]
         report["capacity_payment_model"] = "Expected marginal-price receipts above the median quote"
+    if books is not None:
+        report["capacity_payment_model"] = "Expected marginal payment from earlier auction book scenarios"
+        report["capacity_book_scenarios"] = {"lookback_days": CURVE_LOOKBACK_DAYS, "minimum_lag_days": CURVE_DELAY_DAYS,
+                                              "bid_quantiles": BID_QUANTILES, "history_used": book_audit}
     for name, result in (("reserve_intervals.csv", data), ("reserve_daily.csv", pd.DataFrame(capacity))):
         atomic_write(args.output / name, result.to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "reserve_screen.json", json.dumps(report, indent=2).encode("utf-8"))
@@ -250,6 +298,8 @@ def main():
     parser.add_argument("--max-down-mw", type=float, help="Site's qualified downward capacity")
     parser.add_argument("--recovery-quarters", type=int, default=0, help="Leave these final periods free of reserve awards")
     parser.add_argument("--activation-history", type=Path, help="Guard against repeated calls using prior public system activations")
+    parser.add_argument("--curve-history", type=Path, nargs="+", help="Use earlier public auction books to choose price and MW")
+    parser.add_argument("--curve-indicators", type=Path, default=Path("data/balancing.csv"))
     parser.add_argument("--solver", default="auto", choices=("auto", "highs", "gurobi"))
     args = parser.parse_args()
     limits = [args.terminal_margin, *(mw for mw in (args.max_up_mw, args.max_down_mw) if mw is not None)]
