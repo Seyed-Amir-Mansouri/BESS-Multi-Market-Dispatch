@@ -22,7 +22,7 @@ from .five_market_benchmark import FixedReserve, available_batches, check_contin
 from .ida1 import BASELINE, AuctionAssumptions, dispatch_after_fills
 from .market import afrr_backup_deadline, afrr_capacity_times, continuous_gate
 from .omie import atomic_write
-from .reserve import QUARTER_HOURS, stress_margins
+from .reserve import QUARTER_HOURS, QUOTE_FIELDS, stress_margins
 from .reserve_activation import ActivationObserver, provider_profiles, replay_profile, system_profiles
 from .reserve_commitment import ReserveCommitment
 from .rolling_continuous import (CALIBRATED, RECENT, archive_days, forecast_recovery_prices, read_tape, recovery_history,
@@ -96,6 +96,9 @@ def capacity_comparison(offers, daily, prices):
 
 def replayed_awards(auction, booked):
     fields = ["matched", "offer_mw", "simulated_award_mw", "simulated_capacity_eur"]
+    verify_quotes = all(field in booked for field in QUOTE_FIELDS)
+    if verify_quotes:
+        fields.append("quote_eur_mw")
     rows = auction.loc[auction["delivery_utc"].isin(booked["delivery_utc"])]
     aligned = rows.pivot(index="delivery_utc", columns="direction", values=fields).reindex(booked["delivery_utc"])
     columns = pd.MultiIndex.from_product([fields, ["up", "down"]])
@@ -105,6 +108,11 @@ def replayed_awards(auction, booked):
     known = np.isfinite(seen_offers)
     if not np.allclose(seen_offers[known], volumes[known], atol=1e-7, rtol=0):
         raise ValueError("The replayed capacity bids must match the prepared reserve offers")
+    if verify_quotes:
+        recorded = aligned["quote_eur_mw"].to_numpy(dtype=float)
+        expected = booked[list(QUOTE_FIELDS)].map(lambda price: round(price, 2)).to_numpy(dtype=float)
+        if not np.allclose(recorded[known], expected[known], atol=1e-7, rtol=0):
+            raise ValueError("The replayed capacity prices must match the prepared reserve quotes")
     filled = aligned["simulated_award_mw"].to_numpy(dtype=float)
     cash = aligned["simulated_capacity_eur"].to_numpy(dtype=float)
     verified = aligned["matched"].eq(True).to_numpy() & known & np.isfinite(filled) & np.isfinite(cash)
@@ -560,6 +568,9 @@ def run_replay(args, book):
               "activation_cases": int(data["activation_cases"].sum())}
     if "repeat_call_guard" in screen:
         report["repeat_call_guard"] = screen["repeat_call_guard"]
+    if "capacity_gate_forecast" in screen:
+        report["capacity_gate_forecast"] = screen["capacity_gate_forecast"]
+        report["capacity_payment_model"] = screen["capacity_payment_model"]
     if combined:
         report["continuous_replay"] = {**config, "replayed_days": len(data), "missing_trade_dates": missing_tape,
                                        "prior_session_tape": config.get("prior_session_tape", True),

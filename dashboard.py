@@ -515,15 +515,22 @@ def reserve_planning_study() -> None:
                for path in (ROOT / "runs").glob("*/reserve_planning.json")}
     if not reports:
         return
-    st.subheader("Planning aFRR capacity before day-ahead")
+    st.subheader("aFRR reserve planning and pricing tests")
     def period(path):
         result = reports[path]
-        guard = "repeated-call limits" if "repeat_call_guard" in result["reserve_model"] else "single-call limits"
-        return f"{result['first']} to {result['last']} · {guard}"
+        if "capacity_gate_forecast" in result:
+            test = "updated reserve prices"
+        else:
+            test = "repeated-call limits" if "repeat_call_guard" in result["reserve_model"] else "single-call limits"
+        return f"{result['first']} to {result['last']} · {test}"
 
     selected = st.selectbox("Reserve planning test dates", sorted(reports, key=period), format_func=period)
     report = reports[selected]
-    st.caption(f"{report['paired_days']} days had matching activation data. Early reserve planning missed some "
+    pricing = report.get("capacity_gate_forecast")
+    if pricing:
+        st.caption(f"The reserve forecast used confirmed day-ahead prices on {pricing['known_day_ahead_prices']:,} quarters "
+                   f"and first intraday auction prices on {pricing['known_ida1_spreads']:,} quarters before bidding.")
+    st.caption(f"{report['paired_days']} days had matching activation data. The tested strategy missed some "
                f"requested delivery in {report['candidate_incomplete_cases']} of {2 * report['paired_days']} tested cases.")
     if report["net_change_eur"] is None:
         st.warning("Profit comparison unavailable. The two strategies did not both deliver under both activation orders on a common date.")
@@ -531,7 +538,7 @@ def reserve_planning_study() -> None:
     change, capacity, downside = st.columns(3)
     change.metric("Change in profit after modeled costs", money(report["net_change_eur"][0]))
     capacity.metric("Change in capacity payments", money(report["capacity_change_eur"][0]))
-    downside.metric("Lowest daily profit with early planning", money(report["worst_day_eur"]["rolling_profit_eur_candidate"]))
+    downside.metric("Lowest daily profit with the tested strategy", money(report["worst_day_eur"]["rolling_profit_eur_candidate"]))
     dates = ", ".join(report["matched_days"])
     st.caption(f"Profit shown for the dates when both strategies delivered under both activation orders ({dates}). "
                f"The original strategy's lowest daily profit was "

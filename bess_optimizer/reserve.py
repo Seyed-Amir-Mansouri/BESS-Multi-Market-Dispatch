@@ -11,6 +11,7 @@ import pyomo.environ as pyo
 from .activation_risk import REPEAT_FIELDS, REPEAT_HISTORY, protect_repeated_calls, read_activation_history, repeat_call_fractions
 from .auction_history import confirmed_issues, gate_times, report_times
 from .auction_stack import STACK_LABELS
+from .balancing import CAPACITY_GATE, CAPACITY_QUANTILE_FIELDS, expected_capacity_payment
 from .dispatch import DELIVERY_SOC_COLUMNS, Battery, battery_for_delivery, load_solution, make_solver
 from .market import MADRID, Market, afrr_capacity_times
 from .omie import atomic_write
@@ -19,6 +20,7 @@ from .reserve_commitment import ReserveCommitment, charge_change
 QUARTER_HOURS = 0.25
 RESERVE_DURATIONS = (15, 30, 60)
 PRICE_FIELDS = ("afrr_reserve_up_price_q50", "afrr_reserve_down_price_q50")
+QUOTE_FIELDS = ("reserve_up_quote_eur_mw", "reserve_down_quote_eur_mw")
 
 
 def stress_margins(schedule, up, down, battery, periods, terminal_margin):
@@ -142,6 +144,9 @@ def run(args):
     forecast = json.loads((args.forecast / "screen.json").read_text(encoding="utf-8"))
     if not forecast["train_end"] < forecast["calibration_end"] < metadata["test_start"]:
         raise ValueError("The reserve replay must start after the forecast's training and calibration periods")
+    at_capacity_gate = forecast["price_feature_cutoff"] == CAPACITY_GATE
+    if at_capacity_gate and any(forecast[key] != metadata[key] for key in ("train_end", "calibration_end")):
+        raise ValueError("The reserve gate forecast must use the same training and calibration dates")
     asset = Battery(**metadata["battery"])
     qualified = (asset.export_mw if args.max_up_mw is None else args.max_up_mw,
                  asset.import_mw if args.max_down_mw is None else args.max_down_mw)
@@ -155,7 +160,8 @@ def run(args):
     in_window = dispatch["date"].between(forecast["test_start"], forecast["test_end"])
     dispatch = dispatch.loc[dispatch["strategy"].eq(STACK_LABELS[0]) & in_window].copy()
     dispatch["delivery_utc"] = report_times(dispatch["delivery_utc"])
-    values = pd.read_csv(args.forecast / "intervals.csv", usecols=["delivery_utc", *PRICE_FIELDS])
+    columns = [name for side in CAPACITY_QUANTILE_FIELDS for name in side] if at_capacity_gate else list(PRICE_FIELDS)
+    values = pd.read_csv(args.forecast / "intervals.csv", usecols=["delivery_utc", *columns])
     values["delivery_utc"] = report_times(values["delivery_utc"])
     dispatch = dispatch.join(da[["da_available_at"]], on="delivery_utc", validate="one_to_one")
     dispatch = dispatch.merge(values, on="delivery_utc", validate="one_to_one", how="left").sort_values("delivery_utc")
@@ -185,6 +191,13 @@ def run(args):
             continue
         last_issue = pd.concat([rows["da_available_at"], ida_published.loc[ida_submitted]]).max()
         evidence = rows[["date", "delivery_utc", "scheduled_mwh", *(c for c in DELIVERY_SOC_COLUMNS if c in rows)]]
+        if at_capacity_gate:
+            quantiles = np.stack([rows[list(fields)].to_numpy() for fields in CAPACITY_QUANTILE_FIELDS], axis=1)
+            if not np.isfinite(quantiles).all() or (np.diff(quantiles, axis=2) < 0).any():
+                raise ValueError("Reserve gate price quantiles must be finite and ordered")
+            quotes = price
+            price = expected_capacity_payment(quantiles)
+            evidence = evidence.assign(**dict(zip(QUOTE_FIELDS, quotes.T, strict=True)))
         duty = None
         if history is not None:
             duty = repeat_call_fractions(history, pd.DatetimeIndex(rows["delivery_utc"]))
@@ -217,6 +230,9 @@ def run(args):
               "train_end": forecast["train_end"], "calibration_end": forecast["calibration_end"]}
     if history is not None:
         report["repeat_call_guard"] = REPEAT_HISTORY
+    if at_capacity_gate:
+        report["capacity_gate_forecast"] = forecast["capacity_gate_features"]
+        report["capacity_payment_model"] = "Expected marginal-price receipts above the median quote"
     for name, result in (("reserve_intervals.csv", data), ("reserve_daily.csv", pd.DataFrame(capacity))):
         atomic_write(args.output / name, result.to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "reserve_screen.json", json.dumps(report, indent=2).encode("utf-8"))

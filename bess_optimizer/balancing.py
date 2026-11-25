@@ -10,11 +10,12 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from .auction_history import confirmed_issues, gate_times, report_times
 from .auction_stack import STACK_LABELS
 from .dispatch import Battery
 from .forecast import QUANTILES, feature_frame, fit_forecast
 from .fundamentals import esios_series, monthly_ranges
-from .market import Market
+from .market import Market, afrr_capacity_times
 from .omie import atomic_write
 
 SERIES = {
@@ -25,6 +26,43 @@ SERIES = {
     "mfrr_scheduled_up_price": 10398, "mfrr_scheduled_down_price": 10399,
     "mfrr_scheduled_up_mwh": 675, "mfrr_scheduled_down_mwh": 674,
 }
+CAPACITY_PRICES = ("afrr_reserve_up_price", "afrr_reserve_down_price")
+CAPACITY_GATE = "aFRR capacity"
+RECENT_CAPACITY_LAGS = (3, 7)
+CAPACITY_QUANTILE_FIELDS = tuple(tuple(f"{name}_q{round(level * 100):02d}" for level in QUANTILES)
+                                 for name in CAPACITY_PRICES)
+
+
+def capacity_features(frame, auctions):
+    decision_times = {day: afrr_capacity_times(day.date())[0] for day in frame["date"].unique()}
+    gate = pd.to_datetime(frame["date"].map(decision_times), utc=True)
+    fields = {}
+    for market, field in ((Market.DAY_AHEAD, "da_known_price"), (Market.IDA1, "ida1_known_price")):
+        prices = auctions.loc[auctions["market"].eq(market)].copy()
+        prices["delivery_utc"] = report_times(prices["delivery_utc"])
+        snapshot = prices.set_index("delivery_utc").reindex(frame["delivery_utc"]).reset_index(drop=True)
+        issue = confirmed_issues(snapshot["volume_report_issued_at"], gate_times(frame["date"], market))
+        fields[field] = snapshot["price_eur_mwh"].where(snapshot["status"].eq("cleared") & issue.lt(gate))
+    return frame.assign(da_known_price=fields["da_known_price"],
+                        ida1_known_spread=fields["ida1_known_price"] - fields["da_known_price"])
+
+
+def reserve_price_lags(frame, target):
+    history = frame.groupby(["date", "quarter"])[target].mean()
+    features = {}
+    for days in RECENT_CAPACITY_LAGS:
+        keys = pd.MultiIndex.from_arrays([frame["date"] - pd.Timedelta(days=days), frame["quarter"]])
+        features[f"reserve_price_{days}d"] = history.reindex(keys).to_numpy()
+    return features
+
+
+def expected_capacity_payment(quantiles):
+    """Approximate payment per offered MW for a median quote and full price-taking fills."""
+    median = int(np.flatnonzero(QUANTILES == .5)[0])
+    tail = np.maximum(quantiles[..., median:], 0.)
+    levels = QUANTILES[median:]
+    return ((tail[..., 1:] + tail[..., :-1]) @ (np.diff(levels) / 2)
+            + tail[..., -1] * (1 - levels[-1]))
 
 
 def download(start, end, root, output):
@@ -55,22 +93,34 @@ def forecast(args):
     first, last = args.start or source["test_start"], args.end or source["test_end"]
     if not source["test_start"] <= first <= last <= source["test_end"]:
         raise ValueError("The balancing forecast window must be inside the energy replay")
+    if not source["train_end"] < source["calibration_end"] < first:
+        raise ValueError("Training and calibration must end before the balancing forecast window")
     battery = Battery(**source["battery"])
     market = pd.read_csv(args.data, parse_dates=["delivery_utc"]).set_index("delivery_utc").sort_index()
     market.index = pd.to_datetime(market.index, utc=True)
-    features = feature_frame(pd.read_csv(args.auctions), pd.read_csv(args.esios), pd.read_csv(args.gas), as_of=Market.DAY_AHEAD)
+    auctions = pd.read_csv(args.auctions)
+    features = feature_frame(auctions, pd.read_csv(args.esios), pd.read_csv(args.gas), as_of=Market.DAY_AHEAD)
     frame = features.join(market, on="delivery_utc", validate="one_to_one")
+    if args.capacity_gate:
+        frame = capacity_features(frame, auctions)
     test = frame.loc[frame["date"].between(first, last)].reset_index(drop=True)
     if test.empty:
         raise ValueError("No matching forecast dates")
     output = test[["date", "delivery_utc"]].copy()
     scores = {}
-    for name in SERIES:
-        training = frame.loc[frame["date"].le(source["train_end"])].assign(price_eur_mwh=lambda x: x[name])
-        calibration = frame.loc[frame["date"].gt(source["train_end"])
-                                & frame["date"].le(source["calibration_end"])].assign(price_eur_mwh=lambda x: x[name])
-        fit = fit_forecast(training, calibration, use_gas=False, rolling=False, min_complete_days=0)
-        estimate = fit.predict(test, calibration)
+    series = {name: SERIES[name] for name in CAPACITY_PRICES} if args.capacity_gate else SERIES
+    for name in series:
+        history = frame
+        extra = ()
+        if args.capacity_gate:
+            lags = reserve_price_lags(history, name)
+            history = history.assign(**lags)
+            extra = ("da_known_price", "ida1_known_spread", *lags)
+        training = history.loc[history["date"].le(source["train_end"])].assign(price_eur_mwh=lambda x: x[name])
+        calibration = history.loc[history["date"].gt(source["train_end"])
+                                  & history["date"].le(source["calibration_end"])].assign(price_eur_mwh=lambda x: x[name])
+        fit = fit_forecast(training, calibration, use_gas=False, rolling=False, extra_features=extra, min_complete_days=0)
+        estimate = fit.predict(history.loc[history["date"].between(first, last)], calibration)
         actual = test[name].to_numpy()
         error = actual[:, None] - estimate
         known = np.isfinite(actual)
@@ -85,7 +135,9 @@ def forecast(args):
         }
         print(f"Calibrated {name} with {known.sum()} observed test intervals", flush=True)
         output[name] = actual
-        for label, q in (("q10", 2), ("q50", 4), ("q90", 6)):
+        quantiles = enumerate(QUANTILES) if args.capacity_gate else ((2, .1), (4, .5), (6, .9))
+        for q, level in quantiles:
+            label = f"q{round(level * 100):02d}"
             output[f"{name}_{label}"] = estimate[:, q]
     dispatch = pd.read_csv(args.baseline / "dispatch.csv")
     dispatch = dispatch.loc[dispatch["strategy"].eq(STACK_LABELS[-1])].copy()
@@ -98,11 +150,15 @@ def forecast(args):
     output = output.merge(headroom, on="delivery_utc", validate="one_to_one")
     if len(output) != len(test):
         raise ValueError("Balancing and battery delivery periods differ")
-    details = {"test_start": first, "test_end": last, "series": SERIES,
+    details = {"test_start": first, "test_end": last, "series": series,
                "train_end": source["train_end"], "calibration_end": source["calibration_end"],
-               "price_feature_cutoff": Market.DAY_AHEAD.value,
+               "price_feature_cutoff": CAPACITY_GATE if args.capacity_gate else Market.DAY_AHEAD.value,
                "forecast_scores": scores, "capacity_duration_minutes": 15,
                "reserve_up_mw_median": float(np.median(up)), "reserve_down_mw_median": float(np.median(down))}
+    if args.capacity_gate:
+        details["capacity_gate_features"] = {"known_day_ahead_prices": int(test["da_known_price"].count()),
+                                             "known_ida1_spreads": int(test["ida1_known_spread"].count()),
+                                             "reserve_price_lag_days": RECENT_CAPACITY_LAGS}
     atomic_write(args.output / "intervals.csv", output.to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "screen.json", json.dumps(details, indent=2).encode("utf-8"))
     print(pd.DataFrame(scores).T.round(3).to_string())
@@ -125,6 +181,7 @@ def main():
         screen.add_argument(f"--{name}", type=Path, default=Path(path))
     screen.add_argument("--start", type=lambda text: date.fromisoformat(text).isoformat())
     screen.add_argument("--end", type=lambda text: date.fromisoformat(text).isoformat())
+    screen.add_argument("--capacity-gate", action="store_true", help="Refresh capacity prices using observations before the reserve gate")
     args = parser.parse_args()
     if args.command == "download":
         if args.start > args.end:

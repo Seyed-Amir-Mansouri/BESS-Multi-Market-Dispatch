@@ -4,8 +4,10 @@ from itertools import product
 import numpy as np
 import pandas as pd
 
-from bess_optimizer.dispatch import Battery, TradingCosts, make_solver
 from bess_optimizer.activation_risk import REPEAT_FIELDS, repeat_call_fractions
+from bess_optimizer.balancing import capacity_features, expected_capacity_payment
+from bess_optimizer.dispatch import Battery, TradingCosts, make_solver
+from bess_optimizer.forecast import QUANTILES
 from bess_optimizer.ida1 import AuctionAssumptions, make_bids, scheduled_dispatch
 from bess_optimizer.reserve import reserve_plan, stress_margins
 from bess_optimizer.reserve_commitment import ReserveCommitment
@@ -50,6 +52,26 @@ class ReservePlanTest(unittest.TestCase):
         fractions = repeat_call_fractions(history, periods)
         np.testing.assert_allclose(fractions, np.tile([.25, .125], (100, 1)))
         self.assertIsNone(repeat_call_fractions(history.loc[history["quarter"].ne(3)], periods))
+
+    def test_capacity_forecast_uses_auction_results_released_before_the_date_specific_gate(self):
+        dates = pd.to_datetime(["2026-08-06", "2026-08-06", "2026-08-06", "2026-11-06"])
+        stamps = pd.to_datetime(["2026-08-06T00:00Z", "2026-08-06T00:15Z", "2026-08-06T00:30Z", "2026-11-06T00:00Z"])
+        frame = pd.DataFrame({"date": dates, "delivery_utc": stamps})
+        da = frame.assign(market="DA", status="cleared", price_eur_mwh=60.,
+                          volume_report_issued_at=["2026-08-05T13:00+02:00"] * 3 + ["2026-11-05T13:00+01:00"])
+        ida = frame.assign(market="IDA1", status="cleared", price_eur_mwh=73., volume_report_issued_at=[
+            "2026-08-05T15:45+02:00", "2026-08-05T16:00+02:00", "2026-08-05T15:45", "2026-11-05T16:15+01:00",
+        ])
+        features = capacity_features(frame, pd.concat([da, ida], ignore_index=True))
+        np.testing.assert_allclose(features["da_known_price"], 60.)
+        np.testing.assert_allclose(features["ida1_known_spread"], [13., np.nan, np.nan, 13.])
+        da.at[0, "status"] = "cancelled"
+        cancelled = capacity_features(frame, pd.concat([da, ida], ignore_index=True))
+        self.assertTrue(np.isnan(cancelled["ida1_known_spread"].iat[0]))
+
+    def test_capacity_payment_weights_marginal_prices_above_the_quote(self):
+        quantiles = np.vstack((np.full(len(QUANTILES), 20.), 20. + 40. * QUANTILES))
+        np.testing.assert_allclose(expected_capacity_payment(quantiles), [10., 24.998])
 
     def test_charge_shift_can_hit_a_limit_after_activation(self):
         battery = Battery(usable_mwh=2, initial_soc_mwh=1, charge_efficiency=1, discharge_efficiency=1)
