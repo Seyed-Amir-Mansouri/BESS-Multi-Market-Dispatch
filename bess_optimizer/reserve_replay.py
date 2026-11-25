@@ -709,7 +709,7 @@ def main():
     parser.add_argument("--roll-energy-offers", action="store_true", help="Test repricing aFRR energy at its final update window")
     parser.add_argument("--energy-price-hindsight", action="store_true", help="Solve hindsight for aFRR energy prices at fixed awards and trades")
     parser.add_argument("--joint-curves", type=Path, nargs="+", help="Public aFRR capacity curves used for the joint benchmark")
-    parser.add_argument("--joint-hindsight-seconds", type=int, help="Time limit per joint benchmark case")
+    parser.add_argument("--joint-hindsight-seconds", type=int, help="Time limit per joint benchmark solve")
     parser.add_argument("--joint-fractional-lots", action="store_true", help="Relax intraday trade lots in the joint benchmark")
     parser.add_argument("--soc-feedback", action="store_true", help="Compare trading with simulated charge observations at each decision")
     correction = parser.add_mutually_exclusive_group()
