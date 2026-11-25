@@ -7,7 +7,7 @@ import pandas as pd
 import pyomo.environ as pyo
 
 from .afrr_energy import EnergyPriceLimits
-from .afrr_public import merit_order
+from .afrr_public import merit_order, whole_capacity_award
 
 
 @dataclass(frozen=True)
@@ -78,10 +78,16 @@ def capacity_menus(timeline, curves, saved, causal_mw, qualified, recovery_start
                     or submitted > qualified[side]):
                 raise ValueError("The reserve curve or offer limits differ from the recorded replay")
             points = [(0, 0, 0.)]
+            rounded = "unrounded_award_mw" in row
+            recorded_raw = row["unrounded_award_mw"] if rounded else row["simulated_award_mw"]
+            if not np.isfinite(recorded_raw):
+                raise ValueError("The public curve replay needs the simulated award before rounding")
             for offered in range(1, int(qualified[side]) + 1):
-                award, price = merit_order(prices, volumes, target, quote=limit, offer_mw=offered)
+                raw_award, price = merit_order(prices, volumes, target, quote=limit, offer_mw=offered)
+                award = whole_capacity_award(raw_award) if rounded else raw_award
                 cash = price * award
-                if offered == submitted and (abs(award - row["simulated_award_mw"]) > 1e-7
+                if offered == submitted and (abs(raw_award - recorded_raw) > 1e-7
+                                             or abs(award - row["simulated_award_mw"]) > 1e-7
                                              or abs(cash - row["simulated_capacity_eur"]) > 1e-6):
                     raise ValueError("The public curve does not reproduce the original capacity award and cash")
                 if award > 0 and abs(award - round(award)) < 1e-7:

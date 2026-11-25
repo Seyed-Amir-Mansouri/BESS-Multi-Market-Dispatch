@@ -81,6 +81,7 @@ def run(args):
     if (any(reference[key] != candidate[key] for key in ("activation_minutes", "recovery_quarters"))
             or reference["activation_replay"]["profile_source"] != candidate["activation_replay"]["profile_source"]
             or reference["energy_offer_sensitivity"]["limits"] != candidate["energy_offer_sensitivity"]["limits"]
+            or reference["curve_award_replay"].get("award_rounding") != candidate["curve_award_replay"].get("award_rounding")
             or any(reference.get("continuous_replay", {}).get(key) != candidate.get("continuous_replay", {}).get(key)
                    for key in ("archive_sha256", "forecast_study_inputs_sha256"))):
         raise ValueError("Both reserve plans must use matching activation, offer limits and market data")
@@ -105,6 +106,8 @@ def run(args):
         report.update(capacity_gate_forecast=candidate["capacity_gate_forecast"],
                       capacity_payment_model=candidate["capacity_payment_model"],
                       first=report["reserve_model"]["forecast_start"], last=report["reserve_model"]["forecast_end"])
+    if candidate["curve_award_replay"].get("award_rounding"):
+        report["award_rounding"] = candidate["curve_award_replay"]["award_rounding"]
     atomic_write(args.output / "reserve_planning_cases.csv", paired.to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "reserve_planning.json", json.dumps(report, indent=2, allow_nan=False).encode("utf-8"))
     print(json.dumps(report, indent=2), flush=True)

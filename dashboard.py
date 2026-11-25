@@ -487,7 +487,9 @@ def joint_reserve_hindsight() -> None:
     def label(path):
         run, joint = reports[path]
         markets = "Auctions and continuous" if joint["continuous"] else "Auctions"
-        return f"{run['first']} to {run['last']} · {markets}"
+        pricing = " · updated reserve prices" if run.get("capacity_gate_forecast") else ""
+        rounding = " · rounded MW" if run.get("curve_award_replay", {}).get("award_rounding") else ""
+        return f"{run['first']} to {run['last']} · {markets}{pricing}{rounding}"
 
     paths = sorted(reports, key=lambda path: (reports[path][1]["continuous"], reports[path][0]["first"]), reverse=True)
     selected = st.selectbox("Joint hindsight dates", paths, format_func=label)
@@ -522,7 +524,8 @@ def reserve_planning_study() -> None:
             test = "updated reserve prices"
         else:
             test = "repeated-call limits" if "repeat_call_guard" in result["reserve_model"] else "single-call limits"
-        return f"{result['first']} to {result['last']} · {test}"
+        rounding = " · rounded MW" if result.get("award_rounding") else ""
+        return f"{result['first']} to {result['last']} · {test}{rounding}"
 
     selected = st.selectbox("Reserve planning test dates", sorted(reports, key=period), format_func=period)
     report = reports[selected]
@@ -530,8 +533,8 @@ def reserve_planning_study() -> None:
     if pricing:
         st.caption(f"The reserve forecast used confirmed day-ahead prices on {pricing['known_day_ahead_prices']:,} quarters "
                    f"and first intraday auction prices on {pricing['known_ida1_spreads']:,} quarters before bidding.")
-    st.caption(f"{report['paired_days']} days had matching activation data. The tested strategy missed some "
-               f"requested delivery in {report['candidate_incomplete_cases']} of {2 * report['paired_days']} tested cases.")
+    st.caption(f"{report['paired_days']} days had matching activation data. The tested strategy failed delivery or charge checks "
+               f"in {report['candidate_incomplete_cases']} of {2 * report['paired_days']} cases.")
     if report["net_change_eur"] is None:
         st.warning("Profit comparison unavailable. The two strategies did not both deliver under both activation orders on a common date.")
         return

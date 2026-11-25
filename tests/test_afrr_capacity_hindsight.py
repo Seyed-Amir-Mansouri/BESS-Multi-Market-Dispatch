@@ -7,6 +7,7 @@ import pyomo.environ as pyo
 
 from bess_optimizer.afrr_capacity_hindsight import JointReserve, capacity_menus, capacity_segments
 from bess_optimizer.afrr_energy import EnergyPriceLimits
+from bess_optimizer.afrr_public import verify_curves
 from bess_optimizer.dispatch import Battery, TradingCosts, make_solver
 from bess_optimizer.five_market_benchmark import build_benchmark, solve_benchmark, solve_benchmark_model
 
@@ -38,6 +39,23 @@ class JointCapacityHindsightTest(unittest.TestCase):
         saved.at[key, "simulated_capacity_eur"] = 2.
         with self.assertRaisesRegex(ValueError, "reproduce the original"):
             capacity_menus(timeline, curves, saved, causal, (3, 3), 1)
+
+    def test_public_menu_and_replay_use_the_same_rounded_award(self):
+        timeline = pd.date_range("2026-08-05", periods=2, freq="15min", tz="UTC")
+        key = timeline[0], "up"
+        book = pd.DataFrame({"delivery_utc": key[0], "direction": "up",
+                             "offer_eur_mw": [5., 10., 12.], "offered_mw": [5., 5., 20.], "indicator": ""})
+        market = pd.DataFrame({"afrr_reserve_up_mw": [8.], "afrr_reserve_up_price": [10.]}, index=timeline[:1])
+        bids = pd.DataFrame({"reserve_up_mw": [4.], "afrr_reserve_up_price_q50": [10.]}, index=timeline[:1])
+        replay = verify_curves(book, market, bids, round_awards=True).set_index(["delivery_utc", "direction"])
+        self.assertAlmostEqual(replay.at[key, "unrounded_award_mw"], 4 / 3)
+        self.assertEqual(replay.at[key, "simulated_award_mw"], 1)
+        self.assertEqual(replay.at[key, "simulated_capacity_eur"], 10.)
+        causal = np.array([[4., 0.], [0., 0.]])
+        menu = capacity_menus(timeline, {key: book}, replay, causal, (5, 0), 1)
+        seen = [(span.first_mw + x, span.first_award + span.award_step * x, span.first_cash + span.cash_step * x)
+                for span in menu[0, 0] for x in range(span.last_mw - span.first_mw + 1)]
+        self.assertEqual(seen, [(0, 0, 0.), (1, 1, 10.), (2, 1, 10.), (3, 1, 10.), (4, 1, 10.), (5, 2, 20.)])
 
     def test_joint_clearing_changes_day_ahead_to_leave_capacity_for_a_call(self):
         battery = Battery(4, 4, 2, 1, 1, 1)

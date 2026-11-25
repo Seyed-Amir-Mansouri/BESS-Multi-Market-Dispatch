@@ -13,7 +13,7 @@ import pandas as pd
 from .activation_risk import REPEAT_FIELDS
 from .afrr_capacity_hindsight import JointReserve, capacity_menus
 from .afrr_energy import EnergyPriceLimits, backup_offers, effective_price_profile, offer_updates, rolling_offer_profile
-from .afrr_public import read_curves
+from .afrr_public import read_curves, whole_capacity_award
 from .afrr_energy_hindsight import AFRR_CASH_TERMS, price_hindsight
 from .auction_stack import AUCTIONS, STACK_LABELS, fit_auction, replay_auction_day
 from .continuous_forecast_study import CALIBRATION_ARCHIVE, TRAIN_ARCHIVE, digest, reproduce_model
@@ -99,6 +99,9 @@ def replayed_awards(auction, booked):
     verify_quotes = all(field in booked for field in QUOTE_FIELDS)
     if verify_quotes:
         fields.append("quote_eur_mw")
+    rounded = "unrounded_award_mw" in auction
+    if rounded:
+        fields.extend(("unrounded_award_mw", "simulated_price_eur_mw"))
     rows = auction.loc[auction["delivery_utc"].isin(booked["delivery_utc"])]
     aligned = rows.pivot(index="delivery_utc", columns="direction", values=fields).reindex(booked["delivery_utc"])
     columns = pd.MultiIndex.from_product([fields, ["up", "down"]])
@@ -118,6 +121,13 @@ def replayed_awards(auction, booked):
     verified = aligned["matched"].eq(True).to_numpy() & known & np.isfinite(filled) & np.isfinite(cash)
     if ((volumes > 0) & ~verified).any():
         return None
+    if rounded:
+        raw = aligned["unrounded_award_mw"].to_numpy(dtype=float)[verified]
+        prices = aligned["simulated_price_eur_mw"].to_numpy(dtype=float)[verified]
+        if (not np.isfinite([raw, prices]).all() or (raw < 0).any() or (raw > volumes[verified] + 1e-7).any()
+                or not np.array_equal(whole_capacity_award(raw), filled[verified])
+                or not np.allclose(prices * filled[verified], cash[verified], atol=1e-7, rtol=0)):
+            raise ValueError("Rounded reserve awards and payments must agree with the clearing estimates")
     filled = np.where(verified, filled, 0.)
     if (filled < 0).any() or (filled > volumes + 1e-7).any():
         raise ValueError("A simulated capacity award must be within the offered bounds")
@@ -595,6 +605,8 @@ def run_replay(args, book):
                                       "fractional_award_days": fractional_awards,
                                       "modeled_margin_eur_under_stress": totals["simulated_capacity_eur"]
                                       + report["energy_eur"] - report["control_energy_eur"] - data["worst_additional_cost_eur"].sum()}
+        if "unrounded_award_mw" in simulated:
+            report["curve_award_replay"]["award_rounding"] = "nearest MW"
     if profiles:
         if not activation_cases:
             raise ValueError("No complete activation profile shares a delivery day length with the replay")

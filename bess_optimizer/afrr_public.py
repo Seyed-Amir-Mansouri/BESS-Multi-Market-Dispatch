@@ -146,7 +146,12 @@ def merit_order(prices, volumes, target_mw, *, quote=0., offer_mw=0.):
     return float(accepted), float(prices[order[position]])
 
 
-def verify_curves(curves, market, bids=None):
+def whole_capacity_award(awarded_mw):
+    """Round to the nearest MW, with exact half-MW ties rounded up."""
+    return np.floor(awarded_mw + .5).astype(int)
+
+
+def verify_curves(curves, market, bids=None, *, round_awards=False):
     rows = []
     for (stamp, side), book in curves.groupby(["delivery_utc", "direction"], sort=True):
         prices = np.round(book["offer_eur_mw"].to_numpy(), 2)
@@ -169,6 +174,9 @@ def verify_curves(curves, market, bids=None):
                 raise ValueError("One whole-MW reserve offer and a finite forecast quote are required per interval and side")
             quote = round(quote, 2)
             simulated, cleared = merit_order(prices, volumes, award, quote=quote, offer_mw=size) if matched else (None, None)
+            if round_awards:
+                row["unrounded_award_mw"] = simulated
+                simulated = whole_capacity_award(simulated) if matched else None
             row.update(offer_mw=size, quote_eur_mw=quote, simulated_award_mw=simulated,
                        simulated_price_eur_mw=cleared, simulated_capacity_eur=simulated * cleared if matched else None)
         rows.append(row)
@@ -192,13 +200,13 @@ def run(args):
         quotes = ["delivery_utc", "afrr_reserve_up_price_q50", "afrr_reserve_down_price_q50"]
         bids = offers.loc[offers["duration_minutes"].eq(args.minutes)].merge(forecasts[quotes], on="delivery_utc", how="left",
                                                                            validate="one_to_one").set_index("delivery_utc")
-    prices = verify_curves(curves, market, bids)
+    prices = verify_curves(curves, market, bids, round_awards=args.round_awards)
     report = {"curve_days": int(curves["date"].nunique()), "directional_intervals": len(prices),
               "matching_clears": int(prices["matched"].sum())}
     if bids is not None and "offer_mw" in prices:
         eligible = prices.loc[prices["offer_mw"].notna() & prices["matched"]]
         dates = eligible["delivery_utc"].dt.tz_convert(MADRID).dt.strftime("%Y-%m-%d")
-        report["divisible_offer_replay"] = {
+        report["rounded_offer_replay" if args.round_awards else "divisible_offer_replay"] = {
             "directional_intervals": len(eligible), "dates": sorted(dates.unique()),
             "offered_mw_intervals": float(eligible["offer_mw"].sum()),
             "awarded_mw_intervals": float(eligible["simulated_award_mw"].sum()),
@@ -239,6 +247,7 @@ def main():
     replay.add_argument("--offers", type=Path)
     replay.add_argument("--forecast", type=Path)
     replay.add_argument("--minutes", type=int, choices=(15, 30, 60), default=60)
+    replay.add_argument("--round-awards", action="store_true", help="Round the modeled provider's award to the nearest whole MW")
     replay.add_argument("--output", type=Path, default=Path("runs/afrr_public_august"))
     args = parser.parse_args()
     if args.command == "download":
@@ -248,6 +257,8 @@ def main():
     else:
         if bool(args.offers) != bool(args.forecast):
             parser.error("Provide both the historical offer volume and price forecast files")
+        if args.round_awards and args.offers is None:
+            parser.error("Award rounding needs a simulated offer")
         run(args)
 
 
