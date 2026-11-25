@@ -5,7 +5,7 @@ import hashlib
 import json
 from collections import Counter
 from dataclasses import replace
-from datetime import date, datetime, time, timedelta
+from datetime import date
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -18,7 +18,7 @@ from .continuous import SPAIN, TRADE_NUMBER, execute_order
 from .dispatch import Battery, TradingCosts, battery_for_delivery, make_solver
 from .forecast import QUANTILES
 from .ida1 import AuctionAssumptions, BASELINE, estimate_bid_economics, make_bids, scheduled_dispatch
-from .market import MADRID, Market, continuous_gate
+from .market import MADRID, Market, afrr_capacity_times, continuous_gate
 from .omie import atomic_write
 from .reserve_activation import activation_ledger
 
@@ -161,7 +161,7 @@ def forecast_recovery_prices(history, day, timeline, day_ahead, recovery_start):
 
 
 def reserve_award_time(day):
-    normal = datetime.combine(day.date() - timedelta(days=1), time(16, 30), MADRID)
+    _, normal = afrr_capacity_times(day.date())
     return pd.Timestamp(normal).tz_convert("UTC")
 
 

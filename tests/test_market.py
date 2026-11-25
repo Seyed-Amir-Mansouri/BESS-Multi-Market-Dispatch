@@ -1,8 +1,8 @@
 import unittest
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 
-from bess_optimizer.market import MADRID, Market
+from bess_optimizer.market import MADRID, Market, afrr_backup_deadline, afrr_capacity_times, afrr_energy_gate
 from bess_optimizer.omie import parse_cancellations, parse_prices, parse_volumes
 
 
@@ -22,6 +22,22 @@ class AuctionFormatsTest(unittest.TestCase):
         self.assertEqual(len(Market.IDA1.periods(date(2025, 3, 19))), 96)
         self.assertEqual(len(Market.DAY_AHEAD.periods(date(2025, 9, 30))), 24)
         self.assertEqual(len(Market.DAY_AHEAD.periods(date(2025, 10, 1))), 96)
+
+    def test_afrr_capacity_schedule_changes_on_first_delivery_under_new_rules(self):
+        before, after = date(2026, 9, 22), date(2026, 9, 23)
+        old_gate, old_award = afrr_capacity_times(before)
+        new_gate, new_award = afrr_capacity_times(after)
+        self.assertEqual((old_gate.date(), old_gate.hour, old_award.minute), (date(2026, 9, 21), 16, 30))
+        self.assertEqual((new_gate.date(), new_gate.hour, new_award.hour, new_award.minute), (before, 17, 17, 30))
+        self.assertEqual(afrr_backup_deadline(after).hour, 20)
+
+    def test_afrr_energy_gate_uses_elapsed_minutes_across_repeated_hour(self):
+        day = date(2026, 10, 25)
+        periods = Market.DAY_AHEAD.periods(day)
+        repeated = [stamp for stamp in periods if (stamp.astimezone(MADRID).hour, stamp.minute) == (2, 0)]
+        self.assertEqual(len(repeated), 2)
+        self.assertEqual([stamp - afrr_energy_gate(stamp) for stamp in repeated], [timedelta(minutes=25)] * 2)
+        self.assertEqual(afrr_energy_gate(repeated[1]) - afrr_energy_gate(repeated[0]), timedelta(hours=1))
 
     def test_spanish_clearing_price_preserves_negatives_and_rejects_duplicates(self):
         day = date(2025, 10, 26)

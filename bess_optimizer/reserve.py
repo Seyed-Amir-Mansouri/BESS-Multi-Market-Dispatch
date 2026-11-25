@@ -2,7 +2,6 @@
 
 import argparse
 import json
-from datetime import datetime, time, timedelta
 from pathlib import Path
 
 import numpy as np
@@ -12,7 +11,7 @@ import pyomo.environ as pyo
 from .auction_history import confirmed_issues, gate_times, report_times
 from .auction_stack import STACK_LABELS
 from .dispatch import DELIVERY_SOC_COLUMNS, Battery, battery_for_delivery, load_solution, make_solver
-from .market import MADRID, Market
+from .market import MADRID, Market, afrr_capacity_times
 from .omie import atomic_write
 from .reserve_commitment import charge_change
 
@@ -159,7 +158,7 @@ def run(args):
         if (not rows["duration_minutes"].eq(15).all()
                 or not pd.DatetimeIndex(rows["delivery_utc"]).equals(pd.DatetimeIndex(Market.DAY_AHEAD.periods(day.date())))):
             raise ValueError(f"{day:%Y-%m-%d}: the energy schedule must cover the full delivery day")
-        cutoff = datetime.combine(day.date() - timedelta(days=1), time(16), MADRID)
+        cutoff, _ = afrr_capacity_times(day.date())
         ida_published = report_times(rows["ida1_position_known_at"])
         ida_submitted = rows["ida1_bid_mw"].ne(0)
         prior_known = rows["da_available_at"].lt(cutoff).all() and ida_published.loc[ida_submitted].lt(cutoff).all()

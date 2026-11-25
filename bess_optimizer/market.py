@@ -11,6 +11,26 @@ DA_QUARTER_HOUR = date(2025, 10, 1)
 CONTINUOUS_QUARTER_HOUR_ROUNDS = date(2026, 9, 23)
 
 
+def afrr_capacity_times(day: date) -> tuple[datetime, datetime]:
+    """Normal bid cutoff and award publication for a mainland delivery date."""
+    hour = 17 if day >= CONTINUOUS_QUARTER_HOUR_ROUNDS else 16
+    previous = day - timedelta(days=1)
+    return datetime.combine(previous, time(hour), MADRID), datetime.combine(previous, time(hour, 30), MADRID)
+
+
+def afrr_backup_deadline(day: date) -> datetime:
+    return datetime.combine(day - timedelta(days=1), time(20), MADRID)
+
+
+def afrr_energy_gate(delivery: datetime) -> datetime:
+    if delivery.utcoffset() is None:
+        raise ValueError("aFRR energy delivery must be an offset-aware quarter-hour")
+    utc = delivery.astimezone(UTC)
+    if utc != utc.replace(minute=utc.minute // 15 * 15, second=0, microsecond=0):
+        raise ValueError("aFRR energy delivery must be an offset-aware quarter-hour")
+    return utc - timedelta(minutes=25)
+
+
 def continuous_gate(delivery: datetime) -> datetime:
     """Normal close of a mainland Spanish quarter-hour continuous contract."""
     if delivery.utcoffset() is None:
