@@ -11,11 +11,11 @@ import pandas as pd
 import pyomo.environ as pyo
 
 from .auction_history import confirmed_issues, gate_times, intraday_fit_history
-from .dispatch import Battery, Dispatch, TradingCosts, battery_model, load_solution, make_solver
+from .dispatch import Battery, Dispatch, TradingCosts, battery_model, load_solution, make_solver, power_wear_at
 from .forecast import QUANTILES, feature_frame, fit_forecast
 from .market import Market
 from .omie import atomic_write
-from .settlement import energy_settlement
+from .settlement import energy_settlement, wear_charges
 
 BASELINE = "Day-ahead only"
 REPLAY = "Day-ahead + IDA1"
@@ -76,7 +76,7 @@ def spread_frame(auctions, esios, gas, market=Market.IDA1, *, as_of=None):
 
 def physical_cost(model, costs, final_import_fee):
     return sum((costs.marginal_import_eur_mwh + final_import_fee) * model.charge[t]
-               + costs.marginal_export_eur_mwh * model.discharge[t]
+               + costs.marginal_export_eur_mwh * model.discharge[t] + power_wear_at(model, t)
                for t in model.period)
 
 
@@ -130,7 +130,7 @@ def estimate_bid_economics(da_prices, quantiles, price_paths, volume, recovery_p
     # Value a late correction using known DA prices and adverse historical imbalance premiums.
     late_price = float(np.abs(da_prices[-4:]).mean())
     deficit = (late_price + recovery_premiums[0] + costs.marginal_import_eur_mwh) / battery.charge_efficiency
-    surplus = (late_price + recovery_premiums[1] + costs.marginal_export_eur_mwh) * battery.discharge_efficiency
+    surplus = (late_price + recovery_premiums[1] + costs.recovery_export_cost(battery.export_mw)) * battery.discharge_efficiency
     buy_price = buy_limit if settle_at_limit else price_paths
     sell_price = sell_limit if settle_at_limit else price_paths
     return BidEconomics(caps[:, 0], caps[:, 1], buys.mean(axis=0), sells.mean(axis=0),
@@ -182,7 +182,7 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
     hours = np.asarray(hours, dtype=float)
     base_net = baseline.exported_mwh - baseline.imported_mwh
     target = battery.target_soc_mwh
-    model = battery_model(hours, battery)
+    model = battery_model(hours, battery, costs=costs)
     model.buy = pyo.Var(model.period, domain=pyo.NonNegativeReals, bounds=lambda m, t: (0, battery.import_mw * hours[t]))
     model.sell = pyo.Var(model.period, domain=pyo.NonNegativeReals, bounds=lambda m, t: (0, battery.export_mw * hours[t]))
     if economics is not None:
@@ -427,7 +427,7 @@ def replay_day(rows, baseline, estimate, battery, costs, assumptions, solver, ec
     ida_eur = fills * np.where(fills != 0, ida_price, 0)
     ida_fee = np.abs(fills) * assumptions.fee_eur_mwh
     da_eur = da_net * rows["da_price"].to_numpy()
-    wear = physical.exported_mwh * costs.wear_eur_mwh_discharged
+    wear = wear_charges(physical.exported_mwh, hours, costs)
     if rows["ida_status"].eq("cancelled").all() and rows["da_known"].all():
         reason = "Auction cancelled"
     net = (da_eur + ida_eur - ida_fee + settlement["imbalance_eur"] - settlement["final_import_fee_eur"]

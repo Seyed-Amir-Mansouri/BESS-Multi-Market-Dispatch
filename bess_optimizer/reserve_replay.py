@@ -22,7 +22,7 @@ from .reserve_activation import ActivationObserver, provider_profiles, replay_pr
 from .reserve_commitment import ReserveCommitment
 from .rolling_continuous import (RECENT, archive_days, forecast_recovery_prices, read_tape, recovery_history,
                                  recovery_premiums, replay_day, reserve_award_time)
-from .settlement import energy_settlement
+from .settlement import energy_settlement, high_power_export
 
 
 @dataclass(frozen=True)
@@ -43,7 +43,8 @@ def burst_recovery_cost(rows, commitment, battery, costs, solver, recovery_start
         return energy_settlement(physical.imported_mwh, physical.exported_mwh, reference, *prices, costs, 0)
 
     def metered_cost(imports, exports):
-        return costs.marginal_import_eur_mwh * imports.sum() + costs.marginal_export_eur_mwh * exports.sum()
+        return (costs.marginal_import_eur_mwh * imports.sum() + costs.marginal_export_eur_mwh * exports.sum()
+                + costs.high_power_wear_eur_mwh * high_power_export(exports, hours, costs).sum())
 
     nominal = dispatch_after_fills(schedule, hours, battery, solver, recovery_start)
     nominal_net = cash(nominal, schedule)["imbalance_eur"].sum() - metered_cost(nominal.imported_mwh, nominal.exported_mwh)

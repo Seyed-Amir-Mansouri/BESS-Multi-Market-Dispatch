@@ -3,6 +3,19 @@
 import numpy as np
 
 
+def high_power_export(exported_mwh, hours, costs):
+    if costs.high_power_wear_eur_mwh == 0:
+        return np.zeros_like(exported_mwh, dtype=float)
+    if hours is None or not np.isfinite(hours).all() or np.any(np.asarray(hours) <= 0):
+        raise ValueError("Power-dependent wear requires positive metered interval durations")
+    return np.maximum(0., exported_mwh - costs.high_power_wear_mw * np.asarray(hours))
+
+
+def wear_charges(exported_mwh, hours, costs):
+    return (exported_mwh * costs.wear_eur_mwh_discharged
+            + costs.high_power_wear_eur_mwh * high_power_export(exported_mwh, hours, costs))
+
+
 def metered_charges(imported_mwh, exported_mwh, costs):
     return {
         "grid_charge_eur": imported_mwh * costs.import_eur_mwh + exported_mwh * costs.export_eur_mwh,

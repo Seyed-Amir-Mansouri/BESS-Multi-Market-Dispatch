@@ -182,7 +182,7 @@ def run(args):
                 control.exported_mwh - control.imported_mwh, horizon.auctions, battery, costs, assumptions, planning_solver,
                 risk, tolerance, day_ahead_prices=horizon.prices,
                 deficit_eur_soc=(horizon.late_price + buy + costs.marginal_import_eur_mwh) / battery.charge_efficiency,
-                surplus_eur_soc=(horizon.late_price + sell + costs.marginal_export_eur_mwh) * battery.discharge_efficiency,
+                surplus_eur_soc=(horizon.late_price + sell + costs.recovery_export_cost(battery.export_mw)) * battery.discharge_efficiency,
             )
             dispatch = scheduled_dispatch(plan.schedule_mwh, hours, battery, solver)
             if not np.isclose(dispatch.soc_mwh[-1], battery.target_soc_mwh, rtol=0, atol=1e-6):

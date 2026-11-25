@@ -72,3 +72,17 @@ class SettlementAuditTest(unittest.TestCase):
         self.assertEqual(comparison["excluded_days"], ["2026-10-26"])
         self.assertEqual(comparison["totals"]["net_afrr_required_eur"], 50.)
         self.assertEqual(comparison["totals"]["difference_eur"], 50.)
+
+    def test_afrr_power_wear_prefers_the_subinterval_meter_when_supplied(self):
+        fields = METER_FIELDS + STATEMENT_FIELDS + AFRR_VOLUMES + AFRR_STATEMENT
+        actual = pd.DataFrame(0., index=range(1), columns=fields)
+        actual["delivery_utc"] = ["2026-11-05T00:00Z"]
+        actual["scheduled_mwh"] = actual["exported_mwh"] = .5
+        prices = actual[["delivery_utc"]].assign(**{name: 0. for name in PRICE_FIELDS + AFRR_PRICES})
+        costs = TradingCosts(high_power_wear_mw=3., high_power_wear_eur_mwh=20.)
+        average, audit = reconcile(actual, prices, costs, 0., afrr=True)
+        meter, subinterval = reconcile(actual.assign(high_power_export_mwh=.125), prices, costs, 0., afrr=True)
+        self.assertEqual(audit["afrr"]["power_wear_basis"], "quarter-hour average power estimate")
+        self.assertEqual(subinterval["afrr"]["power_wear_basis"], "metered subinterval energy")
+        self.assertAlmostEqual(average["wear_eur"].iat[0], 2.5)
+        self.assertAlmostEqual(meter["wear_eur"].iat[0], 5.)

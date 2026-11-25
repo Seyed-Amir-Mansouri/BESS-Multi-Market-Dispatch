@@ -87,7 +87,7 @@ def solve_recourse(paths, hours, next_hours, battery, costs, solver, soc_bounds,
     nodes = paths.branch if allow_replan else np.zeros(len(paths.today), dtype=int)
     model = pyo.ConcreteModel()
     model.first = pyo.Block(concrete=True)
-    model.first.transfer_attributes_from(battery_model(hours, battery, fix_terminal=False))
+    model.first.transfer_attributes_from(battery_model(hours, battery, fix_terminal=False, costs=costs))
     closing = model.first.soc[len(hours) - 1]
     closing.bounds = soc_bounds
     cash_prices = add_cash_limit(model, model.first, cash_limit, tail_probability, costs)
@@ -96,7 +96,7 @@ def solve_recourse(paths, hours, next_hours, battery, costs, solver, soc_bounds,
     relax_unprofitable_cycles(model.first, np.minimum(paths.today.min(axis=0), cash_prices.min(axis=0)), battery, costs)
     model.next = pyo.Block(sorted(set(nodes)))
     for node, block in model.next.items():
-        block.transfer_attributes_from(battery_model(next_hours, battery, opening_soc=closing))
+        block.transfer_attributes_from(battery_model(next_hours, battery, opening_soc=closing, costs=costs))
         relax_unprofitable_cycles(block, paths.tomorrow[nodes == node].min(axis=0), battery, costs)
     model.path = pyo.RangeSet(0, len(paths.today) - 1)
     model.net = pyo.Expression(model.path, rule=lambda m, s: trade_profit(m.first, paths.today[s], costs)

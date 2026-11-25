@@ -2,7 +2,7 @@
 
 import argparse
 import json
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 import lightgbm as lgb
@@ -116,7 +116,7 @@ def simulate(data, battery, costs, solver, *, cash_paths=None, cash_budget_eur=N
                 day = pd.Timestamp(data["date"].iloc[today[0]])
                 scenarios = cash_paths[day]
                 reference = solve_dispatch(forecast, hours, opening_battery, costs, solver)
-                cash_limit = PrefixCashLimit(scenarios, reference.settle(scenarios, costs).sum(axis=1), cash_budget_eur)
+                cash_limit = PrefixCashLimit(scenarios, reference.settle(scenarios, costs, hours=hours).sum(axis=1), cash_budget_eur)
                 if strategy in (SCENARIO_CARRY, RECOURSE_CARRY):
                     rolling, optimize_status[strategy] = solve_recourse(
                         paired_paths[day], hours, duration[tomorrow], opening_battery, costs, solver, (low, high), cash_limit,
@@ -129,7 +129,7 @@ def simulate(data, battery, costs, solver, *, cash_paths=None, cash_budget_eur=N
             if cash_limit is not None:
                 n = len(today)
                 committed = replace(rolling, imported_mwh=rolling.imported_mwh[:n], exported_mwh=rolling.exported_mwh[:n])
-                relative = committed.settle(scenarios, costs).sum(axis=1) - cash_limit.reference_eur
+                relative = committed.settle(scenarios, costs, hours=hours).sum(axis=1) - cash_limit.reference_eur
                 weights = np.clip(len(relative) * CASH_TAIL_PROBABILITY - np.arange(len(relative)), 0., 1.)
                 forecast_cash_tail[strategy] = float(weights @ np.sort(relative) / weights.sum())
                 if forecast_cash_tail[strategy] < -cash_budget_eur - 1e-4:
@@ -140,7 +140,7 @@ def simulate(data, battery, costs, solver, *, cash_paths=None, cash_budget_eur=N
             committed = replace(dispatch, imported_mwh=dispatch.imported_mwh[periods],
                                 exported_mwh=dispatch.exported_mwh[periods], soc_mwh=dispatch.soc_mwh[periods])
             rows = data.iloc[today].assign(
-                strategy=strategy, net_eur=committed.settle(actual[today], costs), imported_mwh=committed.imported_mwh,
+                strategy=strategy, net_eur=committed.settle(actual[today], costs, hours=hours), imported_mwh=committed.imported_mwh,
                 exported_mwh=committed.exported_mwh, soc_mwh=committed.soc_mwh, opening_soc_mwh=start,
                 second_day_level_correction_eur_mwh=shift,
             )
@@ -159,7 +159,7 @@ def attribute_day_ahead(ledger, asset, costs, solver, policies):
     reference = ledger.loc[ledger["strategy"].eq(CASH_LIMITED_CARRY)]
     hours = reference["duration_minutes"].to_numpy() / 60
     prices = reference["price_eur_mwh"].to_numpy()
-    model = battery_model(hours, asset)
+    model = battery_model(hours, asset, costs=costs)
     margin = asset.usable_mwh * OVERNIGHT_MARGIN_FRACTION
     bounds = max(0., asset.initial_soc_mwh - margin), min(asset.usable_mwh, asset.initial_soc_mwh + margin)
     for today in list(reference.groupby("date", sort=False).indices.values())[:-1]:
@@ -174,8 +174,9 @@ def attribute_day_ahead(ledger, asset, costs, solver, policies):
         for _, today in schedule.groupby("date", sort=False):
             battery = replace(asset, initial_soc_mwh=today["opening_soc_mwh"].iat[0], terminal_soc_mwh=today["soc_mwh"].iat[-1])
             actual = today["price_eur_mwh"].to_numpy()
-            result = solve_dispatch(actual, today["duration_minutes"].to_numpy() / 60, battery, costs, solver)
-            fixed += float(result.settle(actual, costs).sum())
+            duration = today["duration_minutes"].to_numpy() / 60
+            result = solve_dispatch(actual, duration, battery, costs, solver)
+            fixed += float(result.settle(actual, costs, hours=duration).sum())
         net = float(schedule["net_eur"].sum())
         if net > fixed + .02 or fixed > full + .02:
             raise RuntimeError("The day-ahead charge or timing benchmark excludes a feasible schedule")
@@ -202,7 +203,10 @@ def run(args):
         raise ValueError("The day-ahead study must cover every requested quarter-hour")
 
     inputs = tuple(pd.read_csv(path) for path in (args.auctions, args.esios, args.gas))
-    battery, costs = Battery(**settings["battery"]), TradingCosts(**settings["costs"])
+    cost_settings = settings["costs"]
+    if args.cost_config is not None:
+        cost_settings = {**cost_settings, **json.loads(args.cost_config.read_text(encoding="utf-8-sig"))}
+    battery, costs = Battery(**settings["battery"]), TradingCosts(**cost_settings)
     fee = settings["auction_assumptions"]["final_import_fee_eur_mwh"]
     all_costs = replace(costs, import_eur_mwh=costs.import_eur_mwh + fee)
     solver = make_solver(args.solver)
@@ -262,7 +266,7 @@ def run(args):
     mae = float((forward["forward_price_eur_mwh"] - forward["price_eur_mwh"]).abs().mean())
     report = {"first": args.start, "last": args.end, "days": len(dates), "solver": solver[0],
               "train_end": settings["train_end"], "calibration_end": settings["calibration_end"],
-              "starting_and_final_soc_mwh": battery.initial_soc_mwh, "battery": settings["battery"], "costs": settings["costs"],
+              "starting_and_final_soc_mwh": battery.initial_soc_mwh, "battery": settings["battery"], "costs": asdict(costs),
               "auction_assumptions": settings["auction_assumptions"],
               "final_import_fee_eur_mwh": fee, "forward_mae_eur_mwh": mae, "forward_training": training,
               "forward_features": FORWARD_FEATURES, "overnight_margin_fraction": OVERNIGHT_MARGIN_FRACTION,
@@ -296,6 +300,7 @@ def main():
     parser.add_argument("--start", required=True)
     parser.add_argument("--end", required=True)
     parser.add_argument("--solver", choices=("auto", "highs", "gurobi"), default="auto")
+    parser.add_argument("--cost-config", type=Path, help="JSON overrides for the saved study's operating cost assumptions")
     parser.add_argument("--cash-guard-eur-per-mwh", type=float, help="First-day cash risk budget per usable MWh")
     experiment = parser.add_mutually_exclusive_group()
     experiment.add_argument("--replan-tomorrow", action="store_true", help="Compare fixed and adaptive plans for the next day")

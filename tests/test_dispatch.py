@@ -92,6 +92,19 @@ class DispatchTest(unittest.TestCase):
                 taxed = solve_dispatch(prices, hours, battery, TradingCosts(**charges), self.solver)
                 np.testing.assert_allclose(taxed.exported_mwh, 0, atol=1e-8)
 
+    def test_power_wear_can_make_slower_discharge_more_profitable(self):
+        prices = np.array([0., 100., 90.])
+        hours = np.ones(3)
+        battery = Battery(4., 4., 2., 0., 1., 1.)
+        flat = TradingCosts(wear_eur_mwh_discharged=0.)
+        wear = TradingCosts(wear_eur_mwh_discharged=0., high_power_wear_mw=1., high_power_wear_eur_mwh=20.)
+        fast = solve_dispatch(prices, hours, battery, flat, self.solver)
+        slower = solve_dispatch(prices, hours, battery, wear, self.solver)
+        np.testing.assert_allclose(fast.exported_mwh, [0., 2., 0.])
+        np.testing.assert_allclose(slower.exported_mwh, [0., 1., 1.])
+        self.assertAlmostEqual(fast.settle(prices, wear, hours=hours).sum(), 180.)
+        self.assertAlmostEqual(slower.settle(prices, wear, hours=hours).sum(), 190.)
+
     def test_hindsight_dispatch_respects_energy_budget(self):
         battery = Battery()
         costs = TradingCosts()

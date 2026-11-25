@@ -9,6 +9,7 @@ from bess_optimizer.dispatch import Battery, TradingCosts, make_solver
 from bess_optimizer.five_market_benchmark import FixedReserve, Opportunity, TradingBatch, auction_opportunities, solve_benchmark
 from bess_optimizer.ida1 import AuctionAssumptions
 from bess_optimizer.overnight_hindsight import DeliveryDay, compare
+from bess_optimizer.reserve_activation import activation_ledger
 
 
 class FiveMarketBenchmarkTest(unittest.TestCase):
@@ -83,6 +84,25 @@ class FiveMarketBenchmarkTest(unittest.TestCase):
                                  0, self.solver, fixed_reserve=reserve)
         self.assertAlmostEqual(result.feasible_eur, 50 + 10 + 75 - .28125 * 40)
         self.assertAlmostEqual(result.upper_eur, result.feasible_eur)
+
+    def test_benchmark_and_activation_ledger_charge_wear_on_the_same_burst(self):
+        prices = np.zeros(2)
+        battery = Battery(4., 4., 4., 2., 1., 1.)
+        costs = TradingCosts(high_power_wear_mw=3., high_power_wear_eur_mwh=20.)
+        awards = np.array([[4., 0.], [0., 0.]])
+        activity = np.array([[.5, 0.], [0., 0.]])
+        rates = np.full((2, 2), 100.)
+        reserve = FixedReserve(prices, 0., 0., awards, activity, rates, True)
+        rows = pd.DataFrame({"delivery_utc": pd.date_range("2026-08-01", periods=2, freq="15min", tz="UTC"),
+                             "scheduled_mwh": prices, "imbalance_up": prices, "imbalance_down": prices})
+        summary, ledger = activation_ledger(rows, awards, (activity, rates), battery, costs, 1, export_first=True)
+        self.assertTrue(summary["fully_delivered"])
+        self.assertAlmostEqual(ledger["high_power_export_mwh"].iat[0], .125)
+        self.assertAlmostEqual(ledger["wear_eur"].sum(), 5.)
+        claimed = (ledger["activation_eur"] - ledger["wear_eur"]).sum()
+        result = solve_benchmark(prices, prices, prices, [], 1, 2, battery, costs, 0., self.solver, fixed_reserve=reserve)
+        self.assertAlmostEqual(result.feasible_eur, claimed)
+        self.assertAlmostEqual(result.upper_eur, claimed)
 
     def test_overnight_benchmark_buys_on_one_day_and_sells_on_the_next(self):
         dates = pd.date_range("2026-08-01", periods=2)

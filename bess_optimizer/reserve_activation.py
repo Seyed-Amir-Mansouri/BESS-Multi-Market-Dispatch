@@ -74,7 +74,7 @@ def daily_profiles(stamps, volumes, public_award, rates):
     return profiles, excluded, int((valid & (utilization > 1 + 1e-9)).sum())
 
 
-def activation_dispatch(schedule, awards, fractions, battery, recovery_start, *, export_first):
+def activation_dispatch(schedule, awards, fractions, battery, recovery_start, *, export_first, power_wear=None):
     """Follow each requested sub-interval within physical limits and record every shortfall."""
     count = len(schedule)
     if (awards.shape != (count, 2) or fractions.shape != awards.shape or not 0 <= recovery_start <= count
@@ -115,6 +115,9 @@ def activation_dispatch(schedule, awards, fractions, battery, recovery_start, *,
             charge, discharge = max(-meter, 0.), max(meter, 0.)
             imported[period] += charge
             exported[period] += discharge
+            if power_wear is not None:
+                threshold, high_power = power_wear
+                high_power[period] += max(0., discharge - threshold * duration)
             soc = float(np.clip(soc + charge * battery.charge_efficiency - discharge / battery.discharge_efficiency,
                                 0, battery.usable_mwh))
             lowest, highest = min(lowest, soc), max(highest, soc)
@@ -182,14 +185,17 @@ class ActivationObserver:
 def activation_ledger(rows, awards, profile, battery, costs, recovery_start, *, export_first):
     fractions, rates = profile
     schedule = rows["scheduled_mwh"].to_numpy()
+    high_power = np.zeros_like(schedule, dtype=float)
+    power_wear = (costs.high_power_wear_mw, high_power) if costs.high_power_wear_eur_mwh else None
     imported, exported, soc, requested, delivered, lowest, highest = activation_dispatch(
         schedule, awards, fractions, battery, recovery_start, export_first=export_first,
+        power_wear=power_wear,
     )
     adjustment = delivered[:, 0] - delivered[:, 1]
     settled = energy_settlement(imported, exported, schedule, rows["imbalance_up"].to_numpy(),
                                 rows["imbalance_down"].to_numpy(), costs, 0, imbalance_adjustment_mwh=adjustment)
     activation_cash = delivered[:, 0] * rates[:, 0] - delivered[:, 1] * rates[:, 1]
-    wear = exported * costs.wear_eur_mwh_discharged
+    wear = exported * costs.wear_eur_mwh_discharged + high_power * costs.high_power_wear_eur_mwh
     shortfall = requested - delivered
     pre_recovery_deviation = float(np.abs(settled["deviation_mwh"][:recovery_start]).sum())
     terminal_error = float(soc[-1] - battery.target_soc_mwh)
@@ -203,7 +209,7 @@ def activation_ledger(rows, awards, profile, battery, costs, recovery_start, *, 
         imported_mwh=imported, exported_mwh=exported, soc_mwh=soc, requested_up_mwh=requested[:, 0],
         requested_down_mwh=requested[:, 1], delivered_up_mwh=delivered[:, 0], delivered_down_mwh=delivered[:, 1],
         up_eur_mwh=rates[:, 0], down_eur_mwh=rates[:, 1], activation_eur=activation_cash,
-        recovery_period=np.arange(len(rows)) >= recovery_start, wear_eur=wear,
+        recovery_period=np.arange(len(rows)) >= recovery_start, wear_eur=wear, high_power_export_mwh=high_power,
         **{name: value for name, value in settled.items() if name != "final_import_fee_eur"},
     )
     return summary, ledger

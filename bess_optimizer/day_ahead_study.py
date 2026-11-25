@@ -266,12 +266,12 @@ def replay(test, forecasts, settings, battery, costs, solver, *, final_import_fe
                 paths, hours, battery, all_costs, solver, risk_weight=risk,
                 risk_reference=shape_reference if strategy == SHAPE_RELATIVE_RISK else None,
             )
-            net = dispatch.settle(actual, all_costs)
+            net = dispatch.settle(actual, all_costs, hours=hours)
             profits[strategy] = float(net.sum())
             if strategy == BASELINE:
                 limit = float(dispatch.exported_mwh.sum())
                 matched = solve_dispatch(actual, hours, battery, all_costs, solver, max_discharge_mwh=limit)
-                matched_profit = float(matched.settle(actual, all_costs).sum())
+                matched_profit = float(matched.settle(actual, all_costs, hours=hours).sum())
             intervals = rows[["date", "delivery_utc", "duration_minutes", "price_eur_mwh"]].copy()
             ledger.append(intervals.assign(
                 window=window, strategy=strategy, forecast_eur_mwh=predicted, net_eur=net,
@@ -312,7 +312,7 @@ def diagnose_price_shape(data, battery, costs, solver, *, final_import_fee_eur_m
         for name, prices in (("perfect_level_eur", predicted + level_error),
                              ("perfect_relative_spreads_eur", actual - level_error), ("perfect_fully_eur", actual)):
             schedule = solve_dispatch(prices, hours, battery, all_costs, solver)
-            record[name] = float(schedule.settle(actual, all_costs).sum())
+            record[name] = float(schedule.settle(actual, all_costs, hours=hours).sum())
         records.append(record)
     return pd.DataFrame(records)
 

@@ -14,7 +14,7 @@ import pyomo.environ as pyo
 
 from .auction_history import confirmed_issues
 from .auction_stack import AUCTIONS, STACK_LABELS, fit_auction
-from .dispatch import Battery, TradingCosts, battery_for_delivery, battery_model, make_solver
+from .dispatch import Battery, TradingCosts, add_power_wear, battery_for_delivery, battery_model, make_solver, power_wear_at
 from .ida1 import AuctionAssumptions, BASELINE, auction_quote_limits, clear_bids, scheduled_dispatch
 from .market import Market, continuous_gate
 from .omie import atomic_write
@@ -150,7 +150,7 @@ def available_batches(day, timeline, stages, tape, anchor, battery, auctions, co
                                       battery, continuous, slippage, quote_levels=continuous_quote_levels)
 
 
-def reserve_meter(model, t, scheduled, reserve, battery):
+def reserve_meter(model, t, scheduled, reserve, battery, costs):
     up, down = reserve.fractions[t]
     sequence = [(up, reserve.award_mw[t, 0]), (max(0., 1 - up - down), 0.), (down, -reserve.award_mw[t, 1])]
     if not reserve.export_first:
@@ -160,6 +160,7 @@ def reserve_meter(model, t, scheduled, reserve, battery):
     block.segment = pyo.RangeSet(0, len(segments) - 1)
     block.charge = pyo.Var(block.segment, domain=pyo.NonNegativeReals)
     block.discharge = pyo.Var(block.segment, domain=pyo.NonNegativeReals)
+    add_power_wear(block, block.discharge, [fraction * .25 for fraction, _ in segments], costs)
     block.charging = pyo.Var(block.segment, domain=pyo.Binary)
     block.balance = pyo.ConstraintList()
     soc = model.soc[t - 1] if t else battery.initial_soc_mwh
@@ -175,6 +176,7 @@ def reserve_meter(model, t, scheduled, reserve, battery):
     model.export_limit[t].deactivate()
     block.balance.add(sum(block.charge.values()) == model.charge[t])
     block.balance.add(sum(block.discharge.values()) == model.discharge[t])
+    return sum(power_wear_at(block, j) for j in block.segment)
 
 
 def build_benchmark(prices, up, down, batches, recovery_start, tolerance, battery, costs, import_fee, solver,
@@ -329,6 +331,7 @@ def build_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
     model.over = pyo.Var(late, bounds=(0, repair_limit))
     model.under = pyo.Var(late, bounds=(0, repair_limit))
     model.delivery = pyo.ConstraintList()
+    activation_wear = {}
     if fixed_reserve is not None:
         active = np.flatnonzero(np.any((fixed_reserve.award_mw > 0) & (fixed_reserve.fractions > 0), axis=1)).tolist()
         model.activation = pyo.Block(active)
@@ -340,12 +343,14 @@ def build_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
             model.delivery.add(model.over[t] <= repair_limit * model.raise_export)
             model.delivery.add(model.under[t] <= repair_limit * (1 - model.raise_export))
         elif fixed_reserve is not None and t in model.activation:
-            reserve_meter(model, t, scheduled, fixed_reserve, battery)
+            activation_wear[t] = reserve_meter(model, t, scheduled, fixed_reserve, battery, costs)
         else:
             model.delivery.add(metered == scheduled)
     net = da_profit + trading_profit + sum(up[t] * model.over[t] - down[t] * model.under[t] for t in late)
+    add_power_wear(model, {t: model.discharge[t] for t in model.period if t not in activation_wear}, hours, costs)
     net -= sum(import_fee * imports[t] + costs.marginal_import_eur_mwh * model.charge[t]
-               + costs.marginal_export_eur_mwh * model.discharge[t] for t in model.period)
+               + costs.marginal_export_eur_mwh * model.discharge[t] + power_wear_at(model, t) for t in model.period)
+    net -= sum(activation_wear.values())
     model.net_eur = pyo.Expression(expr=net)
     return model
 

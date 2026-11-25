@@ -7,6 +7,8 @@ import numpy as np
 import pyomo.environ as pyo
 from pyomo.common.errors import ApplicationError
 
+from .settlement import high_power_export
+
 
 @dataclass(frozen=True)
 class Battery:
@@ -55,13 +57,19 @@ class TradingCosts:
     wear_eur_mwh_discharged: float = 5.0
     import_tax_eur_mwh: float = 0.0
     export_tax_eur_mwh: float = 0.0
+    high_power_wear_mw: float | None = None
+    high_power_wear_eur_mwh: float = 0.0
 
     def __post_init__(self):
         if not all(isfinite(value) and value >= 0 for value in (
             self.import_eur_mwh, self.export_eur_mwh, self.wear_eur_mwh_discharged,
-            self.import_tax_eur_mwh, self.export_tax_eur_mwh,
+            self.import_tax_eur_mwh, self.export_tax_eur_mwh, self.high_power_wear_eur_mwh,
         )):
             raise ValueError("Trading costs must be finite and nonnegative")
+        threshold = self.high_power_wear_mw
+        if ((threshold is not None and (not isfinite(threshold) or threshold < 0))
+                or (self.high_power_wear_eur_mwh and threshold is None)):
+            raise ValueError("High-power wear requires a finite nonnegative discharge threshold in MW")
 
     @property
     def marginal_import_eur_mwh(self):
@@ -71,6 +79,10 @@ class TradingCosts:
     def marginal_export_eur_mwh(self):
         return self.export_eur_mwh + self.export_tax_eur_mwh + self.wear_eur_mwh_discharged
 
+    def recovery_export_cost(self, export_mw):
+        surcharge = self.high_power_wear_eur_mwh if self.high_power_wear_mw is not None and export_mw > self.high_power_wear_mw else 0.
+        return self.marginal_export_eur_mwh + surcharge
+
 
 @dataclass(frozen=True)
 class Dispatch:
@@ -79,10 +91,11 @@ class Dispatch:
     soc_mwh: np.ndarray
     solver: str
 
-    def settle(self, price_eur_mwh: np.ndarray, costs: TradingCosts) -> np.ndarray:
+    def settle(self, price_eur_mwh: np.ndarray, costs: TradingCosts, *, hours=None) -> np.ndarray:
         return (
             self.exported_mwh * (price_eur_mwh - costs.marginal_export_eur_mwh)
             - self.imported_mwh * (price_eur_mwh + costs.marginal_import_eur_mwh)
+            - costs.high_power_wear_eur_mwh * high_power_export(self.exported_mwh, hours, costs)
         )
 
 
@@ -125,7 +138,28 @@ def gurobi_supports_replay(solver):
     return result.solver.termination_condition == pyo.TerminationCondition.optimal
 
 
-def battery_model(hours, battery, *, opening_soc=None, fix_terminal=True):
+def add_power_wear(block, exports, hours, costs):
+    """Attach the convex charge for metered discharge above the configured power."""
+    if costs.high_power_wear_eur_mwh == 0:
+        return
+    keys = list(exports)
+    if not keys:
+        return
+    threshold = costs.high_power_wear_mw * np.asarray(hours)
+    block.high_power_mwh = pyo.Var(keys, domain=pyo.NonNegativeReals)
+    block.power_wear_bound = pyo.ConstraintList()
+    for key in keys:
+        t = key[-1] if isinstance(key, tuple) else key
+        block.power_wear_bound.add(block.high_power_mwh[key] >= exports[key] - float(threshold[t]))
+    block.power_wear_eur = pyo.Expression(keys, rule=lambda m, *key: costs.high_power_wear_eur_mwh * m.high_power_mwh[key])
+
+
+def power_wear_at(block, key):
+    charge = getattr(block, "power_wear_eur", None)
+    return charge[key] if charge is not None and key in charge else 0.
+
+
+def battery_model(hours, battery, *, opening_soc=None, fix_terminal=True, costs=None):
     model = pyo.ConcreteModel()
     model.period = pyo.RangeSet(0, len(hours) - 1)
     model.charge = pyo.Var(model.period, domain=pyo.NonNegativeReals)
@@ -148,6 +182,8 @@ def battery_model(hours, battery, *, opening_soc=None, fix_terminal=True):
     model.inventory = pyo.Constraint(model.period, rule=inventory)
     if fix_terminal:
         model.soc[len(hours) - 1].fix(battery.target_soc_mwh)
+    if costs is not None:
+        add_power_wear(model, model.discharge, hours, costs)
     return model
 
 
@@ -161,7 +197,7 @@ def load_solution(model, solver):
 
 def trade_profit(block, path, costs):
     buy_cost, sell_cost = costs.marginal_import_eur_mwh, costs.marginal_export_eur_mwh
-    return sum((price - sell_cost) * block.discharge[t] - (price + buy_cost) * block.charge[t]
+    return sum((price - sell_cost) * block.discharge[t] - (price + buy_cost) * block.charge[t] - power_wear_at(block, t)
                for t, price in enumerate(path))
 
 
@@ -215,7 +251,7 @@ def solve_dispatch(
             or not np.isfinite(prices).all() or not np.isfinite(hours).all() or (hours <= 0).any()
             or not 0 <= risk_weight <= 1 or not 0 < tail_probability < 1):
         raise ValueError("Invalid scenario prices, interval durations, or risk settings")
-    model = battery_model(hours, battery)
+    model = battery_model(hours, battery, costs=costs)
     if terminal_soc_mwh is not None:
         if not 0 <= terminal_soc_mwh <= battery.usable_mwh:
             raise ValueError("Terminal charge must be within usable capacity")
@@ -249,7 +285,7 @@ def solve_dispatch(
             if (risk_reference.imported_mwh.shape != hours.shape or risk_reference.exported_mwh.shape != hours.shape
                     or not np.isfinite([risk_reference.imported_mwh, risk_reference.exported_mwh]).all()):
                 raise ValueError("Risk reference must cover the same delivery intervals")
-            reference_profit = risk_reference.settle(prices, costs).sum(axis=1)
+            reference_profit = risk_reference.settle(prices, costs, hours=hours).sum(axis=1)
         model.scenario = pyo.RangeSet(0, len(prices) - 1)
         model.threshold = pyo.Var(domain=pyo.Reals)
         model.shortfall = pyo.Var(model.scenario, domain=pyo.NonNegativeReals)

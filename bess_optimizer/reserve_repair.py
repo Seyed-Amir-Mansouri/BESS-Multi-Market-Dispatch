@@ -6,7 +6,7 @@ import pyomo.environ as pyo
 from .dispatch import load_solution
 from .ida1 import dispatch_after_fills
 from .reserve_commitment import charge_change
-from .settlement import energy_settlement
+from .settlement import energy_settlement, wear_charges
 
 
 def corrective_bids(position, hours, battery, economics, reserve, recovery_start, tolerance, solver, *, planning_buffer=True):
@@ -83,7 +83,7 @@ def recovery_cash(schedule, hours, battery, costs, assumptions, prices, recovery
     settled = energy_settlement(physical.imported_mwh, physical.exported_mwh, schedule, *prices.T,
                                 costs, assumptions.final_import_fee_eur_mwh)
     return float(np.sum(settled["imbalance_eur"] - settled["final_import_fee_eur"] - settled["grid_charge_eur"]
-                        - settled["energy_tax_eur"] - physical.exported_mwh * costs.wear_eur_mwh_discharged))
+                        - settled["energy_tax_eur"] - wear_charges(physical.exported_mwh, hours, costs)))
 
 
 def economic_correction(position, hours, battery, economics, reserve, recovery_start, tolerance, solver,

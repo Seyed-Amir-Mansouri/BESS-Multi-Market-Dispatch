@@ -11,7 +11,7 @@ import pandas as pd
 from .dispatch import Battery, TradingCosts, make_solver, solve_dispatch
 from .forecast import FEATURES, QUANTILES, feature_frame, fit_forecast
 from .omie import atomic_write
-from .settlement import metered_charges
+from .settlement import metered_charges, wear_charges
 
 STRATEGIES = ("Perfect foresight", "Previous week", "Median forecast", "Stochastic", "Stochastic + gas")
 
@@ -36,7 +36,7 @@ def evaluate(frame, forecasts, predicted, battery, costs, solver, risk_weight, s
         for strategy, paths in zip(STRATEGIES, scenarios, strict=True):
             risk = risk_weight if paths.ndim == 2 else 0.0
             decision = solve_dispatch(paths, hours, battery, costs, solver, risk_weight=risk)
-            net = decision.settle(actual, costs)
+            net = decision.settle(actual, costs, hours=hours)
             output.append(pd.DataFrame({
                 "date": rows["date"].to_numpy(), "delivery_utc": rows["delivery_utc"].to_numpy(),
                 "duration_minutes": rows["duration_minutes"].to_numpy(), "strategy": strategy,
@@ -44,7 +44,7 @@ def evaluate(frame, forecasts, predicted, battery, costs, solver, risk_weight, s
                 "gas_q10": gas_values[:, 2], "gas_q50": gas_values[:, 4], "gas_q90": gas_values[:, 6],
                 "imported_mwh": decision.imported_mwh, "exported_mwh": decision.exported_mwh,
                 "soc_mwh": decision.soc_mwh, "net_eur": net,
-                "wear_eur": decision.exported_mwh * costs.wear_eur_mwh_discharged,
+                "wear_eur": wear_charges(decision.exported_mwh, hours, costs),
                 **metered_charges(decision.imported_mwh, decision.exported_mwh, costs),
             }))
     return pd.concat(output, ignore_index=True)

@@ -5,6 +5,7 @@ import numpy as np
 from .auction_stack import AUCTIONS, auction_order, make_auction_stages, prepare_auction_forecast
 from .auction_tree import PLANNING_PATHS as TREE_PATHS, AuctionPaths, solve_auction_tree
 from .ida1 import clear_bids, dispatch_after_fills
+from .settlement import high_power_export
 
 PLANNING_PATHS = 6
 MIN_EXPECTED_GAIN_EUR = 10.0
@@ -78,7 +79,8 @@ def score_orders(schedule, timeline, candidates, current, following, battery, co
             recovery = np.dot(np.abs(deviation), recovery_rate)
             scheduled_fee = np.maximum(-planned, 0).sum() * assumptions.final_import_fee_eur_mwh
             physical_cost = (physical.imported_mwh.sum() * costs.marginal_import_eur_mwh
-                             + physical.exported_mwh.sum() * costs.marginal_export_eur_mwh)
+                             + physical.exported_mwh.sum() * costs.marginal_export_eur_mwh
+                             + costs.high_power_wear_eur_mwh * high_power_export(physical.exported_mwh, hours, costs).sum())
             path_profit[s] += next_cash[s] - recovery - scheduled_fee - physical_cost
         # With six paths the worst 10% lies within the weakest path.
         scores.append((1 - risk_weight) * path_profit.mean() + risk_weight * path_profit.min())
@@ -129,5 +131,5 @@ def tree_orders(market, timeline, schedule, offered, limits, *, day, horizons, b
     return solve_auction_tree(
         schedule, auctions, battery, costs, assumptions, solver, risk_weight, terminal_tolerance,
         deficit_eur_soc=(late_price + buying + costs.marginal_import_eur_mwh) / battery.charge_efficiency,
-        surplus_eur_soc=(late_price + selling + costs.marginal_export_eur_mwh) * battery.discharge_efficiency,
+        surplus_eur_soc=(late_price + selling + costs.recovery_export_cost(battery.export_mw)) * battery.discharge_efficiency,
     )

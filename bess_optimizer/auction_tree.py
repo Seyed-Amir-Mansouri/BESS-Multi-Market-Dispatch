@@ -5,7 +5,8 @@ from dataclasses import dataclass
 import numpy as np
 import pyomo.environ as pyo
 
-from .dispatch import battery_model, load_solution
+from .dispatch import add_power_wear, battery_model, load_solution, power_wear_at
+from .settlement import high_power_export
 from .ida1 import bid_limits, price_fill_fraction
 
 PLANNING_PATHS = 8
@@ -177,6 +178,7 @@ def solve_auction_tree(schedule, auctions, battery, costs, assumptions, solver, 
                                     - tangent[t] * m.minimum_export[s, k, t])
     model.imported = pyo.Var(model.path, model.period, domain=pyo.NonNegativeReals)
     model.exported = pyo.Var(model.path, model.period, domain=pyo.NonNegativeReals)
+    add_power_wear(model, model.exported, np.full(periods, .25), costs)
     model.imported_energy = pyo.Constraint(model.path, model.period, rule=lambda m, s, t:
                                            m.imported[s, t] >= -m.position[s, stages, t])
     model.exported_energy = pyo.Constraint(model.path, model.period, rule=lambda m, s, t:
@@ -195,7 +197,7 @@ def solve_auction_tree(schedule, auctions, battery, costs, assumptions, solver, 
             for k in range(stages) for t in m.period for buy, sell in (submitted(k, s, t),)
         )
         expenses = sum((costs.marginal_import_eur_mwh + assumptions.final_import_fee_eur_mwh) * m.imported[s, t]
-                       + costs.marginal_export_eur_mwh * m.exported[s, t] for t in m.period)
+                       + costs.marginal_export_eur_mwh * m.exported[s, t] + power_wear_at(m, (s, t)) for t in m.period)
         if day_ahead_prices is not None:
             cash += sum(day_ahead_prices[s, t] * day_ahead[t] for t in m.period)
         return cash - expenses - m.recovery[s]
@@ -220,8 +222,10 @@ def solve_auction_tree(schedule, auctions, battery, costs, assumptions, solver, 
         if condition not in (pyo.TerminationCondition.optimal, pyo.TerminationCondition.maxTimeLimit):
             raise RuntimeError(f"{solver[0]} returned {condition} for the day-ahead plan")
         model.solutions.load_from(result)
+        exports = np.maximum(schedule, 0)
         expenses = ((costs.marginal_import_eur_mwh + assumptions.final_import_fee_eur_mwh) * np.maximum(-schedule, 0).sum()
-                    + costs.marginal_export_eur_mwh * np.maximum(schedule, 0).sum())
+                    + costs.marginal_export_eur_mwh * exports.sum()
+                    + costs.high_power_wear_eur_mwh * high_power_export(exports, .25, costs).sum())
         fixed_profit = day_ahead_prices @ schedule - expenses
         weights = np.clip(paths * TAIL_MASS - np.arange(paths), 0, 1)
         fixed_tail = np.dot(weights, np.sort(fixed_profit)) / weights.sum()

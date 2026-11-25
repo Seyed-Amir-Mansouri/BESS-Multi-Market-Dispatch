@@ -11,7 +11,7 @@ import pyomo.environ as pyo
 
 from .auction_calibration import rolling_quantiles
 from .auction_history import confirmed_issues, gate_times, intraday_fit_history, report_times
-from .dispatch import Battery, TradingCosts, battery_model, load_solution, make_solver, solve_dispatch
+from .dispatch import Battery, TradingCosts, battery_model, load_solution, make_solver, power_wear_at, solve_dispatch
 from .forecast import QUANTILES, fit_forecast
 from .ida1 import (
     ADAPTIVE_QUOTE_QUANTILES, BASELINE, SPREAD_FEATURES, AuctionAssumptions, clear_bids, dispatch_after_fills,
@@ -19,7 +19,7 @@ from .ida1 import (
 )
 from .market import Market
 from .omie import atomic_write
-from .settlement import energy_settlement
+from .settlement import energy_settlement, wear_charges
 from .weather import WEATHER_COLUMNS, weather_features
 
 AUCTIONS = (Market.IDA1, Market.IDA2, Market.IDA3)
@@ -234,7 +234,7 @@ def settle(rows, da, schedule, cash, battery, costs, assumptions, solver, first_
     settlement = energy_settlement(physical.imported_mwh, physical.exported_mwh, schedule,
                                    rows["imbalance_up"], rows["imbalance_down"], costs,
                                    assumptions.final_import_fee_eur_mwh)
-    wear = physical.exported_mwh * costs.wear_eur_mwh_discharged
+    wear = wear_charges(physical.exported_mwh, hours, costs)
     da_cash = da * rows["price_eur_mwh"].to_numpy()
     net = (da_cash + cash + settlement["imbalance_eur"] - settlement["final_import_fee_eur"]
            - settlement["grid_charge_eur"] - settlement["energy_tax_eur"] - wear)
@@ -264,7 +264,7 @@ def solve_auction_plan(da_prices, coefficients, battery, costs, assumptions, sol
                        fixed_day_ahead=None, prospective_volume_mwh=None, price_margin_eur_mwh=0.0):
     """Optimize a common physical schedule and its changes across auction price curves."""
     hours = np.full(len(da_prices), 0.25)
-    model = battery_model(hours, battery)
+    model = battery_model(hours, battery, costs=costs)
     model.stage = pyo.RangeSet(0, len(coefficients) - 1)
     model.buy = pyo.Var(model.stage, model.period, bounds=lambda m, s, t: (0, coefficients[s][1][t]))
     model.sell = pyo.Var(model.stage, model.period, bounds=lambda m, s, t: (0, coefficients[s][2][t]))
@@ -302,7 +302,7 @@ def solve_auction_plan(da_prices, coefficients, battery, costs, assumptions, sol
     model.objective = pyo.Objective(expr=sum(
         da_prices[t] * da_net[t] - costs.marginal_import_eur_mwh * model.charge[t]
         - assumptions.final_import_fee_eur_mwh * model.charge[t]
-        - costs.marginal_export_eur_mwh * model.discharge[t]
+        - costs.marginal_export_eur_mwh * model.discharge[t] - power_wear_at(model, t)
         + sum(coefficients[s][0][t] * (model.sell[s, t] - model.buy[s, t])
               - transaction_cost * (model.sell[s, t] + model.buy[s, t]) for s in model.stage)
         for t in model.period
@@ -397,7 +397,7 @@ def run(args):
                                           args.max_terminal_error_mwh,
                                           quote_quantiles=ADAPTIVE_QUOTE_QUANTILES if args.adaptive_quotes else (),
                                           quote_seconds=args.quote_seconds))
-        oracle_eur += float(solve_dispatch(prices, hours, battery, oracle_costs, solver).settle(prices, oracle_costs).sum())
+        oracle_eur += float(solve_dispatch(prices, hours, battery, oracle_costs, solver).settle(prices, oracle_costs, hours=hours).sum())
         auction_oracle_eur += auction_oracle(prices, timeline, stages, day, battery, costs, assumptions, solver)
     output = pd.concat(results, ignore_index=True)
     metadata = {**settings, "market": "Sequential auction replay", "solver": solver[0],

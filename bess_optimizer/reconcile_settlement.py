@@ -11,7 +11,7 @@ import pandas as pd
 from .dispatch import TradingCosts
 from .market import MADRID
 from .omie import atomic_write
-from .settlement import energy_settlement
+from .settlement import energy_settlement, high_power_export
 
 METER_FIELDS = ["scheduled_mwh", "imported_mwh", "exported_mwh"]
 STATEMENT_FIELDS = ["deviation_mwh", "imbalance_eur", "grid_charge_eur", "energy_tax_eur", "final_import_fee_eur"]
@@ -68,6 +68,9 @@ def reconcile(actual, prices, costs, final_import_fee_eur_mwh, *, afrr=False, co
     if counterfactual is not None and not afrr:
         raise ValueError("A balancing comparison requires aFRR statement fields")
     extras = AFRR_VOLUMES + AFRR_STATEMENT if afrr else []
+    subinterval_wear = afrr and costs.high_power_wear_eur_mwh > 0 and "high_power_export_mwh" in actual
+    if subinterval_wear:
+        extras = [*extras, "high_power_export_mwh"]
     data = interval_data(actual, METER_FIELDS + STATEMENT_FIELDS + extras)
     nonnegative = ["imported_mwh", "exported_mwh", *(AFRR_VOLUMES if afrr else [])]
     if (data.empty or not np.isfinite(data.to_numpy()).all()
@@ -89,9 +92,18 @@ def reconcile(actual, prices, costs, final_import_fee_eur_mwh, *, afrr=False, co
         estimated["activation_eur"] = activation_up - activation_down
         estimated["net_afrr_eur"] = estimated["reserve_eur"] + estimated["activation_eur"] - data["afrr_penalties_eur"]
         data["net_afrr_eur"] = data["reserve_eur"] + data["activation_eur"] - data["afrr_penalties_eur"]
-        data["wear_eur"] = data["exported_mwh"] * costs.wear_eur_mwh_discharged
+        if subinterval_wear:
+            high_power = data["high_power_export_mwh"].to_numpy()
+            if np.any((high_power < 0) | (high_power > exported + 1e-7)):
+                raise ValueError("Metered high-power export must be between zero and gross metered export")
+        else:
+            high_power = high_power_export(exported, .25, costs)
+        data["wear_eur"] = exported * costs.wear_eur_mwh_discharged + high_power * costs.high_power_wear_eur_mwh
         data["net_profit_after_wear_eur"] = data["energy_market_eur"] + data["net_afrr_eur"] + data["net_adjustment_eur"] - data["wear_eur"]
         extras = [*AFRR_VOLUMES, "imbalance_adjustment_mwh", "energy_market_eur", "afrr_penalties_eur", "wear_eur", "net_profit_after_wear_eur"]
+        if costs.high_power_wear_eur_mwh > 0:
+            data["high_power_export_mwh"] = high_power
+            extras.append("high_power_export_mwh")
     comparison = data[METER_FIELDS + extras].join(prices)
     fields = {}
     for name, modeled in estimated.items():
@@ -110,6 +122,9 @@ def reconcile(actual, prices, costs, final_import_fee_eur_mwh, *, afrr=False, co
         summary["afrr"] = {name: float(data[name].sum()) for name in (
             "reserve_eur", "activation_eur", "afrr_penalties_eur", "net_afrr_eur", "net_profit_after_wear_eur",
         )}
+        if costs.high_power_wear_eur_mwh > 0:
+            summary["afrr"]["power_wear_basis"] = ("metered subinterval energy" if subinterval_wear
+                                                   else "quarter-hour average power estimate")
         if counterfactual is not None:
             summary["afrr"]["energy_only_comparison"] = compare_control(data, counterfactual)
     return comparison, summary
