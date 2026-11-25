@@ -13,7 +13,7 @@ import pandas as pd
 
 from .auction_stack import AUCTIONS, STACK_LABELS, fit_auction, replay_auction_day
 from .day_ahead_horizon import (
-    CASH_LIMITED_CARRY, GUARDED_CARRY, OVERNIGHT_MARGIN_FRACTION, RECOURSE_CARRY, RESET, SCENARIO_CARRY,
+    CASH_LIMITED_CARRY, GUARDED_CARRY, OVERNIGHT_MARGIN_FRACTION, RECOURSE_CARRY, RESET, SCENARIO_CARRY, TIMED_CARRY,
 )
 from .day_ahead_study import SCENARIOS, summarize
 from .dispatch import Battery, TradingCosts, battery_for_delivery, make_solver
@@ -83,6 +83,11 @@ def replay_window(args, book):
             raise ValueError("Prepare the two-day scenario comparison before replaying those plans")
         carry_policy = RECOURSE_CARRY
         policies = {RESET: "reset", CASH_LIMITED_CARRY: "cash", SCENARIO_CARRY: "scenario", carry_policy: "carry"}
+    if args.trade_timing:
+        if "trade_weighted_forecast" not in source:
+            raise ValueError("Prepare the trade-weighted timing comparison before replaying it")
+        carry_policy = TIMED_CARRY
+        policies = {RESET: "reset", CASH_LIMITED_CARRY: "cash", carry_policy: "carry"}
     asset, costs = Battery(**source["battery"]), TradingCosts(**source["costs"])
     assumptions = AuctionAssumptions(**source["auction_assumptions"])
     continuous = replace(assumptions, quote_buffer_eur_mwh=3.)
@@ -176,10 +181,12 @@ def replay_window(args, book):
               "hindsight_seconds": args.hindsight_seconds, "recovery_window": "after last continuous close",
               "starting_and_final_soc_mwh": asset.initial_soc_mwh, "carry_policy": carry_policy,
               "overnight_margin_fraction": source.get("overnight_margin_fraction", OVERNIGHT_MARGIN_FRACTION)}
-    if args.cash_guard or args.replan_tomorrow:
+    if args.cash_guard or args.replan_tomorrow or args.trade_timing:
         report["cash_risk_budget_eur"] = source["cash_guard"]["daily_budget_eur"]
     if args.replan_tomorrow:
         report["two_day_scenarios"] = source["two_day_scenarios"]
+    if args.trade_timing:
+        report["trade_weighted_forecast"] = source["trade_weighted_forecast"]
     continuous_settings = None
     if args.archive is not None:
         with args.archive.open("rb") as handle:
@@ -219,6 +226,7 @@ def main():
     policy = parser.add_mutually_exclusive_group()
     policy.add_argument("--cash-guard", action="store_true", help="Replay the horizon's cash-limited carry candidate")
     policy.add_argument("--replan-tomorrow", action="store_true", help="Replay the matched two-day scenario policies")
+    policy.add_argument("--trade-timing", action="store_true", help="Replay the trade-weighted timing experiment")
     parser.add_argument("--solver", choices=("auto", "highs", "gurobi"), default="auto")
     parser.add_argument("--hindsight-seconds", type=float, default=0., help="Solver budget per conditional hindsight benchmark")
     args = parser.parse_args()

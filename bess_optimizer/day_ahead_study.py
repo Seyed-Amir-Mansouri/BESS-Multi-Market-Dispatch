@@ -55,12 +55,12 @@ def daily_center(values, dates):
     return (series - series.groupby(np.asarray(dates)).transform("median")).to_numpy()
 
 
-def predict_shapes(train, test, base, features):
+def predict_shapes(train, test, base, features, *, weights=None):
     target = daily_center(train["price_eur_mwh"], train["date"])
     model = lgb.train({"objective": "quantile", "alpha": 0.50, "verbosity": -1, "learning_rate": 0.045,
                        "num_leaves": 31, "min_data_in_leaf": 60, "num_threads": 2, "seed": 2026,
                        "deterministic": True, "force_col_wise": True},
-                      lgb.Dataset(train[features], label=target), num_boost_round=220)
+                      lgb.Dataset(train[features], label=target, weight=weights), num_boost_round=220)
     dates = test["date"]
     current_shape = daily_center(base, dates)
     relative = daily_center(model.predict(test[features], num_threads=2), dates)

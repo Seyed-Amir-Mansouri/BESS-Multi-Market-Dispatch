@@ -12,7 +12,7 @@ from bess_optimizer.auction_stack import STACK_LABELS
 from bess_optimizer.continuous import CONTINUOUS
 from bess_optimizer.day_ahead_horizon import (
     ALIGNED_CARRY, CARRY as TWO_DAY_PLAN, CASH_LIMITED_CARRY, GUARDED_CARRY, RECOURSE_CARRY, RESET as DAILY_RESET,
-    SCENARIO_CARRY,
+    SCENARIO_CARRY, TIMED_CARRY,
 )
 from bess_optimizer.day_ahead_study import BASELINE as DAY_AHEAD_CURRENT, REFERENCE as DAY_AHEAD_PERFECT
 from bess_optimizer.day_ahead_study import BLEND as DAY_AHEAD_SHAPE
@@ -672,13 +672,15 @@ def day_ahead_horizon() -> None:
 
     def label(path):
         report = reports[path]
-        note = " · Tomorrow forecast update" if "two_day_scenarios" in report else " · Cash limit" if "cash_guard" in report else ""
+        note = (" · Trade-weighted prices" if "trade_weighted_forecast" in report
+                else " · Tomorrow forecast update" if "two_day_scenarios" in report
+                else " · Cash limit" if "cash_guard" in report else "")
         return f"{report['first']} to {report['last']}{note}"
 
     selected = st.selectbox("Two-day planning period", paths, format_func=label)
     report = reports[selected]
     summary = report["summary"]
-    forecast_plans = [name for name in (CASH_LIMITED_CARRY, RECOURSE_CARRY, SCENARIO_CARRY, GUARDED_CARRY,
+    forecast_plans = [name for name in (CASH_LIMITED_CARRY, TIMED_CARRY, RECOURSE_CARRY, SCENARIO_CARRY, GUARDED_CARRY,
                                         ALIGNED_CARRY, TWO_DAY_PLAN) if name in summary]
     strategy = st.selectbox("Compare rolling policy", forecast_plans)
     reset, rolling, perfect = st.columns(3)
@@ -698,13 +700,19 @@ def day_ahead_horizon() -> None:
     target = report["starting_and_final_soc_mwh"]
     st.caption(f"Each strategy starts and finishes the period at {target:g} MWh. The rolling plans commit one day "
                "at a time.")
-    if strategy in (CASH_LIMITED_CARRY, RECOURSE_CARRY, SCENARIO_CARRY):
+    if strategy in (CASH_LIMITED_CARRY, RECOURSE_CARRY, SCENARIO_CARRY, TIMED_CARRY):
         st.caption(f"The day-ahead optimizer limits the average cash shortfall across the worst 10% of forecast scenarios "
                    f"to {money(report['cash_guard']['daily_budget_eur'])} versus the plan restoring the standard charge.")
     if strategy in (RECOURSE_CARRY, SCENARIO_CARRY):
         details = report["two_day_scenarios"]
         st.caption(f"The planner samples {details['scenario_count']} two-day price paths from {details['calibration_pairs']} "
                    "historical forecast pairs. The forecast-update plan can change tomorrow's schedule once a new forecast arrives.")
+    if strategy == TIMED_CARRY:
+        scores = report["trade_weighted_forecast"]["interval_scores"]
+        spread = scores[TIMED_CARRY]["selected_spread_eur_mwh"]
+        control = scores[CASH_LIMITED_CARRY]["selected_spread_eur_mwh"]
+        st.caption(f"The trade-weighted forecast selected eight cheap and eight expensive intervals per day with an average "
+                   f"realized spread of €{spread:.2f}/MWh. The current forecast selected a spread of €{control:.2f}/MWh.")
     daily = pd.read_csv(selected.with_name("daily.csv"))
     display = daily.loc[daily["strategy"].isin((DAILY_RESET, strategy))]
     chart(px.line(display, x="date", y="closing_soc_mwh", color="strategy", markers=True),
@@ -723,21 +731,23 @@ def overnight_market_study() -> None:
     def label(path):
         report = reports[path]
         markets = "Auctions and continuous" if report["continuous"] else "Four auctions"
-        note = (" · Tomorrow forecast update" if "two_day_scenarios" in report
+        note = (" · Trade-weighted prices" if "trade_weighted_forecast" in report
+                else " · Tomorrow forecast update" if "two_day_scenarios" in report
                 else " · Cash limit" if "cash_risk_budget_eur" in report else "")
         return f"{report['test_start']} to {report['test_end']} · {markets}{note}"
 
     selected = st.selectbox("Overnight market replay", paths, format_func=label)
     report = reports[selected]
     carry_policy = report.get("carry_policy", GUARDED_CARRY)
-    reset, carry = (report["summary"][name] for name in (DAILY_RESET, carry_policy))
+    experiment = carry_policy in (TIMED_CARRY, RECOURSE_CARRY)
+    control_policy = CASH_LIMITED_CARRY if experiment else DAILY_RESET
+    control, carry = (report["summary"][name] for name in (control_policy, carry_policy))
     fixed, rolling, downside = st.columns(3)
-    fixed.metric("Daily charge reset", money(reset["profit_eur"]))
-    strategy_label = {CASH_LIMITED_CARRY: "Carry with cash limit", RECOURSE_CARRY: "Carry with tomorrow's forecast update"}.get(
-        carry_policy, "Carry within the charge buffer",
-    )
-    rolling.metric(strategy_label, money(carry["profit_eur"]), money(carry["gain_eur"]))
-    change = carry["worst_10pct_eur"] - reset["worst_10pct_eur"]
+    fixed.metric("Current cash-limit plan" if experiment else DAILY_RESET, money(control["profit_eur"]))
+    strategy_label = {CASH_LIMITED_CARRY: "Carry with cash limit", RECOURSE_CARRY: "Carry with tomorrow's forecast update",
+                      TIMED_CARRY: "Carry with trade-weighted prices"}.get(carry_policy, "Carry within the charge buffer")
+    rolling.metric(strategy_label, money(carry["profit_eur"]), money(carry["profit_eur"] - control["profit_eur"]))
+    change = carry["worst_10pct_eur"] - control["worst_10pct_eur"]
     marked = carry.get("worst_10pct_with_inventory_eur")
     help_text = (f"The carry policy averaged {money(marked)} on its worst 10% of days after valuing the change "
                  "in stored energy at the forecast price." if marked is not None else None)
@@ -746,6 +756,8 @@ def overnight_market_study() -> None:
         cash, single = (report["summary"][name]["profit_eur"] for name in (CASH_LIMITED_CARRY, SCENARIO_CARRY))
         st.caption(f"The existing cash-limit plan earned {money(cash)}. The two-day scenario plan with one schedule for "
                    f"tomorrow earned {money(single)}. Both use the same battery and execute against the same market data.")
+    if "trade_weighted_forecast" in report:
+        st.caption("The two policies use the same risk limit, fees and historical trades.")
     if "hindsight_upper_eur" in carry:
         ceiling = carry["hindsight_upper_eur"]
         gap = f" The replay finished {1 - carry['profit_eur'] / ceiling:.1%} below that ceiling." if ceiling > 0 else ""
@@ -768,8 +780,9 @@ def overnight_market_study() -> None:
         if linked["fractional_lots"]:
             st.caption("This hindsight comparison allows trade fractions below the market lot size.")
     daily = pd.read_csv(selected.with_name("daily.csv")).pivot(index="date", columns="strategy", values="net_eur")
-    gain = (daily[carry_policy] - daily[DAILY_RESET]).cumsum().rename("gain_eur").reset_index()
-    chart(px.line(gain, x="date", y="gain_eur", markers=True), y="Cumulative gain from carrying charge (€)", height=280)
+    gain = (daily[carry_policy] - daily[control_policy]).cumsum().rename("gain_eur").reset_index()
+    axis = "Cumulative profit difference (€)" if experiment else "Cumulative gain from carrying charge (€)"
+    chart(px.line(gain, x="date", y="gain_eur", markers=True), y=axis, height=280)
     reserve_path = selected.with_name("overnight_reserve.json")
     if reserve_path.exists():
         reserve = json.loads(reserve_path.read_text(encoding="utf-8"))
@@ -778,11 +791,12 @@ def overnight_market_study() -> None:
             st.caption(f"{reserve['common_days']} delivery days had matched activation profiles. "
                        f"{reserve['cash_comparison_days']} days delivered the modeled awards and restored charge "
                        "under both activation orders and both overnight policies.")
-            st.caption(f"The daily reset failed {reserve['reset_failed_cases']} modeled activation cases. "
-                       f"Carry failed {reserve['carry_failed_cases']}.")
+            baseline = reserve.get("control_name", "Daily reset")
+            st.caption(f"{baseline} failed {reserve['reset_failed_cases']} modeled activation cases. "
+                       f"The candidate failed {reserve['carry_failed_cases']}.")
             if changes is not None:
                 low, high = (money(value) for value in changes)
-                st.metric("Carry effect on cash from reserve", low if low == high else f"{low} to {high}")
+                st.metric("Candidate change in reserve cash", low if low == high else f"{low} to {high}")
 
 
 def stack_study() -> None:

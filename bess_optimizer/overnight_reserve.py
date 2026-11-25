@@ -40,6 +40,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("reset", "carry", "output"):
         parser.add_argument(f"--{name}", required=True, type=Path)
+    parser.add_argument("--control-name", default="Daily reset", help="Display name for the reference reserve policy")
     args = parser.parse_args()
     if len({path.resolve() for path in (args.reset, args.carry, args.output)}) != 3:
         parser.error("Use separate reset, carry, and comparison directories")
@@ -56,7 +57,8 @@ def main():
     result = {**results, "first": pairs["date"].min() if len(pairs) else None,
               "last": pairs["date"].max() if len(pairs) else None,
               "activation_minutes": settings["activation_minutes"],
-              "profile_source": settings["activation_replay"]["profile_source"]}
+              "profile_source": settings["activation_replay"]["profile_source"],
+              "control_name": args.control_name}
     atomic_write(args.output / "overnight_reserve_cases.csv", pairs.to_csv(index=False).encode())
     atomic_write(args.output / "overnight_reserve.json", json.dumps(result, indent=2, allow_nan=False).encode())
     print(json.dumps(result, indent=2), flush=True)
