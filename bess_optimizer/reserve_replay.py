@@ -11,6 +11,7 @@ import numpy as np
 import pandas as pd
 
 from .afrr_energy import EnergyPriceLimits, backup_offers, effective_price_profile, offer_updates, rolling_offer_profile
+from .afrr_energy_hindsight import AFRR_CASH_TERMS, price_hindsight
 from .auction_stack import AUCTIONS, STACK_LABELS, fit_auction, replay_auction_day
 from .continuous_forecast_study import CALIBRATION_ARCHIVE, TRAIN_ARCHIVE, digest, reproduce_model
 from .dispatch import DELIVERY_SOC_COLUMNS, Battery, TradingCosts, battery_for_delivery, make_solver
@@ -144,6 +145,19 @@ def compare_offer_cases(cases):
     return result
 
 
+def energy_hindsight_report(cases):
+    matched = cases.groupby("date")["export_first"].nunique()
+    paired = cases.loc[cases["date"].isin(matched.index[matched.eq(2)])]
+    fields = ["backup_profit_eur", "rolling_profit_eur", "hindsight_profit_eur", "hindsight_upper_eur"]
+    totals = paired.groupby("export_first")[fields].sum()
+    gaps = totals["hindsight_profit_eur"] - totals["rolling_profit_eur"]
+    ranges = {key: [float(totals[key].min()), float(totals[key].max())] for key in fields} if len(totals) else {}
+    if len(totals):
+        ranges["opportunity_eur"] = [float(gaps.min()), float((totals["hindsight_upper_eur"] - totals["rolling_profit_eur"]).max())]
+    return {"matched_days": sorted(paired["date"].unique()), "profit_eur_ranges": ranges,
+            "worst_day_profit_eur": paired[fields].min().to_dict() if len(paired) else {}}
+
+
 def run(args):
     if bool(args.continuous_archive) != bool(args.continuous_policy):
         raise ValueError("Supply both the continuous trade archive and the recorded continuous policy")
@@ -158,6 +172,8 @@ def run(args):
         raise ValueError("aFRR energy offer sensitivity needs modeled awards and observed activation profiles")
     if args.roll_energy_offers and not args.energy_price_limits:
         raise ValueError("Rolling aFRR energy offers require --energy-price-limits")
+    if args.energy_price_hindsight and not args.roll_energy_offers:
+        raise ValueError("The aFRR energy price benchmark requires --roll-energy-offers")
     with (ZipFile(args.continuous_archive) if args.continuous_archive else nullcontext()) as tape:
         run_replay(args, tape)
 
@@ -243,6 +259,7 @@ def run_replay(args, book):
     feedback_cases, feedback_decisions, feedback_intervals = [], [], []
     corrective_cases, corrective_decisions = [], []
     energy_quotes, energy_cases, updated_quotes, rolling_cases = [], [], [], []
+    price_hindsight_cases, hindsight_quotes = [], []
     if energy_limits is not None:
         proof = pd.read_csv(args.reserve / "reserve_daily.csv")
         issue_times = proof.loc[proof["duration_minutes"].eq(args.minutes)].set_index("date")["last_position_issue_utc"]
@@ -389,6 +406,26 @@ def run_replay(args, book):
                                               "price_policy_change_eur": rolled["energy_delta_eur"] - priced["energy_delta_eur"]})
                         if delivery_date == profile_date:
                             updated_quotes.extend({**keys, **entry} for entry in bid_ledger)
+                            if args.energy_price_hindsight and rolled["fully_delivered"] and priced["fully_delivered"]:
+                                price_bound, oracle = price_hindsight(direct_protected, awarded, profile, battery, costs,
+                                                                      recovery, energy_limits, solver, export_first=export_first)
+                                if price_bound.feasible_eur is None:
+                                    raise RuntimeError("The aFRR price benchmark did not find a feasible set of offers")
+                                metered_base = direct_protected[list(AFRR_CASH_TERMS[1:])].sum().to_numpy() @ [1, -1, -1, -1]
+                                fixed_cash = base_profit - metered_base
+                                best = float(fixed_cash + price_bound.feasible_eur)
+                                policy = rolling_cases[-1]
+                                if best < max(policy["backup_profit_eur"], policy["rolling_profit_eur"]) - .01:
+                                    raise RuntimeError("The aFRR price benchmark excluded a paired replay strategy")
+                                price_hindsight_cases.append({**keys, "backup_profit_eur": policy["backup_profit_eur"],
+                                                              "rolling_profit_eur": policy["rolling_profit_eur"],
+                                                              "hindsight_profit_eur": best,
+                                                              "hindsight_upper_eur": float(fixed_cash + price_bound.upper_eur)})
+                                accepted, _ = effective_price_profile(profile, oracle)
+                                hindsight_quotes.extend({**keys, "delivery_utc": periods[t], "direction": "up" if side == 0 else "down",
+                                                         "offered_mw": awarded[t, side], "limit_eur_mwh": oracle[t, side],
+                                                         "requested_mwh": QUARTER_HOURS * awarded[t, side] * accepted[t, side]}
+                                                        for t, side in np.argwhere(awarded > 0))
                 if delivery_date == profile_date:
                     activation_intervals.append(ledger.assign(**keys))
                     if args.soc_feedback:
@@ -515,6 +552,15 @@ def run_replay(args, book):
                                                                           if row["limit_eur_mwh"] != row["backup_eur_mwh"])}
             atomic_write(args.output / "afrr_energy_updates.csv", pd.DataFrame(updated_quotes).to_csv(index=False).encode("utf-8"))
             atomic_write(args.output / "afrr_energy_rolling_cases.csv", cases.to_csv(index=False).encode("utf-8"))
+            if args.energy_price_hindsight:
+                if not price_hindsight_cases:
+                    raise ValueError("No same-day activation profiles could be matched for aFRR price hindsight")
+                bounds = pd.DataFrame(price_hindsight_cases)
+                report["energy_price_hindsight"] = energy_hindsight_report(bounds)
+                if not report["energy_price_hindsight"]["matched_days"]:
+                    raise ValueError("The aFRR price benchmark needs both activation orders on at least one delivery date")
+                atomic_write(args.output / "afrr_energy_price_hindsight.csv", bounds.to_csv(index=False).encode("utf-8"))
+                atomic_write(args.output / "afrr_energy_price_hindsight_quotes.csv", pd.DataFrame(hindsight_quotes).to_csv(index=False).encode("utf-8"))
     if args.soc_feedback:
         if not feedback_cases:
             raise ValueError("Charge feedback requires at least one matched same-day activation path")
@@ -584,6 +630,7 @@ def main():
     parser.add_argument("--energy-price-limits", type=Path,
                         help="JSON bounds for the aFRR backup energy offer price sensitivity")
     parser.add_argument("--roll-energy-offers", action="store_true", help="Test repricing aFRR energy at its final update window")
+    parser.add_argument("--energy-price-hindsight", action="store_true", help="Solve hindsight for aFRR energy prices at fixed awards and trades")
     parser.add_argument("--soc-feedback", action="store_true", help="Compare trading with simulated charge observations at each decision")
     correction = parser.add_mutually_exclusive_group()
     correction.add_argument("--corrective-trades", action="store_true", help="Test risk-reducing bids when the charge guard flags existing commitments")

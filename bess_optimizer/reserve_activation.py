@@ -74,6 +74,12 @@ def daily_profiles(stamps, volumes, public_award, rates):
     return profiles, excluded, int((valid & (utilization > 1 + 1e-9)).sum())
 
 
+def recovery_soc_bounds(battery, hours_left):
+    floor = max(0., battery.target_soc_mwh - hours_left * battery.import_mw * battery.charge_efficiency)
+    ceiling = min(battery.usable_mwh, battery.target_soc_mwh + hours_left * battery.export_mw / battery.discharge_efficiency)
+    return floor, ceiling
+
+
 def activation_dispatch(schedule, awards, fractions, battery, recovery_start, *, export_first, power_wear=None):
     """Follow each requested sub-interval within physical limits and record every shortfall."""
     count = len(schedule)
@@ -86,15 +92,13 @@ def activation_dispatch(schedule, awards, fractions, battery, recovery_start, *,
     imported, exported, end_soc = np.zeros((3, count))
     delivered = np.zeros_like(awards, dtype=float)
     requested = awards * fractions * QUARTER_HOURS
-    target = battery.target_soc_mwh
     soc = lowest = highest = battery.initial_soc_mwh
     for period, scheduled in enumerate(schedule):
         baseline = scheduled / QUARTER_HOURS
         if period >= recovery_start:
             hours_left = (count - period - 1) * QUARTER_HOURS
             # Follow the energy position while the remaining periods can still restore the target.
-            min_soc = max(0., target - hours_left * battery.import_mw * battery.charge_efficiency)
-            max_soc = min(battery.usable_mwh, target + hours_left * battery.export_mw / battery.discharge_efficiency)
+            min_soc, max_soc = recovery_soc_bounds(battery, hours_left)
             min_power = (soc - max_soc) / QUARTER_HOURS
             max_power = (soc - min_soc) / QUARTER_HOURS
             min_power *= battery.discharge_efficiency if min_power >= 0 else 1 / battery.charge_efficiency

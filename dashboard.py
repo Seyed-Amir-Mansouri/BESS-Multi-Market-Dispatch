@@ -416,7 +416,9 @@ def afrr_energy_offer_study() -> None:
         if "energy_offer_sensitivity" not in run:
             continue
         window = run["first"], run["last"], run["energy_offer_sensitivity"]["profile_source"]
-        if window not in reports or "rolling_energy_offers" in run:
+        previous = reports.get(window)
+        report_fields = ("energy_price_hindsight", "rolling_energy_offers")
+        if previous is None or tuple(key in run for key in report_fields) > tuple(key in previous[1] for key in report_fields):
             reports[window] = path, run
     if not reports:
         return
@@ -456,6 +458,17 @@ def afrr_energy_offer_study() -> None:
         ledger = path.with_name("afrr_energy_updates.csv")
         if ledger.exists():
             st.download_button("Download rolling energy quotes", ledger.read_bytes(), file_name=ledger.name, mime="text/csv")
+    hindsight = run.get("energy_price_hindsight")
+    if hindsight:
+        income = hindsight["profit_eur_ranges"]
+        extra = income["opportunity_eur"]
+        rolling_profit, reference, upside = st.columns(3)
+        rolling_profit.metric("Rolling strategy on hindsight dates", money(income["rolling_profit_eur"][0]))
+        reference.metric("Best profit from choosing aFRR prices", money(income["hindsight_profit_eur"][0]))
+        upside.metric("Additional profit from bid prices", money(extra[0]) if abs(extra[1] - extra[0]) < .01 else (
+            f"{money(extra[0])} to {money(extra[1])}"))
+        st.caption(f"{len(hindsight['matched_days'])} matched days. Hindsight changes only aFRR energy bid prices. "
+                   "Both strategies use the same capacity awards, energy trades, recovery rule and historical activation proxy.")
 
 
 def charge_feedback_study() -> None:
