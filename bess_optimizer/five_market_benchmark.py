@@ -97,10 +97,12 @@ def quote_tiers(pairs, side):
     return tuple(tiers)
 
 
-def continuous_batches(timeline, tape, start, stop, anchor, battery, assumptions, slippage, *, quote_levels=()):
+def continuous_batches(timeline, tape, start, stop, anchor, battery, assumptions, slippage, *, quote_levels=(), price_model=None):
     windows = continuous_windows(timeline, tape, start, stop, anchor, assumptions.opposing_volume_share,
                                  use_recent=True, require_reopening_prints=True)
-    for decision, estimates, volume, _, closes in windows:
+    for decision, estimates, volume, observed, closes in windows:
+        if price_model is not None:
+            _, estimates, _ = price_model.predict_window(timeline, decision, stop, closes, anchor, estimates, volume, observed)
         limits = [auction_quote_limits(estimates, assumptions, q) for q in (None, *quote_levels)]
         buy_mw, sell_mw = submitted_caps(volume, battery, assumptions)
         orders = []
@@ -122,7 +124,7 @@ def continuous_batches(timeline, tape, start, stop, anchor, battery, assumptions
 
 
 def available_batches(day, timeline, stages, tape, anchor, battery, auctions, continuous, slippage, *, reserve_known_at=None,
-                      quote_quantiles=(), continuous_quote_levels=()):
+                      quote_quantiles=(), continuous_quote_levels=(), continuous_model=None):
     earliest = stages[Market.IDA1][day][0]
     issue = confirmed_issues(earliest["volume_report_issued_at"], Market.DAY_AHEAD.auction_gate(day.date()))
     da_published = issue.max() if issue.notna().all() else pd.NaT
@@ -135,7 +137,8 @@ def available_batches(day, timeline, stages, tape, anchor, battery, auctions, co
             if reserve_known_at is not None:
                 start = max(start, reserve_known_at)
             yield from continuous_batches(timeline, tape, start, gate, anchor,
-                                          battery, continuous, slippage, quote_levels=continuous_quote_levels)
+                                          battery, continuous, slippage, quote_levels=continuous_quote_levels,
+                                          price_model=continuous_model)
         orders = () if reserve_known_at is not None and market == Market.IDA1 else auction_opportunities(
             stage, timeline, battery, auctions, quote_quantiles=quote_quantiles,
         )
@@ -147,7 +150,8 @@ def available_batches(day, timeline, stages, tape, anchor, battery, auctions, co
     if pd.notna(da_published):
         last = pd.Timestamp(continuous_gate(timeline[-1]))
         yield from continuous_batches(timeline, tape, max(reopening, da_published), last, anchor,
-                                      battery, continuous, slippage, quote_levels=continuous_quote_levels)
+                                      battery, continuous, slippage, quote_levels=continuous_quote_levels,
+                                      price_model=continuous_model)
 
 
 def reserve_meter(model, t, scheduled, reserve, battery, costs):

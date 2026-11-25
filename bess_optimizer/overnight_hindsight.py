@@ -13,13 +13,15 @@ import pandas as pd
 import pyomo.environ as pyo
 
 from .auction_stack import AUCTIONS, STACK_LABELS, fit_auction
+from .continuous_forecast import fit_archives
+from .continuous_forecast_study import digest
 from .day_ahead_horizon import GUARDED_CARRY, OVERNIGHT_MARGIN_FRACTION
 from .dispatch import Battery, TradingCosts, battery_for_delivery, make_solver
 from .five_market_benchmark import TradingBatch, available_batches, build_benchmark, solve_benchmark_model
 from .ida1 import AuctionAssumptions, BASELINE
 from .market import Market, continuous_gate
 from .omie import atomic_write
-from .rolling_continuous import RECENT, archive_days, read_tape
+from .rolling_continuous import CALIBRATED, RECENT, archive_days, read_tape
 
 
 @dataclass(frozen=True)
@@ -95,9 +97,69 @@ def compare(days, block_days, bounds, battery, costs, fee, tolerance, solver, *,
     return pd.DataFrame(records)
 
 
-def load_days(args, report, metadata, battery, auctions, bounds):
-    data = pd.read_csv(args.replay / "carry" / "dispatch.csv", parse_dates=["date"])
+def load_dispatch(path):
+    data = pd.read_csv(path / "dispatch.csv", parse_dates=["date"])
     data["delivery_utc"] = pd.to_datetime(data["delivery_utc"], utc=True, format="mixed")
+    return data
+
+
+def match_continuous_study(args, metadata, hashes, actual):
+    study = args.continuous_study
+    audit = json.loads((study / "continuous_forecast_study.json").read_text(encoding="utf-8"))
+    settings = json.loads((study / "run.json").read_text(encoding="utf-8"))
+    keys = ("test_start", "test_end", "train_end", "calibration_end", "battery", "costs", "forecast_mode", "rolling_continuous")
+    if (audit["source_replay"] != "carry" or any(settings[key] != metadata[key] for key in keys)
+            or any(settings["auction_stack"].get(key) != metadata["auction_stack"].get(key)
+                   for key in ("assumptions", "risk_weight", "max_terminal_error_mwh", "quote_quantiles"))):
+        raise ValueError("The calibrated study must use the same overnight schedule, auction settings and timeline")
+    config = metadata["rolling_continuous"]
+    sources = {**hashes, "archive": config["archive_sha256"], "train_archive": digest(args.train_archive),
+               "calibration_archive": digest(args.calibration_archive)}
+    if sources != audit["inputs_sha256"]:
+        raise ValueError("The calibrated benchmark needs the same fitting and market archives as the forecast study")
+    model, fit = fit_archives(args.train_archive, args.calibration_archive, actual, config["volume_share"],
+                              pd.Timestamp(metadata["test_start"]))
+    if fit != audit["fit"]:
+        raise ValueError("The fitted continuous model must reproduce the saved training and calibration windows")
+    orders = pd.read_csv(study / "orders.csv")
+    orders = orders.loc[orders["strategy"].eq(CALIBRATED)].copy()
+    for key in ("delivery_utc", "decision_utc"):
+        orders[key] = pd.to_datetime(orders[key], utc=True, format="mixed")
+    if (orders[["delivery_utc", "decision_utc"]].isna().any().any()
+            or orders.duplicated(["delivery_utc", "decision_utc"]).any()
+            or not np.isfinite(orders[["filled_mwh", "limit_eur_mwh"]]).all().all()
+            or int(orders["filled_mwh"].ne(0).sum()) != audit["summary"][CALIBRATED].get("filled_orders", 0)):
+        raise ValueError("The calibrated order ledger must contain finite, unique recorded quotes")
+    return load_dispatch(study), orders, model, audit
+
+
+def check_continuous_fills(day, timeline, baseline, delivered, batches, orders, fee):
+    """Confirm that the benchmark can settle every recorded fill at its original limit."""
+    by_window = {(batch.time, order.period): order for batch in batches if batch.market == "Continuous" for order in batch.orders}
+    positions = timeline.get_indexer(orders["delivery_utc"])
+    if (positions < 0).any():
+        raise ValueError("A calibrated order is outside the benchmark delivery timeline")
+    volume = np.zeros(len(timeline))
+    for period, row in zip(positions, orders.itertuples(), strict=True):
+        if not row.filled_mwh:
+            continue
+        opportunity = by_window.get((row.decision_utc, period))
+        if opportunity is not None:
+            cap, price = ((opportunity.sell_mwh, opportunity.sell_credit + fee) if row.filled_mwh > 0
+                          else (opportunity.buy_mwh, opportunity.buy_cost - fee))
+            if abs(row.filled_mwh) <= cap + 1e-8 and abs(row.limit_eur_mwh - price) < 1e-8:
+                volume[period] += row.filled_mwh
+                continue
+        raise ValueError(f"{day:%Y-%m-%d}: the calibrated benchmark cannot reproduce a recorded continuous fill")
+    base_position = baseline["exported_mwh"].to_numpy() - baseline["imported_mwh"].to_numpy()
+    auction_fills = delivered[[f"ida{i}_filled_mwh" for i in (1, 2, 3)]].sum(axis=1).to_numpy()
+    if (not np.allclose(base_position * baseline["price_eur_mwh"], delivered["da_trade_eur"].to_numpy(), atol=1e-6, rtol=0)
+            or not np.allclose(base_position + auction_fills + volume, delivered["scheduled_mwh"], atol=1e-6, rtol=0)):
+        raise ValueError(f"{day:%Y-%m-%d}: calibrated order fills do not reconcile to the benchmark's starting position")
+
+
+def load_days(args, report, metadata, battery, auctions, bounds):
+    data = load_dispatch(args.replay / "carry")
     inputs = {name: getattr(args, name) for name in ("auctions", "esios", "gas")}
     hashes = {}
     for name, path in inputs.items():
@@ -116,9 +178,13 @@ def load_days(args, report, metadata, battery, auctions, bounds):
     if bool(config) != bool(args.archive) or bool(config) != report["continuous"]:
         raise ValueError("Match the trade archive to the energy markets in the overnight replay")
     if config:
-        with args.archive.open("rb") as handle:
-            if hashlib.file_digest(handle, "sha256").hexdigest() != config["archive_sha256"]:
-                raise ValueError("The hindsight benchmark needs the same trade archive as the replay")
+        if digest(args.archive) != config["archive_sha256"]:
+            raise ValueError("The hindsight benchmark needs the same trade archive as the replay")
+    model, audit = None, None
+    if args.continuous_study:
+        if not config:
+            raise ValueError("The calibrated study needs a replay covering continuous trading")
+        study_data, orders, model, audit = match_continuous_study(args, metadata, hashes, actual)
     da_rows = data.loc[data["strategy"].eq(BASELINE)].sort_values("delivery_utc")
     forecast = data.loc[data["strategy"].eq(RECENT if config else STACK_LABELS[-1])]
     daily = forecast.groupby("date")["net_eur"].sum()
@@ -129,6 +195,15 @@ def load_days(args, report, metadata, battery, auctions, bounds):
         raise ValueError("The replay must cover the complete contiguous benchmark window")
     if abs(daily.sum() - report["summary"][report["carry_policy"]]["profit_eur"]) > .02:
         raise ValueError("The replay dispatch does not match its reported profit")
+    if audit is not None:
+        control = study_data.loc[study_data["strategy"].eq(RECENT)].groupby("date")["net_eur"].sum()
+        forecast = study_data.loc[study_data["strategy"].eq(CALIBRATED)]
+        candidate = forecast.groupby("date")["net_eur"].sum()
+        if (not control.index.equals(expected) or not np.allclose(control, daily, atol=.02, rtol=0)
+                or not candidate.index.equals(expected) or not orders["delivery_utc"].isin(da_rows["delivery_utc"]).all()
+                or abs(candidate.sum() - audit["summary"][CALIBRATED]["profit_eur"]) > .02):
+            raise ValueError("The calibrated study must account for the same delivery days and reference trades")
+        daily = candidate
     days = []
     opening = battery.initial_soc_mwh
     with ZipFile(args.archive) if config else nullcontext() as book:
@@ -157,13 +232,17 @@ def load_days(args, report, metadata, battery, auctions, bounds):
                 tape, _ = read_tape(book, names[day], timeline, prior_session=previous)
             batches = tuple(available_batches(day, timeline, stages, tape, prices, battery, auctions, continuous,
                                               config["slippage_eur_mwh"] if config else 0.,
-                                              quote_quantiles=tuple(metadata["auction_stack"].get("quote_quantiles", ()))))
+                                              quote_quantiles=tuple(metadata["auction_stack"].get("quote_quantiles", ())),
+                                              continuous_model=model))
+            if model is not None:
+                check_continuous_fills(day, timeline, rows, delivered, batches,
+                                       orders.loc[orders["delivery_utc"].isin(timeline)], continuous.fee_eur_mwh)
             recovery = timeline.searchsorted(pd.Timestamp(continuous_gate(timeline[-1])))
             days.append(DeliveryDay(day, prices, up, down, batches, recovery, opening, target, float(daily.at[day])))
             opening = target
     if abs(opening - battery.target_soc_mwh) > 1e-6:
         raise ValueError("Reference replay must finish at the common final charge")
-    return days, config, hashes
+    return days, config, hashes, audit
 
 
 def run(args):
@@ -179,7 +258,7 @@ def run(args):
     bounds = max(0., battery.initial_soc_mwh - margin), min(battery.usable_mwh, battery.initial_soc_mwh + margin)
     solver = make_solver(args.solver)
     solver[1].options["TimeLimit" if solver[0] == "gurobi" else "time_limit"] = args.time_limit
-    days, config, hashes = load_days(args, report, metadata, battery, auctions, bounds)
+    days, config, hashes, audit = load_days(args, report, metadata, battery, auctions, bounds)
     results = compare(days, args.block_days, bounds, battery, costs, auctions.final_import_fee_eur_mwh,
                       spec["max_terminal_error_mwh"], solver, fractional_lots=args.fractional_lots)
     strategy, feasible, upper = (float(results[name].sum()) for name in
@@ -194,6 +273,10 @@ def run(args):
               "overnight_soc_bounds_mwh": bounds, "begin_soc_mwh": battery.initial_soc_mwh,
               "end_soc_mwh": battery.target_soc_mwh, "block_days": args.block_days, "solver": solver[0],
               "time_limit_per_solve_seconds": args.time_limit}
+    if audit is not None:
+        output.update(continuous_study=args.continuous_study.name, continuous_quote_policy=CALIBRATED,
+                      verified_continuous_fills=audit["summary"][CALIBRATED].get("filled_orders", 0),
+                      continuous_fit=audit["fit"], continuous_study_inputs_sha256=audit["inputs_sha256"])
     atomic_write(args.output / "overnight_hindsight_blocks.csv", results.to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "overnight_hindsight.json", json.dumps(output, indent=2, allow_nan=False).encode("utf-8"))
     print(json.dumps(output, indent=2), flush=True)
@@ -203,6 +286,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--replay", type=Path, required=True)
     parser.add_argument("--archive", type=Path)
+    parser.add_argument("--continuous-study", type=Path, help="Compare the saved calibrated continuous policy at its own order limits")
+    parser.add_argument("--train-archive", type=Path, default=Path("data/raw/continuous/trades_202606.zip"))
+    parser.add_argument("--calibration-archive", type=Path, default=Path("data/raw/continuous/trades_202607.zip"))
     parser.add_argument("--output", type=Path, required=True)
     for name in ("auctions", "esios", "gas"):
         file = {"auctions": "omie", "esios": "esios", "gas": "mibgas"}[name]

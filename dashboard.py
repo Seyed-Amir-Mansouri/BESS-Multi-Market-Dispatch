@@ -766,7 +766,7 @@ def overnight_market_study() -> None:
                    f"commitments, with realized intraday prices and modeled trade limits.{gap}")
     linked_reports = [json.loads(path.read_text(encoding="utf-8"))
                       for path in (ROOT / "runs").glob("*/overnight_hindsight.json")]
-    matched = [item for item in linked_reports if item["replay"] == selected.parent.name
+    matched = [item for item in linked_reports if item["replay"] == selected.parent.name and "continuous_study" not in item
                and abs(item["strategy_eur"] - carry["profit_eur"]) < .02]
     if matched:
         linked = min(matched, key=lambda item: (item["hindsight_upper_eur"] - item["hindsight_feasible_eur"]))
@@ -896,6 +896,17 @@ def continuous_forecast_study() -> None:
     learned.metric("Calibrated policy", money(candidate["profit_eur"]), money(candidate["gain_eur"]))
     tail_change = candidate["worst_10pct_eur"] - base["worst_10pct_eur"]
     tail.metric("Calibrated worst 10% of days", money(candidate["worst_10pct_eur"]), money(tail_change))
+    hindsight = [json.loads(path.read_text(encoding="utf-8"))
+                 for path in (ROOT / "runs").glob("*/overnight_hindsight.json")]
+    matched = [item for item in hindsight if item.get("continuous_study") == selected.parent.name
+               and abs(item["strategy_eur"] - candidate["profit_eur"]) < .02 and item["gap_fraction_range"] is not None]
+    if matched:
+        linked = min(matched, key=lambda item: item["hindsight_upper_eur"] - item["hindsight_feasible_eur"])
+        low, high = linked["gap_fraction_range"]
+        st.metric("Calibrated five-market gap to perfect foresight", f"{low:.1%}–{high:.1%}")
+        st.caption(f"Perfect foresight uses the calibrated policy’s continuous order prices and can replan trades in all "
+                   f"five energy markets. The best linked plan earned {money(linked['hindsight_feasible_eur'])} and the "
+                   f"solver’s ceiling was {money(linked['hindsight_upper_eur'])}. The comparison covers energy trading.")
     baseline_score, modeled_score = (run["scores"][name] for name in (RECENT, CALIBRATED))
     st.caption(f"Average price error was €{baseline_score['median_mae_eur_mwh']:.2f}/MWh with recent trades "
                f"and €{modeled_score['median_mae_eur_mwh']:.2f}/MWh with calibration. Both policies began with the same "

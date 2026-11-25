@@ -1,14 +1,16 @@
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pandas as pd
 from pyomo.opt import SolverResults, TerminationCondition
 
 from bess_optimizer.dispatch import Battery, TradingCosts, make_solver
-from bess_optimizer.five_market_benchmark import FixedReserve, Opportunity, TradingBatch, auction_opportunities, solve_benchmark
+from bess_optimizer.five_market_benchmark import (
+    FixedReserve, Opportunity, TradingBatch, auction_opportunities, continuous_batches, solve_benchmark,
+)
 from bess_optimizer.ida1 import AuctionAssumptions
-from bess_optimizer.overnight_hindsight import DeliveryDay, compare
+from bess_optimizer.overnight_hindsight import DeliveryDay, check_continuous_fills, compare
 from bess_optimizer.reserve_activation import activation_ledger
 
 
@@ -48,6 +50,38 @@ class FiveMarketBenchmarkTest(unittest.TestCase):
         self.assertEqual(auction_opportunities(stage, timeline, Battery(), assumptions), ())
         quotes = auction_opportunities(stage, timeline, Battery(), assumptions, quote_quantiles=(.90,))
         self.assertEqual([quote.buy_mwh for quote in quotes], [1., 1.])
+
+    def test_hindsight_can_fill_at_the_calibrated_limit(self):
+        decision = pd.Timestamp("2026-08-03T20:00:00Z")
+        timeline = pd.DatetimeIndex([decision + pd.Timedelta(hours=2)])
+        expiry = decision + pd.Timedelta(minutes=30)
+        stamp = (decision + pd.Timedelta(seconds=4)).value
+        tape = {0: (np.array([stamp]), np.array([106.]), np.array([4.]))}
+        volume = np.array([[4., 4.]])
+        window = decision, np.full((1, 9), 150.), volume, {0: decision - pd.Timedelta(minutes=2)}, pd.DatetimeIndex([expiry])
+        quote = Mock(predict_window=Mock(return_value=(None, np.full((1, 9), 100.), None)))
+        args = (timeline, tape, decision, expiry, np.array([150.]), Battery(),
+                AuctionAssumptions(opposing_volume_share=1., quote_buffer_eur_mwh=3.), 2.)
+        with patch("bess_optimizer.five_market_benchmark.continuous_windows", return_value=[window]):
+            recent, = continuous_batches(*args)
+            calibrated, = continuous_batches(*args, price_model=quote)
+        self.assertEqual(recent.orders[0].sell_mwh, 0.)
+        self.assertAlmostEqual(calibrated.orders[0].sell_credit, 96.90)
+        self.assertEqual(calibrated.orders[0].sell_mwh, 1.)
+
+    def test_calibrated_fill_audit_requires_the_same_limit_and_position(self):
+        day = pd.Timestamp("2026-08-03T00:00:00Z")
+        timeline = pd.DatetimeIndex([day + pd.Timedelta(hours=2)])
+        baseline = pd.DataFrame({"exported_mwh": [1.], "imported_mwh": [0.], "price_eur_mwh": [40.]})
+        delivered = pd.DataFrame({"ida1_filled_mwh": [-.025], "ida2_filled_mwh": [0.], "ida3_filled_mwh": [0.],
+                                  "da_trade_eur": [40.], "scheduled_mwh": [1.025]})
+        batches = [TradingBatch(day, (Opportunity(0, 0., .1, 0., 96.9),), "Continuous")]
+        orders = pd.DataFrame({"delivery_utc": timeline, "decision_utc": [day], "filled_mwh": [.05], "limit_eur_mwh": [97.]})
+        check_continuous_fills(day, timeline, baseline, delivered, batches, orders, .1)
+        with self.assertRaisesRegex(ValueError, "cannot reproduce a recorded continuous fill"):
+            check_continuous_fills(day, timeline, baseline, delivered, batches, orders.assign(limit_eur_mwh=96.), .1)
+        with self.assertRaisesRegex(ValueError, "do not reconcile"):
+            check_continuous_fills(day, timeline, baseline, delivered, batches, orders.iloc[:0], .1)
 
     def test_unpublished_auction_blocks_trading_until_confirmation(self):
         first = pd.Timestamp("2026-08-03T17:00:00Z")

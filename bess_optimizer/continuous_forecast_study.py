@@ -11,7 +11,7 @@ import numpy as np
 import pandas as pd
 
 from .auction_stack import AUCTIONS, STACK_LABELS, fit_auction
-from .continuous_forecast import SCENARIOS, collect_windows, expiry_cutoff, fit_endpoints, fit_model, score_windows
+from .continuous_forecast import SCENARIOS, collect_windows, fit_archives, score_windows
 from .day_ahead_study import summarize
 from .dispatch import Battery, TradingCosts, battery_for_delivery, make_solver
 from .ida1 import AuctionAssumptions, BASELINE
@@ -42,15 +42,7 @@ def run(args):
     auctions["date"] = auctions["delivery_utc"].dt.tz_convert(MADRID).dt.tz_localize(None).dt.normalize()
     share = config["volume_share"]
     first, last = (pd.Timestamp(metadata[key]) for key in ("test_start", "test_end"))
-    with ZipFile(args.train_archive) as book:
-        train, _ = collect_windows(book, auctions, share)
-        print(f"Collected {len(train)} training windows", flush=True)
-    with ZipFile(args.calibration_archive) as book:
-        calibration, _ = collect_windows(book, auctions, share)
-        calibration_start = min(archive_days(book))
-        print(f"Collected {len(calibration)} calibration windows", flush=True)
-    train, calibration = fit_endpoints(train, calibration, calibration_start, first)
-    model = fit_model(train, calibration, share)
+    model, audit = fit_archives(args.train_archive, args.calibration_archive, auctions, share, first)
     dispatch = pd.read_csv(args.baseline / "dispatch.csv", parse_dates=["date"])
     dispatch["delivery_utc"] = pd.to_datetime(dispatch["delivery_utc"], utc=True, format="mixed")
     reference = dispatch.loc[dispatch["strategy"].eq(BASELINE)].sort_values("delivery_utc")
@@ -111,10 +103,6 @@ def run(args):
     for strategy, rows in order_table.groupby("strategy"):
         summary[strategy].update(orders=len(rows), filled_orders=int(rows["filled_mwh"].ne(0).sum()),
                                  filled_mwh=float(rows["filled_mwh"].abs().sum()))
-    audit = {}
-    for label, frame, cutoff in (("training", train, expiry_cutoff(calibration_start)), ("calibration", calibration, expiry_cutoff(first))):
-        audit[label] = {"first": frame["date"].min().date().isoformat(), "last": frame["date"].max().date().isoformat(),
-                        "windows": len(frame), "last_outcome_utc": frame["expiry"].max().isoformat(), "cutoff_utc": cutoff.isoformat()}
     report = {"first": first.date().isoformat(), "last": last.date().isoformat(), "days": len(expected), "tape_windows": len(test),
               "liquid_windows": int(test["active"].sum()), "scores": scores, "summary": summary, "fit": audit,
               "inputs_sha256": hashes, "scenarios": SCENARIOS, "solver": solver[0], "source_replay": args.baseline.name}

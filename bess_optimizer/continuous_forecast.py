@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass
 from statistics import NormalDist
+from zipfile import ZipFile
 
 import lightgbm as lgb
 import numpy as np
@@ -113,6 +114,23 @@ def fit_endpoints(train, calibration, first_calibration, first_test):
     return train.loc[train["expiry"].le(first_cut)], calibration.loc[calibration["expiry"].le(final_cut)]
 
 
+def fit_archives(training_archive, calibration_archive, auctions, share, first_test):
+    dated = auctions.assign(date=auctions["delivery_utc"].dt.tz_convert(MADRID).dt.tz_localize(None).dt.normalize())
+    with ZipFile(training_archive) as book:
+        train, _ = collect_windows(book, dated, share)
+    with ZipFile(calibration_archive) as book:
+        calibration, _ = collect_windows(book, dated, share)
+        first_calibration = min(archive_days(book))
+    train, calibration = fit_endpoints(train, calibration, first_calibration, first_test)
+    audit = {}
+    for label, frame, cutoff in (("training", train, expiry_cutoff(first_calibration)),
+                                 ("calibration", calibration, expiry_cutoff(first_test))):
+        audit[label] = {"first": frame["date"].min().date().isoformat(), "last": frame["date"].max().date().isoformat(),
+                        "windows": len(frame), "last_outcome_utc": frame["expiry"].max().isoformat(),
+                        "cutoff_utc": cutoff.isoformat()}
+    return fit_model(train, calibration, share), audit
+
+
 def sigmoid(logits):
     return 1 / (1 + np.exp(-np.clip(logits, -50., 50.)))
 
@@ -158,12 +176,16 @@ class ContinuousPriceModel:
         logits = self.activity_model.predict(features[FEATURES], raw_score=True, num_threads=1)
         return np.sort(self.raw_prices(features) + self.offsets, axis=1), sigmoid(logits + self.liquidity_offset)
 
-    def __call__(self, timeline, decision, stop, closes, anchor, estimates, volume, observed):
+    def predict_window(self, timeline, decision, stop, closes, anchor, estimates, volume, observed):
         features = window_features(timeline, decision, stop, closes, anchor, estimates, volume, observed, self.share)
         prices, chances = self.predict(features)
-        indices = features.index
         quantiles = estimates.copy()
-        quantiles[indices] = prices
+        quantiles[features.index] = prices
+        return features, quantiles, chances
+
+    def __call__(self, timeline, decision, stop, closes, anchor, estimates, volume, observed):
+        features, quantiles, chances = self.predict_window(timeline, decision, stop, closes, anchor, estimates, volume, observed)
+        indices = features.index
         paths = np.broadcast_to(anchor, (SCENARIOS, len(timeline))).copy()
         active = np.zeros_like(paths, dtype=bool)
         lead = features["lead"].to_numpy() - LEADS.start
@@ -171,7 +193,7 @@ class ContinuousPriceModel:
         normals = rng.multivariate_normal(np.zeros(len(lead)), self.correlation[np.ix_(lead, lead)], size=SCENARIOS)
         cdf = NormalDist().cdf
         ranks = np.fromiter(map(cdf, normals.flat), dtype=float, count=normals.size).reshape(normals.shape)
-        paths[:, indices] = np.column_stack([np.interp(ranks[:, i], QUANTILES, prices[i]) for i in range(len(lead))])
+        paths[:, indices] = np.column_stack([np.interp(ranks[:, i], QUANTILES, quantiles[t]) for i, t in enumerate(indices)])
         active[:, indices] = rng.random(ranks.shape) < chances
         return quantiles, paths, active
 
