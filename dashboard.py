@@ -20,6 +20,7 @@ from bess_optimizer.gap_study import COORDINATED as COORDINATED_ORACLE, CURRENT 
 from bess_optimizer.ida1 import BASELINE, RECOVERY, REPLAY
 from bess_optimizer.market import MADRID
 from bess_optimizer.rolling_continuous import ADAPTIVE, ANCHOR, CALIBRATED, RECENT
+from bess_optimizer.wear_sensitivity import REOPTIMIZED, REFERENCE as WEAR_REFERENCE, REPRICED
 
 ROOT = Path(__file__).resolve().parent
 COLORS = {
@@ -855,6 +856,30 @@ def publication_audit(scores) -> None:
             })
 
 
+def wear_sensitivity() -> None:
+    reports = {path: json.loads(path.read_text(encoding="utf-8"))
+               for path in (ROOT / "runs").glob("*/wear_sensitivity.json")}
+    if not reports:
+        return
+    st.subheader("Discharge power and battery wear")
+    paths = sorted(reports, key=lambda path: reports[path]["last"], reverse=True)
+    selected = st.selectbox("Wear test dates", paths,
+                            format_func=lambda path: f"{reports[path]['first']} to {reports[path]['last']}")
+    report = reports[selected]
+    base, repriced, updated = (report["summary"][label] for label in (WEAR_REFERENCE, REPRICED, REOPTIMIZED))
+    first, second, third = st.columns(3)
+    first.metric("Original profit", money(base["profit_eur"]))
+    second.metric("Same trades with higher wear", money(repriced["profit_eur"]))
+    third.metric("Profit after replanning", money(updated["profit_eur"]), money(updated["gain_eur"]))
+    markets = "the four auctions and continuous trading" if report["continuous"] else "the four auctions"
+    st.caption(f"The test covers {markets}. It adds €{report['surcharge_eur_mwh']:g}/MWh to the portion of discharge "
+               f"above {report['threshold_mw']:g} MW. Energy above that threshold was "
+               f"{repriced['wear_mwh_above_threshold']:,.0f} MWh before replanning and {updated['wear_mwh_above_threshold']:,.0f} MWh after.")
+    daily = pd.read_csv(selected.with_name("daily.csv")).pivot(index="date", columns="strategy", values="net_eur")
+    gain = (daily[REOPTIMIZED] - daily[REPRICED]).cumsum().rename("gain_eur").reset_index()
+    chart(px.line(gain, x="date", y="gain_eur", markers=True), y="Cumulative gain from replanning (€)", height=270)
+
+
 def continuous_forecast_study() -> None:
     reports = {path: json.loads(path.read_text(encoding="utf-8"))
                for path in (ROOT / "runs").glob("*/continuous_forecast_study.json")}
@@ -1219,6 +1244,7 @@ def main() -> None:
     with gap_tab:
         profit_gap()
         continuous_forecast_study()
+        wear_sensitivity()
 
 
 if __name__ == "__main__":
