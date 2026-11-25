@@ -7,7 +7,7 @@ from .afrr_energy import effective_price_profile
 from .dispatch import battery_model, power_wear_at
 from .five_market_benchmark import BenchmarkSolution, solve_benchmark_model
 from .reserve import QUARTER_HOURS
-from .reserve_activation import activation_ledger, recovery_soc_bounds
+from .reserve_activation import activation_ledger, clamp_recovery_soc
 from .reserve_commitment import charge_change
 from .settlement import wear_charges
 
@@ -30,22 +30,8 @@ def recovery_cash(model, schedule, prices, start, battery, costs):
     for t in block.period:
         previous = model.soc[start] if t == 0 else block.soc[t - 1]
         change = float(charge_change(schedule[t], battery))
-        floor, ceiling = recovery_soc_bounds(battery, (count - t - 1) * QUARTER_HOURS)
-        block.soc[t].setlb(floor)
-        block.soc[t].setub(ceiling)
-        if floor < ceiling:
-            # The three modes clamp the proposed charge at the reachable bounds.
-            proposed = previous + change
-            below, above = block.below[t], block.above[t]
-            big = battery.usable_mwh + abs(change)
-            block.recovery_rule.add(below + above <= 1)
-            block.recovery_rule.add(block.soc[t] - proposed >= -big * above)
-            block.recovery_rule.add(block.soc[t] - proposed <= big * below)
-            block.recovery_rule.add(block.soc[t] <= floor + (ceiling - floor) * (1 - below))
-            block.recovery_rule.add(block.soc[t] >= ceiling - (ceiling - floor) * (1 - above))
-        else:
-            block.below[t].fix(0)
-            block.above[t].fix(0)
+        clamp_recovery_soc(block.recovery_rule, previous + change, block.soc[t], block.below[t], block.above[t],
+                           battery, (count - t - 1) * QUARTER_HOURS, abs(change))
         net = block.discharge[t] - block.charge[t]
         block.recovery_rule.add(net - schedule[t] == block.surplus[t] - block.deficit[t])
         block.recovery_rule.add(block.surplus[t] <= max(0., battery.export_mw * QUARTER_HOURS - schedule[t])

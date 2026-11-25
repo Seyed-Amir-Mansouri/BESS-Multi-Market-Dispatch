@@ -261,6 +261,7 @@ def balancing_screen() -> None:
     historical_afrr_awards()
     combined_reserve_replay()
     afrr_energy_offer_study()
+    joint_reserve_hindsight()
     charge_feedback_study()
 
 
@@ -469,6 +470,43 @@ def afrr_energy_offer_study() -> None:
             f"{money(extra[0])} to {money(extra[1])}"))
         st.caption(f"{len(hindsight['matched_days'])} matched days. Hindsight changes only aFRR energy bid prices. "
                    "Both strategies use the same capacity awards, energy trades, recovery rule and historical activation proxy.")
+
+
+def joint_reserve_hindsight() -> None:
+    reports = {}
+    for path in (ROOT / "runs").glob("*/reserve_replay.json"):
+        run = json.loads(path.read_text(encoding="utf-8"))
+        joint = run.get("joint_hindsight")
+        if joint and joint.get("single_call_protection") and joint.get("recovery") == "matched activation replay rule":
+            reports[path] = run, joint
+    if not reports:
+        return
+    st.subheader("Joint energy and aFRR profit gap")
+
+    def label(path):
+        run, joint = reports[path]
+        markets = "Auctions and continuous" if joint["continuous"] else "Auctions"
+        return f"{run['first']} to {run['last']} · {markets}"
+
+    paths = sorted(reports, key=lambda path: (reports[path][1]["continuous"], reports[path][0]["first"]), reverse=True)
+    selected = st.selectbox("Joint hindsight dates", paths, format_func=label)
+    _, joint = reports[selected]
+    totals = joint["profit_eur_ranges"]
+    forecast, best, gap = st.columns(3)
+    forecast.metric("Forecast strategy profit", money(totals["rolling_profit_eur"][0]))
+    best.metric("Best joint hindsight profit found", money(totals["hindsight_profit_eur"][0]))
+    bounds = joint["gap_fraction_range"]
+    gap.metric("Joint gap to perfect foresight", f"{bounds[0]:.1%}–{bounds[1]:.1%}" if bounds is not None else "—")
+    worst = joint["worst_day_profit_eur"]
+    st.caption(f"{len(joint['matched_days'])} matched days. The lowest daily profit was "
+               f"{money(worst['rolling_profit_eur'])} with forecasts and {money(worst['hindsight_profit_eur'])} in the best hindsight plans found.")
+    st.caption("Hindsight can change energy trades, aFRR capacity quantities and activation bid prices. Both use the same "
+               "capacity offer prices, matching public clearing data, charge endpoints and recovery rule.")
+    if joint["fractional_lots"]:
+        st.caption("The hindsight benchmark allows trades smaller than the intraday lot size.")
+    ledger = selected.with_name("joint_hindsight.csv")
+    if ledger.exists():
+        st.download_button("Download joint profit comparison", ledger.read_bytes(), file_name=ledger.name, mime="text/csv")
 
 
 def charge_feedback_study() -> None:

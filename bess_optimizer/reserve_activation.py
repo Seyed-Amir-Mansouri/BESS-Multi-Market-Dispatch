@@ -80,6 +80,23 @@ def recovery_soc_bounds(battery, hours_left):
     return floor, ceiling
 
 
+def clamp_recovery_soc(rules, proposed, actual, below, above, battery, hours_left, max_change):
+    """Keep the scheduled SOC change unless reaching the target requires a correction."""
+    floor, ceiling = recovery_soc_bounds(battery, hours_left)
+    actual.setlb(floor)
+    actual.setub(ceiling)
+    if floor == ceiling:
+        below.fix(0)
+        above.fix(0)
+        return
+    big = battery.usable_mwh + max_change
+    rules.add(below + above <= 1)
+    rules.add(actual - proposed >= -big * above)
+    rules.add(actual - proposed <= big * below)
+    rules.add(actual <= floor + (ceiling - floor) * (1 - below))
+    rules.add(actual >= ceiling - (ceiling - floor) * (1 - above))
+
+
 def activation_dispatch(schedule, awards, fractions, battery, recovery_start, *, export_first, power_wear=None):
     """Follow each requested sub-interval within physical limits and record every shortfall."""
     count = len(schedule)

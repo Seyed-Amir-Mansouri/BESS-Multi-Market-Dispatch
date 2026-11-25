@@ -1,0 +1,70 @@
+import unittest
+from dataclasses import replace
+
+import numpy as np
+import pandas as pd
+import pyomo.environ as pyo
+
+from bess_optimizer.afrr_capacity_hindsight import JointReserve, capacity_menus, capacity_segments
+from bess_optimizer.afrr_energy import EnergyPriceLimits
+from bess_optimizer.dispatch import Battery, TradingCosts, make_solver
+from bess_optimizer.five_market_benchmark import build_benchmark, solve_benchmark, solve_benchmark_model
+
+
+class JointCapacityHindsightTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.solver = make_solver("highs")
+
+    def test_capacity_segments_preserve_repricing_and_missing_offer_sizes(self):
+        results = [(0, 0, 0.), (1, 1, 5.), (2, 2, 10.), (4, 3, 12.), (5, 3, 11.)]
+        reconstructed = [(span.first_mw + x, span.first_award + span.award_step * x, span.first_cash + span.cash_step * x)
+                         for span in capacity_segments(results) for x in range(span.last_mw - span.first_mw + 1)]
+        self.assertEqual(reconstructed, results)
+
+    def test_public_menu_reproduces_the_causal_award_and_marginal_price(self):
+        timeline = pd.date_range("2026-08-05", periods=2, freq="15min", tz="UTC")
+        key = timeline[0], "up"
+        curves = {key: pd.DataFrame({"offer_eur_mw": [1., 3.], "offered_mw": [3., 7.], "indicator": ["", ""]})}
+        saved = pd.DataFrame({"matched": [True], "quote_eur_mw": [2.], "offer_mw": [1.], "public_award_mw": [5.],
+                              "public_price_eur_mw": [3.], "simulated_award_mw": [1.], "simulated_capacity_eur": [3.]},
+                             index=pd.MultiIndex.from_tuples([key]))
+        causal = np.zeros((2, 2))
+        causal[0, 0] = 1
+        menu = capacity_menus(timeline, curves, saved, causal, (3, 3), 1)
+        seen = [(span.first_mw + x, span.first_award + span.award_step * x, span.first_cash + span.cash_step * x)
+                for span in menu[0, 0] for x in range(span.last_mw - span.first_mw + 1)]
+        self.assertEqual(seen, [(0, 0, 0.), (1, 1, 3.), (2, 2, 4.), (3, 2, 4.)])
+        saved.at[key, "simulated_capacity_eur"] = 2.
+        with self.assertRaisesRegex(ValueError, "reproduce the original"):
+            capacity_menus(timeline, curves, saved, causal, (3, 3), 1)
+
+    def test_joint_clearing_changes_day_ahead_to_leave_capacity_for_a_call(self):
+        battery = Battery(4, 4, 2, 1, 1, 1)
+        costs = TradingCosts(wear_eur_mwh_discharged=0.)
+        gate = pd.Timestamp("2026-08-04T14:00Z")
+        reserve = JointReserve(gate, {(0, 0): capacity_segments([(0, 0, 0.), (1, 1, 25.), (2, 2, 50.)])},
+                               np.array([[1., 0.], [0., 0.]]), np.array([[150., 0.], [0., 0.]]),
+                               EnergyPriceLimits(-1000., 1000.), True, False)
+        prices = np.array([100., 10.])
+        shared = prices, prices, prices, (), 1, 0., battery, costs, 0., self.solver
+        solution = solve_benchmark(*shared, joint_reserve=reserve)
+        self.assertAlmostEqual(solution.feasible_eur, 165.)
+        self.assertAlmostEqual(solution.upper_eur, 165.)
+        model = build_benchmark(*shared, joint_reserve=reserve)
+        model.objective = pyo.Objective(expr=model.net_eur, sense=pyo.maximize)
+        solve_benchmark_model(model, self.solver)
+        self.assertAlmostEqual(pyo.value(model.capacity[0, 0].award), 2.)
+        self.assertAlmostEqual(pyo.value(model.nominal[0]), .5)
+        restricted = solve_benchmark(*shared, joint_reserve=replace(reserve, terminal_margin_mwh=.25))
+        self.assertAlmostEqual(restricted.feasible_eur, 127.5)
+
+    def test_recovery_only_repairs_charge_when_imbalances_offers_would_pay_to_cycle(self):
+        zeros = np.zeros(4)
+        battery = Battery(4, 4, 2, 1, 1, 1)
+        reserve = JointReserve(pd.Timestamp("2026-08-04T14:00Z"), {}, np.zeros((4, 2)), np.zeros((4, 2)),
+                               EnergyPriceLimits(-1000., 1000.), True, False)
+        result = solve_benchmark(zeros, np.full(4, 1000.), np.full(4, -1000.), (), 2, 0., battery,
+                                 TradingCosts(wear_eur_mwh_discharged=0.), 0., self.solver, joint_reserve=reserve)
+        self.assertAlmostEqual(result.feasible_eur, 0.)
+        self.assertAlmostEqual(result.upper_eur, 0.)

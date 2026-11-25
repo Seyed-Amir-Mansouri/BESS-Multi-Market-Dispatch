@@ -12,12 +12,15 @@ import numpy as np
 import pandas as pd
 import pyomo.environ as pyo
 
+from .afrr_capacity_hindsight import add_capacity_bids, guard_capacity, guard_single_call
 from .auction_history import confirmed_issues
 from .auction_stack import AUCTIONS, STACK_LABELS, fit_auction
 from .dispatch import Battery, TradingCosts, add_power_wear, battery_for_delivery, battery_model, make_solver, power_wear_at
 from .ida1 import AuctionAssumptions, BASELINE, auction_quote_limits, clear_bids, scheduled_dispatch
 from .market import Market, continuous_gate
 from .omie import atomic_write
+from .reserve import stress_margins
+from .reserve_activation import activation_ledger, clamp_recovery_soc
 from .rolling_continuous import ADAPTIVE, RECENT, STEP, archive_days, continuous_windows, fills_in_window, read_tape, reopening_time
 
 LOT_MWH = 0.025
@@ -46,6 +49,8 @@ class TradingBatch:
 class BenchmarkSolution:
     feasible_eur: float | None
     upper_eur: float
+    capacity_eur: float | None = None
+    awarded_mw_intervals: float | None = None
 
 
 @dataclass(frozen=True)
@@ -124,7 +129,7 @@ def continuous_batches(timeline, tape, start, stop, anchor, battery, assumptions
 
 
 def available_batches(day, timeline, stages, tape, anchor, battery, auctions, continuous, slippage, *, reserve_known_at=None,
-                      quote_quantiles=(), continuous_quote_levels=(), continuous_model=None):
+                      quote_quantiles=(), continuous_quote_levels=(), continuous_model=None, include_ida1=False):
     earliest = stages[Market.IDA1][day][0]
     issue = confirmed_issues(earliest["volume_report_issued_at"], Market.DAY_AHEAD.auction_gate(day.date()))
     da_published = issue.max() if issue.notna().all() else pd.NaT
@@ -139,7 +144,7 @@ def available_batches(day, timeline, stages, tape, anchor, battery, auctions, co
             yield from continuous_batches(timeline, tape, start, gate, anchor,
                                           battery, continuous, slippage, quote_levels=continuous_quote_levels,
                                           price_model=continuous_model)
-        orders = () if reserve_known_at is not None and market == Market.IDA1 else auction_opportunities(
+        orders = () if reserve_known_at is not None and market == Market.IDA1 and not include_ida1 else auction_opportunities(
             stage, timeline, battery, auctions, quote_quantiles=quote_quantiles,
         )
         if orders:
@@ -179,10 +184,10 @@ def check_continuous_fills(day, timeline, baseline, delivered, batches, orders, 
         raise ValueError(f"{day:%Y-%m-%d}: calibrated order fills do not reconcile to the benchmark's starting position")
 
 
-def reserve_meter(model, t, scheduled, reserve, battery, costs):
-    up, down = reserve.fractions[t]
-    sequence = [(up, reserve.award_mw[t, 0]), (max(0., 1 - up - down), 0.), (down, -reserve.award_mw[t, 1])]
-    if not reserve.export_first:
+def reserve_meter(model, t, scheduled, fractions, calls, export_first, battery, costs):
+    up, down = fractions
+    sequence = [(up, calls[0]), (max(0., 1 - up - down), 0.), (down, -calls[1])]
+    if not export_first:
         sequence.reverse()
     segments = [(fraction, delta_mw) for fraction, delta_mw in sequence if fraction > 0]
     block = model.activation[t]
@@ -209,11 +214,15 @@ def reserve_meter(model, t, scheduled, reserve, battery, costs):
 
 
 def build_benchmark(prices, up, down, batches, recovery_start, tolerance, battery, costs, import_fee, solver,
-                    *, fixed_day_ahead=None, fractional_lots=False, fixed_reserve=None,
+                    *, fixed_day_ahead=None, fractional_lots=False, fixed_reserve=None, joint_reserve=None,
                     opening_bounds=None, closing_bounds=None):
     """Build one day of realized trading and expose its charge endpoints for linking."""
     if (opening_bounds is not None or closing_bounds is not None) and (fixed_day_ahead is not None or fixed_reserve is not None):
         raise ValueError("Variable charge endpoints require a free day-ahead schedule")
+    if joint_reserve is not None and (fixed_reserve is not None or fixed_day_ahead is not None
+            or any(t >= recovery_start for t, _ in joint_reserve.menus)
+            or opening_bounds is not None or closing_bounds is not None):
+        raise ValueError("Joint capacity hindsight needs free energy bids, known charge endpoints and reserve-free recovery")
     periods = len(prices)
     hours = np.full(periods, 0.25)
     model = pyo.ConcreteModel()
@@ -261,8 +270,31 @@ def build_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
     trading_profit = 0
     pending_auctions = []
     lot_domain = pyo.NonNegativeReals if fractional_lots else pyo.NonNegativeIntegers
+    if joint_reserve is not None:
+        add_capacity_bids(model, joint_reserve)
+        reserve_periods = sorted({t for t, _ in joint_reserve.menus})
+        model.reserve_gate = pyo.Block(concrete=True)
+
+        def before_awards():
+            positions = {t: exports[t] - imports[t] for t in reserve_periods}
+            model.reserve_gate.nominal = pyo.Expression(model.period, rule=lambda _, t: exports[t] - imports[t])
+            guard_capacity(model.reserve_gate, model.capacity, positions, reserve_periods, max_buy, max_sell,
+                           availability="offered", allow_mode_switch=joint_reserve.allow_mode_switch)
+            guard_single_call(model.reserve_gate, model.capacity, imports, exports, inventory, battery, recovery_start,
+                              joint_reserve, availability="offered")
+            model.reserve_gate.pending = pyo.ConstraintList()
+            for t, side in joint_reserve.menus:
+                offered = model.capacity[t, side].offered * hours[t]
+                for published, sent in pending_auctions:
+                    if pd.isna(published) or published >= joint_reserve.gate:
+                        model.reserve_gate.pending.add(offered <= (max_buy + max_sell) * (1 - sent))
+
+        reserve_ready = False
 
     for index, batch in enumerate(batches):
+        if joint_reserve is not None and not reserve_ready and joint_reserve.gate <= batch.time:
+            before_awards()
+            reserve_ready = True
         block = model.batch[index]
         orders = {order.period: order for order in batch.orders}
         if len(orders) != len(batch.orders):
@@ -332,6 +364,11 @@ def build_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
                 else:
                     trading_profit += LOT_MWH * side * price * lots
 
+        if joint_reserve is not None and reserve_ready:
+            affected_reserve = sorted(set(orders).intersection(reserve_periods))
+            guard_capacity(block, model.capacity, {t: exports[t] - imports[t] for t in affected_reserve}, affected_reserve,
+                           max_buy, max_sell, availability="award", allow_mode_switch=joint_reserve.allow_mode_switch)
+
         first = min(orders)
         affected = range(first, periods)
         block.soc = pyo.Var(affected, bounds=(0, battery.usable_mwh))
@@ -352,11 +389,19 @@ def build_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
             block.end_margin.add(checkpoint >= target - remaining * battery.import_mw * battery.charge_efficiency)
             block.end_margin.add(checkpoint <= target + remaining * battery.export_mw / battery.discharge_efficiency)
 
-    # Always close physical delivery at the target SOC. Only the final recovery window
-    # may differ from the market position, and corrections can move in one direction.
+    if joint_reserve is not None:
+        if not reserve_ready:
+            before_awards()
+        model.reserve_delivery = pyo.Block(concrete=True)
+        positions = {t: exports[t] - imports[t] for t in reserve_periods}
+        guard_capacity(model.reserve_delivery, model.capacity, positions, reserve_periods, max_buy, max_sell,
+                       availability="award", allow_mode_switch=joint_reserve.allow_mode_switch)
+        guard_single_call(model.reserve_delivery, model.capacity, imports, exports, inventory, battery, recovery_start,
+                          joint_reserve, availability="award")
+    # Always close physical delivery at the target SOC. Allow only real imbalance in the recovery window.
     late = range(recovery_start, periods)
     repair_limit = max_buy + max_sell
-    model.raise_export = pyo.Var(domain=pyo.Binary)
+    model.raise_export = pyo.Var(late, domain=pyo.Binary) if joint_reserve is not None else pyo.Var(domain=pyo.Binary)
     model.over = pyo.Var(late, bounds=(0, repair_limit))
     model.under = pyo.Var(late, bounds=(0, repair_limit))
     model.delivery = pyo.ConstraintList()
@@ -364,18 +409,42 @@ def build_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
     if fixed_reserve is not None:
         active = np.flatnonzero(np.any((fixed_reserve.award_mw > 0) & (fixed_reserve.fractions > 0), axis=1)).tolist()
         model.activation = pyo.Block(active)
+    if joint_reserve is not None:
+        active = sorted({t for t, side in joint_reserve.menus if joint_reserve.fractions[t, side] > 0})
+        model.activation = pyo.Block(active)
+        trading_profit += sum(block.cash for block in model.capacity.values())
+        model.energy_and_capacity_eur = pyo.Expression(expr=da_profit + trading_profit)
+        model.nominal = pyo.Expression(model.period, rule=lambda _, t: exports[t] - imports[t])
+        model.recovery_below = pyo.Var(late, domain=pyo.Binary)
+        model.recovery_above = pyo.Var(late, domain=pyo.Binary)
+        activation_income = sum((1 if side == 0 else -1) * block.call * joint_reserve.fractions[t, side]
+                                * joint_reserve.rates[t, side] * hours[t] for (t, side), block in model.capacity.items())
+    else:
+        activation_income = 0.
     for t in model.period:
         scheduled = exports[t] - imports[t]
         metered = model.discharge[t] - model.charge[t]
         if t in late:
             model.delivery.add(metered == scheduled + model.over[t] - model.under[t])
-            model.delivery.add(model.over[t] <= repair_limit * model.raise_export)
-            model.delivery.add(model.under[t] <= repair_limit * (1 - model.raise_export))
+            exporting = model.raise_export[t] if joint_reserve is not None else model.raise_export
+            model.delivery.add(model.over[t] <= repair_limit * exporting)
+            model.delivery.add(model.under[t] <= repair_limit * (1 - exporting))
+            if joint_reserve is not None:
+                proposed = ((model.soc[t - 1] if t else opening) + battery.charge_efficiency * imports[t]
+                            - exports[t] / battery.discharge_efficiency)
+                max_change = max(max_buy * battery.charge_efficiency, max_sell / battery.discharge_efficiency)
+                clamp_recovery_soc(model.delivery, proposed, model.soc[t], model.recovery_below[t], model.recovery_above[t],
+                                   battery, (periods - t - 1) * hours[t], max_change)
         elif fixed_reserve is not None and t in model.activation:
-            activation_wear[t] = reserve_meter(model, t, scheduled, fixed_reserve, battery, costs)
+            activation_wear[t] = reserve_meter(model, t, scheduled, fixed_reserve.fractions[t], fixed_reserve.award_mw[t],
+                                                fixed_reserve.export_first, battery, costs)
+        elif joint_reserve is not None and t in model.activation:
+            calls = [model.capacity[t, side].call if (t, side) in model.capacity else 0. for side in range(2)]
+            activation_wear[t] = reserve_meter(model, t, scheduled, joint_reserve.fractions[t], calls,
+                                                joint_reserve.export_first, battery, costs)
         else:
             model.delivery.add(metered == scheduled)
-    net = da_profit + trading_profit + sum(up[t] * model.over[t] - down[t] * model.under[t] for t in late)
+    net = da_profit + trading_profit + activation_income + sum(up[t] * model.over[t] - down[t] * model.under[t] for t in late)
     add_power_wear(model, {t: model.discharge[t] for t in model.period if t not in activation_wear}, hours, costs)
     net -= sum(import_fee * imports[t] + costs.marginal_import_eur_mwh * model.charge[t]
                + costs.marginal_export_eur_mwh * model.discharge[t] + power_wear_at(model, t) for t in model.period)
@@ -401,12 +470,37 @@ def solve_benchmark_model(model, solver):
 
 
 def solve_benchmark(prices, up, down, batches, recovery_start, tolerance, battery, costs, import_fee, solver,
-                    *, fixed_day_ahead=None, fractional_lots=False, fixed_reserve=None):
+                    *, fixed_day_ahead=None, fractional_lots=False, fixed_reserve=None, joint_reserve=None):
     """Bound hindsight profit under realized position limits and one-way SOC repair."""
     model = build_benchmark(prices, up, down, batches, recovery_start, tolerance, battery, costs, import_fee, solver,
-                            fixed_day_ahead=fixed_day_ahead, fractional_lots=fractional_lots, fixed_reserve=fixed_reserve)
+                            fixed_day_ahead=fixed_day_ahead, fractional_lots=fractional_lots,
+                            fixed_reserve=fixed_reserve, joint_reserve=joint_reserve)
     model.objective = pyo.Objective(expr=model.net_eur, sense=pyo.maximize)
-    return solve_benchmark_model(model, solver)
+    result = solve_benchmark_model(model, solver)
+    if joint_reserve is not None and result.feasible_eur is not None:
+        schedule = np.array([pyo.value(model.nominal[t]) for t in model.period])
+        pre_award = np.array([pyo.value(model.reserve_gate.nominal[t]) for t in model.period])
+        awards, offers, fractions = (np.zeros((len(schedule), 2)) for _ in range(3))
+        for (t, side), block in model.capacity.items():
+            offers[t, side] = round(pyo.value(block.offered))
+            awards[t, side] = round(pyo.value(block.award))
+            if awards[t, side] > 0 and pyo.value(block.call) > .5:
+                fractions[t, side] = joint_reserve.fractions[t, side]
+        for position, obligation in ((pre_award, offers), (schedule, awards)):
+            margins = stress_margins(position, obligation[:, 0], obligation[:, 1], battery, 1, joint_reserve.terminal_margin_mwh)
+            if min(margins) < -1e-6:
+                raise RuntimeError("The joint hindsight schedule failed the full-call reserve check")
+        rows = pd.DataFrame({"delivery_utc": range(len(schedule)), "scheduled_mwh": schedule,
+                             "imbalance_up": up, "imbalance_down": down})
+        audit, cash = activation_ledger(rows, awards, (fractions, joint_reserve.rates), battery, costs, recovery_start,
+                                       export_first=joint_reserve.export_first)
+        proceeds = cash[["activation_eur", "imbalance_eur", "grid_charge_eur", "energy_tax_eur", "wear_eur"]].sum().to_numpy()
+        value = pyo.value(model.energy_and_capacity_eur) + proceeds @ [1, 1, -1, -1, -1] - import_fee * np.maximum(-schedule, 0).sum()
+        if not audit["fully_delivered"] or abs(value - result.feasible_eur) > .02:
+            raise RuntimeError("The joint hindsight schedule did not reproduce delivery and cash in replay")
+        return replace(result, capacity_eur=sum(float(pyo.value(block.cash)) for block in model.capacity.values()),
+                       awarded_mw_intervals=float(awards.sum()))
+    return result
 
 
 def run(args):

@@ -10,14 +10,16 @@ from zipfile import ZipFile
 import numpy as np
 import pandas as pd
 
+from .afrr_capacity_hindsight import JointReserve, capacity_menus
 from .afrr_energy import EnergyPriceLimits, backup_offers, effective_price_profile, offer_updates, rolling_offer_profile
+from .afrr_public import read_curves
 from .afrr_energy_hindsight import AFRR_CASH_TERMS, price_hindsight
 from .auction_stack import AUCTIONS, STACK_LABELS, fit_auction, replay_auction_day
 from .continuous_forecast_study import CALIBRATION_ARCHIVE, TRAIN_ARCHIVE, digest, reproduce_model
 from .dispatch import DELIVERY_SOC_COLUMNS, Battery, TradingCosts, battery_for_delivery, make_solver
 from .five_market_benchmark import FixedReserve, available_batches, check_continuous_fills, solve_benchmark
 from .ida1 import BASELINE, AuctionAssumptions, dispatch_after_fills
-from .market import afrr_backup_deadline, continuous_gate
+from .market import afrr_backup_deadline, afrr_capacity_times, continuous_gate
 from .omie import atomic_write
 from .reserve import QUARTER_HOURS, stress_margins
 from .reserve_activation import ActivationObserver, provider_profiles, replay_profile, system_profiles
@@ -174,6 +176,10 @@ def run(args):
         raise ValueError("Rolling aFRR energy offers require --energy-price-limits")
     if args.energy_price_hindsight and not args.roll_energy_offers:
         raise ValueError("The aFRR energy price benchmark requires --roll-energy-offers")
+    if bool(args.joint_curves) != (args.joint_hindsight_seconds is not None):
+        raise ValueError("Joint hindsight requires capacity curves and a solve time per delivery case")
+    if args.joint_curves and (not args.roll_energy_offers or args.joint_hindsight_seconds <= 0 or args.minutes != 15):
+        raise ValueError("Joint hindsight requires 15-minute reserve, rolling energy offers and a positive solve time")
     with (ZipFile(args.continuous_archive) if args.continuous_archive else nullcontext()) as tape:
         run_replay(args, tape)
 
@@ -199,6 +205,14 @@ def run_replay(args, book):
         hindsight = make_solver(args.solver)
         option = "TimeLimit" if hindsight[0] == "gurobi" else "time_limit"
         hindsight[1].options[option] = args.hindsight_seconds
+    if args.joint_curves:
+        joint_solver = make_solver(args.solver)
+        option = "TimeLimit" if joint_solver[0] == "gurobi" else "time_limit"
+        joint_solver[1].options[option] = args.joint_hindsight_seconds
+        curves = pd.concat([read_curves(path) for path in args.joint_curves], ignore_index=True)
+        if curves["date"].nunique() != len(args.joint_curves):
+            raise ValueError("Select one aFRR capacity curve revision per day")
+        capacity_books = dict(tuple(curves.groupby(["delivery_utc", "direction"])))
     auctions, esios, gas = (pd.read_csv(path) for path in (args.auctions, args.esios, args.gas))
     for frame in (auctions, esios):
         frame["delivery_utc"] = pd.to_datetime(frame["delivery_utc"], utc=True, format="mixed")
@@ -239,6 +253,10 @@ def run_replay(args, book):
     if args.capacity_awards is not None:
         simulated = pd.read_csv(args.capacity_awards)
         simulated["delivery_utc"] = pd.to_datetime(simulated["delivery_utc"], utc=True, format="mixed")
+    if args.joint_curves:
+        capacity_replay = simulated.set_index(["delivery_utc", "direction"])
+        if not capacity_replay.index.is_unique:
+            raise ValueError("Joint hindsight needs one verified reserve clearing per interval and direction")
     profiles = {}
     if (args.provider_activations is not None or args.system_activations is not None) and simulated is None:
         raise ValueError("Historical activation scenarios require --capacity-awards for modeled awards")
@@ -260,6 +278,7 @@ def run_replay(args, book):
     corrective_cases, corrective_decisions = [], []
     energy_quotes, energy_cases, updated_quotes, rolling_cases = [], [], [], []
     price_hindsight_cases, hindsight_quotes = [], []
+    joint_cases = []
     if energy_limits is not None:
         proof = pd.read_csv(args.reserve / "reserve_daily.csv")
         issue_times = proof.loc[proof["duration_minutes"].eq(args.minutes)].set_index("date")["last_position_issue_utc"]
@@ -315,6 +334,7 @@ def run_replay(args, book):
         if not all(safe_schedule(replay) for replay in protected[1:]):
             raise RuntimeError(f"{day:%Y-%m-%d}: a filled order reduced protected reserve feasibility")
         direct_control, direct_protected = control[-1], protected[-1]
+        tape = {}
         protected_orders = []
         continuous_changes = {}
         if book is not None:
@@ -377,6 +397,17 @@ def run_replay(args, book):
             if args.roll_energy_offers:
                 updates = offer_updates(day.date(), periods, booked["scheduled_mwh"].to_numpy(), direct_protected,
                                         protected_orders, awarded, pd.Timestamp(issue_times.at[delivery_date]))
+            if args.joint_curves and delivery_date in profiles:
+                qualified = (screen["max_up_mw"], screen["max_down_mw"])
+                menus = capacity_menus(periods, capacity_books, capacity_replay, sizes, qualified, recovery)
+                joint_batches = tuple(available_batches(day, periods, stages, tape, rows["price_eur_mwh"].to_numpy(),
+                                                        battery, assumptions, continuous if book is not None else assumptions,
+                                                        config["slippage_eur_mwh"] if book is not None else 0.,
+                                                        reserve_known_at=reserve_award_time(day), quote_quantiles=quote_quantiles,
+                                                        continuous_model=model, include_ida1=True))
+                if book is not None:
+                    submitted = pd.DataFrame(protected_orders, columns=["delivery_utc", "decision_utc", "filled_mwh", "limit_eur_mwh"])
+                    check_continuous_fills(day, periods, rows, direct_protected, joint_batches, submitted, continuous.fee_eur_mwh)
         for profile_date, profile in profiles.items():
             if len(profile[0]) != len(rows):
                 continue
@@ -406,6 +437,35 @@ def run_replay(args, book):
                                               "price_policy_change_eur": rolled["energy_delta_eur"] - priced["energy_delta_eur"]})
                         if delivery_date == profile_date:
                             updated_quotes.extend({**keys, **entry} for entry in bid_ledger)
+                            if args.joint_curves and rolled["fully_delivered"] and priced["fully_delivered"]:
+                                capacity_gate, _ = afrr_capacity_times(day.date())
+                                reserve = JointReserve(pd.Timestamp(capacity_gate), menus, *profile, energy_limits, export_first,
+                                                       screen["allow_mode_switch"], screen["terminal_margin_mwh"])
+                                up, down = rows[["imbalance_up", "imbalance_down"]].to_numpy().T
+                                ceiling = solve_benchmark(rows["price_eur_mwh"].to_numpy(), up, down, joint_batches, recovery,
+                                                          tolerance, battery, costs, assumptions.final_import_fee_eur_mwh, joint_solver,
+                                                          joint_reserve=reserve, fractional_lots=args.joint_fractional_lots)
+                                policy = rolling_cases[-1]
+                                floor = max(policy["rolling_profit_eur"], policy["backup_profit_eur"])
+                                solution = ceiling
+                                if joint_batches and (solution.feasible_eur is None or solution.feasible_eur < floor):
+                                    # Day-ahead and aFRR alone form a feasible subset of the wider benchmark.
+                                    subset = solve_benchmark(rows["price_eur_mwh"].to_numpy(), up, down, (), recovery, tolerance,
+                                                             battery, costs, assumptions.final_import_fee_eur_mwh, joint_solver,
+                                                             joint_reserve=reserve)
+                                    if subset.feasible_eur is not None and subset.feasible_eur > floor:
+                                        solution = subset
+                                best = max(floor, solution.feasible_eur) if solution.feasible_eur is not None else floor
+                                if ceiling.upper_eur < best - .02:
+                                    raise RuntimeError(f"{delivery_date}: joint hindsight excludes the paired strategy")
+                                joint_cases.append({**keys, "backup_profit_eur": policy["backup_profit_eur"],
+                                                    "rolling_profit_eur": policy["rolling_profit_eur"],
+                                                    "hindsight_profit_eur": best, "hindsight_upper_eur": max(best, ceiling.upper_eur),
+                                                    "solver_feasible_eur": solution.feasible_eur, "capacity_products": len(menus),
+                                                    "day_ahead_and_reserve_only": solution is not ceiling,
+                                                    "strategy_capacity_eur": receipts, "solver_capacity_eur": solution.capacity_eur,
+                                                    "strategy_awarded_mw_intervals": float(awarded.sum()),
+                                                    "solver_awarded_mw_intervals": solution.awarded_mw_intervals})
                             if args.energy_price_hindsight and rolled["fully_delivered"] and priced["fully_delivered"]:
                                 price_bound, oracle = price_hindsight(direct_protected, awarded, profile, battery, costs,
                                                                       recovery, energy_limits, solver, export_first=export_first)
@@ -561,6 +621,23 @@ def run_replay(args, book):
                     raise ValueError("The aFRR price benchmark needs both activation orders on at least one delivery date")
                 atomic_write(args.output / "afrr_energy_price_hindsight.csv", bounds.to_csv(index=False).encode("utf-8"))
                 atomic_write(args.output / "afrr_energy_price_hindsight_quotes.csv", pd.DataFrame(hindsight_quotes).to_csv(index=False).encode("utf-8"))
+    if args.joint_curves:
+        if not joint_cases:
+            raise ValueError("Joint hindsight requires a matching activation path with full delivery and recovery")
+        bounds = pd.DataFrame(joint_cases)
+        joint_report = energy_hindsight_report(bounds)
+        if not joint_report["matched_days"]:
+            raise ValueError("Joint hindsight needs both within-quarter activation orders on matching dates")
+        # Preserve each activation order when computing its percentage rather than mixing bounds from different paths.
+        totals = bounds.loc[bounds["date"].isin(joint_report["matched_days"])].groupby("export_first").sum(numeric_only=True)
+        lows = 1 - totals["rolling_profit_eur"] / totals["hindsight_profit_eur"]
+        highs = 1 - totals["rolling_profit_eur"] / totals["hindsight_upper_eur"]
+        finite_gap = (totals[["hindsight_profit_eur", "hindsight_upper_eur"]] > 0).all().all()
+        report["joint_hindsight"] = {**joint_report, "gap_fraction_range": [float(lows.min()), float(highs.max())] if finite_gap else None,
+                                     "continuous": book is not None, "fractional_lots": args.joint_fractional_lots,
+                                     "time_limit_seconds": args.joint_hindsight_seconds, "solver": joint_solver[0],
+                                     "recovery": "matched activation replay rule", "single_call_protection": True}
+        atomic_write(args.output / "joint_hindsight.csv", bounds.to_csv(index=False).encode("utf-8"))
     if args.soc_feedback:
         if not feedback_cases:
             raise ValueError("Charge feedback requires at least one matched same-day activation path")
@@ -631,6 +708,9 @@ def main():
                         help="JSON bounds for the aFRR backup energy offer price sensitivity")
     parser.add_argument("--roll-energy-offers", action="store_true", help="Test repricing aFRR energy at its final update window")
     parser.add_argument("--energy-price-hindsight", action="store_true", help="Solve hindsight for aFRR energy prices at fixed awards and trades")
+    parser.add_argument("--joint-curves", type=Path, nargs="+", help="Public aFRR capacity curves used for the joint benchmark")
+    parser.add_argument("--joint-hindsight-seconds", type=int, help="Time limit per joint benchmark case")
+    parser.add_argument("--joint-fractional-lots", action="store_true", help="Relax intraday trade lots in the joint benchmark")
     parser.add_argument("--soc-feedback", action="store_true", help="Compare trading with simulated charge observations at each decision")
     correction = parser.add_mutually_exclusive_group()
     correction.add_argument("--corrective-trades", action="store_true", help="Test risk-reducing bids when the charge guard flags existing commitments")
