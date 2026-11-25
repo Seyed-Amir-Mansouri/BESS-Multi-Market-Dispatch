@@ -47,7 +47,8 @@ def main():
     settings, reset = read_results(args.reset)
     tested, carry = read_results(args.carry)
     keys = ("activation_minutes", "recovery_quarters")
-    trade_keys = ("archive_sha256", "volume_share", "quote_buffer_eur_mwh", "slippage_eur_mwh", "fee_eur_mwh")
+    trade_keys = ("archive_sha256", "volume_share", "quote_buffer_eur_mwh", "slippage_eur_mwh", "fee_eur_mwh",
+                  "quote_policy", "forecast_study_inputs_sha256")
     if (any(settings[key] != tested[key] for key in keys)
             or any(settings.get("continuous_replay", {}).get(key) != tested.get("continuous_replay", {}).get(key)
                    for key in trade_keys)

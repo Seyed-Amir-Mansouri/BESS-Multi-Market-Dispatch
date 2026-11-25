@@ -154,6 +154,31 @@ def available_batches(day, timeline, stages, tape, anchor, battery, auctions, co
                                       price_model=continuous_model)
 
 
+def check_continuous_fills(day, timeline, baseline, delivered, batches, orders, fee):
+    """Confirm that the benchmark can settle every recorded fill at its original limit."""
+    by_window = {(batch.time, order.period): order for batch in batches if batch.market == "Continuous" for order in batch.orders}
+    positions = timeline.get_indexer(orders["delivery_utc"])
+    if (positions < 0).any():
+        raise ValueError("A calibrated order is outside the benchmark delivery timeline")
+    volume = np.zeros(len(timeline))
+    for period, row in zip(positions, orders.itertuples(), strict=True):
+        if not row.filled_mwh:
+            continue
+        opportunity = by_window.get((row.decision_utc, period))
+        if opportunity is not None:
+            cap, price = ((opportunity.sell_mwh, opportunity.sell_credit + fee) if row.filled_mwh > 0
+                          else (opportunity.buy_mwh, opportunity.buy_cost - fee))
+            if abs(row.filled_mwh) <= cap + 1e-8 and abs(row.limit_eur_mwh - price) < 1e-8:
+                volume[period] += row.filled_mwh
+                continue
+        raise ValueError(f"{day:%Y-%m-%d}: the calibrated benchmark cannot reproduce a recorded continuous fill")
+    base_position = baseline["exported_mwh"].to_numpy() - baseline["imported_mwh"].to_numpy()
+    auction_fills = delivered[[f"ida{i}_filled_mwh" for i in (1, 2, 3)]].sum(axis=1).to_numpy()
+    if (not np.allclose(base_position * baseline["price_eur_mwh"], delivered["da_trade_eur"].to_numpy(), atol=1e-6, rtol=0)
+            or not np.allclose(base_position + auction_fills + volume, delivered["scheduled_mwh"], atol=1e-6, rtol=0)):
+        raise ValueError(f"{day:%Y-%m-%d}: calibrated order fills do not reconcile to the benchmark's starting position")
+
+
 def reserve_meter(model, t, scheduled, reserve, battery, costs):
     up, down = reserve.fractions[t]
     sequence = [(up, reserve.award_mw[t, 0]), (max(0., 1 - up - down), 0.), (down, -reserve.award_mw[t, 1])]

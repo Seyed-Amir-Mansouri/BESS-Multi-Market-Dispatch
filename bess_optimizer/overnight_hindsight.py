@@ -13,11 +13,10 @@ import pandas as pd
 import pyomo.environ as pyo
 
 from .auction_stack import AUCTIONS, STACK_LABELS, fit_auction
-from .continuous_forecast import fit_archives
-from .continuous_forecast_study import digest
+from .continuous_forecast_study import CALIBRATION_ARCHIVE, TRAIN_ARCHIVE, digest, reproduce_model
 from .day_ahead_horizon import GUARDED_CARRY, OVERNIGHT_MARGIN_FRACTION
 from .dispatch import Battery, TradingCosts, battery_for_delivery, make_solver
-from .five_market_benchmark import TradingBatch, available_batches, build_benchmark, solve_benchmark_model
+from .five_market_benchmark import TradingBatch, available_batches, build_benchmark, check_continuous_fills, solve_benchmark_model
 from .ida1 import AuctionAssumptions, BASELINE
 from .market import Market, continuous_gate
 from .omie import atomic_write
@@ -78,6 +77,12 @@ def compare(days, block_days, bounds, battery, costs, fee, tolerance, solver, *,
         model = linked_model(window, *shared, fractional_lots=fractional_lots)
         feasible = solve_benchmark_model(model, solver)
         lower = max(observed, feasible.feasible_eur) if feasible.feasible_eur is not None else observed
+        if lower < feasible.upper_eur - .02 and any(day.batches for day in window):
+            # The simpler plan can find a better profit floor when the full solve hits its time limit.
+            base = linked_model([replace(day, batches=()) for day in window], *shared, fractional_lots=fractional_lots)
+            day_ahead = solve_benchmark_model(base, solver).feasible_eur
+            if day_ahead is not None:
+                lower = max(lower, day_ahead)
         if feasible.upper_eur < lower - .02:
             raise RuntimeError(f"{window[0].date:%Y-%m-%d}: hindsight excludes the reference trades")
         if left is None and right is None:
@@ -113,14 +118,8 @@ def match_continuous_study(args, metadata, hashes, actual):
                    for key in ("assumptions", "risk_weight", "max_terminal_error_mwh", "quote_quantiles"))):
         raise ValueError("The calibrated study must use the same overnight schedule, auction settings and timeline")
     config = metadata["rolling_continuous"]
-    sources = {**hashes, "archive": config["archive_sha256"], "train_archive": digest(args.train_archive),
-               "calibration_archive": digest(args.calibration_archive)}
-    if sources != audit["inputs_sha256"]:
-        raise ValueError("The calibrated benchmark needs the same fitting and market archives as the forecast study")
-    model, fit = fit_archives(args.train_archive, args.calibration_archive, actual, config["volume_share"],
-                              pd.Timestamp(metadata["test_start"]))
-    if fit != audit["fit"]:
-        raise ValueError("The fitted continuous model must reproduce the saved training and calibration windows")
+    model = reproduce_model(audit, args.train_archive, args.calibration_archive, hashes, actual, config,
+                            pd.Timestamp(metadata["test_start"]))
     orders = pd.read_csv(study / "orders.csv")
     orders = orders.loc[orders["strategy"].eq(CALIBRATED)].copy()
     for key in ("delivery_utc", "decision_utc"):
@@ -131,31 +130,6 @@ def match_continuous_study(args, metadata, hashes, actual):
             or int(orders["filled_mwh"].ne(0).sum()) != audit["summary"][CALIBRATED].get("filled_orders", 0)):
         raise ValueError("The calibrated order ledger must contain finite, unique recorded quotes")
     return load_dispatch(study), orders, model, audit
-
-
-def check_continuous_fills(day, timeline, baseline, delivered, batches, orders, fee):
-    """Confirm that the benchmark can settle every recorded fill at its original limit."""
-    by_window = {(batch.time, order.period): order for batch in batches if batch.market == "Continuous" for order in batch.orders}
-    positions = timeline.get_indexer(orders["delivery_utc"])
-    if (positions < 0).any():
-        raise ValueError("A calibrated order is outside the benchmark delivery timeline")
-    volume = np.zeros(len(timeline))
-    for period, row in zip(positions, orders.itertuples(), strict=True):
-        if not row.filled_mwh:
-            continue
-        opportunity = by_window.get((row.decision_utc, period))
-        if opportunity is not None:
-            cap, price = ((opportunity.sell_mwh, opportunity.sell_credit + fee) if row.filled_mwh > 0
-                          else (opportunity.buy_mwh, opportunity.buy_cost - fee))
-            if abs(row.filled_mwh) <= cap + 1e-8 and abs(row.limit_eur_mwh - price) < 1e-8:
-                volume[period] += row.filled_mwh
-                continue
-        raise ValueError(f"{day:%Y-%m-%d}: the calibrated benchmark cannot reproduce a recorded continuous fill")
-    base_position = baseline["exported_mwh"].to_numpy() - baseline["imported_mwh"].to_numpy()
-    auction_fills = delivered[[f"ida{i}_filled_mwh" for i in (1, 2, 3)]].sum(axis=1).to_numpy()
-    if (not np.allclose(base_position * baseline["price_eur_mwh"], delivered["da_trade_eur"].to_numpy(), atol=1e-6, rtol=0)
-            or not np.allclose(base_position + auction_fills + volume, delivered["scheduled_mwh"], atol=1e-6, rtol=0)):
-        raise ValueError(f"{day:%Y-%m-%d}: calibrated order fills do not reconcile to the benchmark's starting position")
 
 
 def load_days(args, report, metadata, battery, auctions, bounds):
@@ -269,7 +243,7 @@ def run(args):
               "gap_fraction_range": [1 - strategy / feasible, 1 - strategy / upper] if strategy > 0 else None,
               "continuous": bool(config), "replay": args.replay.name, "fractional_lots": args.fractional_lots,
               "archive_sha256": config["archive_sha256"] if config else None,
-              "market_input_sha256": hashes, "replay_market_inputs_verified": "market_input_sha256" in metadata,
+              "market_input_sha256": hashes, "replay_market_inputs_verified": "market_input_sha256" in metadata or audit is not None,
               "overnight_soc_bounds_mwh": bounds, "begin_soc_mwh": battery.initial_soc_mwh,
               "end_soc_mwh": battery.target_soc_mwh, "block_days": args.block_days, "solver": solver[0],
               "time_limit_per_solve_seconds": args.time_limit}
@@ -287,8 +261,8 @@ def main():
     parser.add_argument("--replay", type=Path, required=True)
     parser.add_argument("--archive", type=Path)
     parser.add_argument("--continuous-study", type=Path, help="Compare the saved calibrated continuous policy at its own order limits")
-    parser.add_argument("--train-archive", type=Path, default=Path("data/raw/continuous/trades_202606.zip"))
-    parser.add_argument("--calibration-archive", type=Path, default=Path("data/raw/continuous/trades_202607.zip"))
+    parser.add_argument("--train-archive", type=Path, default=TRAIN_ARCHIVE)
+    parser.add_argument("--calibration-archive", type=Path, default=CALIBRATION_ARCHIVE)
     parser.add_argument("--output", type=Path, required=True)
     for name in ("auctions", "esios", "gas"):
         file = {"auctions": "omie", "esios": "esios", "gas": "mibgas"}[name]

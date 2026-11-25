@@ -1,7 +1,6 @@
 """Replay later energy trades with reserve protected and price the final charge recovery."""
 
 import argparse
-import hashlib
 import json
 from contextlib import nullcontext
 from dataclasses import dataclass, replace
@@ -12,15 +11,16 @@ import numpy as np
 import pandas as pd
 
 from .auction_stack import AUCTIONS, STACK_LABELS, fit_auction, replay_auction_day
+from .continuous_forecast_study import CALIBRATION_ARCHIVE, TRAIN_ARCHIVE, digest, reproduce_model
 from .dispatch import DELIVERY_SOC_COLUMNS, Battery, TradingCosts, battery_for_delivery, make_solver
-from .five_market_benchmark import FixedReserve, available_batches, solve_benchmark
+from .five_market_benchmark import FixedReserve, available_batches, check_continuous_fills, solve_benchmark
 from .ida1 import BASELINE, AuctionAssumptions, dispatch_after_fills
 from .market import continuous_gate
 from .omie import atomic_write
 from .reserve import QUARTER_HOURS, stress_margins
 from .reserve_activation import ActivationObserver, provider_profiles, replay_profile, system_profiles
 from .reserve_commitment import ReserveCommitment
-from .rolling_continuous import (RECENT, archive_days, forecast_recovery_prices, read_tape, recovery_history,
+from .rolling_continuous import (CALIBRATED, RECENT, archive_days, forecast_recovery_prices, read_tape, recovery_history,
                                  recovery_premiums, replay_day, reserve_award_time)
 from .settlement import energy_settlement, high_power_export
 
@@ -165,12 +165,12 @@ def run_replay(args, book):
     for frame in (auctions, esios):
         frame["delivery_utc"] = pd.to_datetime(frame["delivery_utc"], utc=True, format="mixed")
     archive = esios.set_index("delivery_utc")[["imbalance_up", "imbalance_down"]]
+    model, continuous_study = None, None
     if book is not None:
         policy = json.loads((args.continuous_policy / "run.json").read_text(encoding="utf-8"))
         config = policy["rolling_continuous"]
-        with args.continuous_archive.open("rb") as handle:
-            if hashlib.file_digest(handle, "sha256").hexdigest() != config["archive_sha256"]:
-                raise ValueError("Continuous replay needs the same trade archive as the recorded policy")
+        if digest(args.continuous_archive) != config["archive_sha256"]:
+            raise ValueError("Continuous replay needs the same trade archive as the recorded policy")
         keys = ("costs", "train_end", "calibration_end")
         if (asset != Battery(**policy["battery"]) or any(settings[key] != policy[key] for key in keys)
                 or any(params[key] != policy["auction_stack"][key] for key in ("assumptions", "risk_weight", "max_terminal_error_mwh"))
@@ -179,6 +179,14 @@ def run_replay(args, book):
             raise ValueError("The reserve and continuous replays must use the same battery, training dates and trading assumptions")
         continuous = replace(assumptions, fee_eur_mwh=config["fee_eur_mwh"], opposing_volume_share=config["volume_share"],
                              quote_buffer_eur_mwh=config["quote_buffer_eur_mwh"])
+        if CALIBRATED in policy["auction_stack"].get("strategies", ()):
+            continuous_study = json.loads((args.continuous_policy / "continuous_forecast_study.json").read_text(encoding="utf-8"))
+            if (not continuous_study["first"] <= settings["test_start"] <= settings["test_end"] <= continuous_study["last"]
+                    or settings["forecast_mode"] != policy["forecast_mode"]):
+                raise ValueError("Use the same evaluation dates and auction forecasting method as the continuous study")
+            hashes = {name: digest(getattr(args, name)) for name in ("auctions", "esios", "gas")}
+            model = reproduce_model(continuous_study, args.train_archive, args.calibration_archive, hashes, auctions, config,
+                                    pd.Timestamp(continuous_study["first"]))
         tape_names, history = archive_days(book), recovery_history(archive, auctions)
     elif args.cost_aware_correction:
         history = recovery_history(archive, auctions)
@@ -269,13 +277,16 @@ def run_replay(args, book):
             first_recovery = timeline.searchsorted(pd.Timestamp(continuous_gate(timeline[-1])))
             if first_recovery > recovery:
                 raise ValueError("Prepare reserve offers whose recovery window starts after the last continuous close")
-            preceding = tape_names.get(day - pd.Timedelta(days=1))
-            if preceding is None:
+            use_prior_session = config.get("prior_session_tape", True)
+            preceding = tape_names.get(day - pd.Timedelta(days=1)) if use_prior_session else None
+            if use_prior_session and preceding is None:
                 missing_prior.append(delivery_date)
             tape, untimed = read_tape(book, tape_names[day], timeline, prior_session=preceding)
             premiums = recovery_premiums(history, day)
+            mode = CALIBRATED if model is not None else RECENT
+            common_options["price_model"] = model
             replay_args = (rows, day, stages, tape, premiums, battery, costs, assumptions, continuous, solver,
-                           risk, tolerance, RECENT, config["slippage_eur_mwh"])
+                           risk, tolerance, mode, config["slippage_eur_mwh"])
             no_reserve, control_orders = replay_day(*replay_args, **common_options)
             with_reserve, protected_orders = replay_day(*replay_args, reserve=award, **common_options)
             if not safe_schedule(with_reserve):
@@ -349,7 +360,10 @@ def run_replay(args, book):
                         anchor = rows["price_eur_mwh"].to_numpy()
                         batches = tuple(available_batches(day, timeline, stages, tape, anchor, battery, assumptions,
                                                           continuous, config["slippage_eur_mwh"], reserve_known_at=reserve_award_time(day),
-                                                          quote_quantiles=quote_quantiles))
+                                                          quote_quantiles=quote_quantiles, continuous_model=model))
+                        if model is not None:
+                            submitted = pd.DataFrame(protected_orders, columns=["delivery_utc", "decision_utc", "filled_mwh", "limit_eur_mwh"])
+                            check_continuous_fills(day, timeline, rows, direct_protected, batches, submitted, continuous.fee_eur_mwh)
                         trading_cash = (direct_protected["da_trade_eur"] + direct_protected["ida1_trade_eur"]
                                         - direct_protected["ida1_fee_eur"]).sum()
                         reserve = FixedReserve(snapshot["scheduled_mwh"].to_numpy(), float(trading_cash), receipts,
@@ -377,12 +391,16 @@ def run_replay(args, book):
               "activation_cases": int(data["activation_cases"].sum())}
     if combined:
         report["continuous_replay"] = {**config, "replayed_days": len(data), "missing_trade_dates": missing_tape,
-                                       "prior_session_tape": True, "missing_prior_session_dates": missing_prior,
+                                       "prior_session_tape": config.get("prior_session_tape", True),
+                                       "missing_prior_session_dates": missing_prior,
                                        "untimed_trades_excluded": int(data["untimed_trades_excluded"].sum()),
                                        "energy_only_increment_eur": float(report["control_energy_eur"] - data["auctions_control_eur"].sum()),
                                        "energy_and_reserve_increment_eur": float(report["energy_eur"] - data["auctions_protected_eur"].sum()),
                                        "energy_only_filled_mwh": float(data["energy_only_continuous_mwh"].sum()),
                                        "energy_and_reserve_filled_mwh": float(data["energy_and_reserve_continuous_mwh"].sum())}
+        if continuous_study is not None:
+            report["continuous_replay"].update(quote_policy=CALIBRATED, fit=continuous_study["fit"],
+                                               forecast_study_inputs_sha256=continuous_study["inputs_sha256"])
         atomic_write(args.output / "combined_dispatch.csv", pd.concat(combined).to_csv(index=False).encode("utf-8"))
         order_fields = ["date", "strategy", "delivery_utc", "decision_utc", "expiry_utc", "last_observation_utc", "forecast_eur_mwh",
                         "bid_mw", "limit_eur_mwh", "filled_mwh", "trade_eur", "fee_eur"]
@@ -414,7 +432,9 @@ def run_replay(args, book):
                                             "tested_delivery_days": gap["date"].tolist(),
                                             "excluded_delivery_days": sorted(set(data["date"]) - set(gap["date"])),
                                             "gap_upper_fraction": (totals["upper_eur"] - totals["replay_eur"]) / totals["upper_eur"]
-                                            if totals["upper_eur"] > 0 else None}
+                                            if totals["upper_eur"] > 0 else None,
+                                            "gap_lower_fraction": (totals["feasible_eur"] - totals["replay_eur"]) / totals["feasible_eur"]
+                                            if totals["feasible_eur"] > 0 else None}
         atomic_write(args.output / "fixed_award_hindsight.csv", gap.to_csv(index=False).encode("utf-8"))
     if args.soc_feedback:
         if not feedback_cases:
@@ -478,7 +498,9 @@ def main():
     activations.add_argument("--provider-activations", type=Path, help="Replay historical activation paths from provider closing records")
     activations.add_argument("--system-activations", type=Path, help="Replay system activation paths from balancing indicators")
     parser.add_argument("--continuous-archive", type=Path, help="Replay timestamped trades with both energy strategies")
-    parser.add_argument("--continuous-policy", type=Path, help="Directory with the recorded rolling continuous run settings")
+    parser.add_argument("--continuous-policy", type=Path, help="Directory with the saved rolling or calibrated continuous settings")
+    parser.add_argument("--train-archive", type=Path, default=TRAIN_ARCHIVE, help="Training tape for the calibrated continuous study")
+    parser.add_argument("--calibration-archive", type=Path, default=CALIBRATION_ARCHIVE, help="Calibration tape for the calibrated continuous study")
     parser.add_argument("--hindsight-seconds", type=int, help="Time per day for the fixed day-ahead, IDA1 and reserve hindsight ceiling")
     parser.add_argument("--soc-feedback", action="store_true", help="Compare trading with simulated charge observations at each decision")
     correction = parser.add_mutually_exclusive_group()

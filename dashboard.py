@@ -372,16 +372,22 @@ def historical_afrr_awards() -> None:
 
 
 def combined_reserve_replay() -> None:
-    folder = ROOT / "runs" / "combined_reserve_august"
-    path = folder / "reserve_replay.json"
-    if not path.exists():
+    studies = {"Calibrated continuous prices": "combined_calibrated_reserve_august",
+               "Prices estimated from recent trades": "combined_reserve_august"}
+    reports = {}
+    for label, folder in studies.items():
+        path = ROOT / "runs" / folder / "reserve_replay.json"
+        if path.exists():
+            report = json.loads(path.read_text(encoding="utf-8"))
+            if report.get("continuous_replay"):
+                reports[label] = report
+    if not reports:
         return
-    report = json.loads(path.read_text(encoding="utf-8"))
-    continuous = report.get("continuous_replay")
-    if not continuous:
-        return
-    activation = report.get("activation_replay", {})
     st.subheader("Balancing and continuous trading together")
+    label = st.selectbox("Continuous prices in the balancing study", reports) if len(reports) > 1 else next(iter(reports))
+    report = reports[label]
+    continuous = report["continuous_replay"]
+    activation = report.get("activation_replay", {})
     energy_only, protected, reserve = st.columns(3)
     energy_only.metric("Continuous gain with energy only", f"€{continuous['energy_only_increment_eur']:,.2f}")
     protected.metric("Continuous gain with reserve", f"€{continuous['energy_and_reserve_increment_eur']:,.2f}")
@@ -394,8 +400,10 @@ def combined_reserve_replay() -> None:
         replay, ceiling, opportunity = st.columns(3)
         replay.metric("Combined modeled profit", money(hindsight["replay_eur"]))
         ceiling.metric("Same-award hindsight ceiling", money(hindsight["upper_eur"]))
-        gap = hindsight["gap_upper_fraction"]
-        opportunity.metric("Gap to ceiling", f"{gap:.1%}" if gap is not None else "—")
+        low, high = hindsight.get("gap_lower_fraction"), hindsight["gap_upper_fraction"]
+        gap = f"{low:.1%}–{high:.1%}" if low is not None and high is not None and abs(high - low) >= .0005 else (
+            f"{high:.1%}" if high is not None else "—")
+        opportunity.metric("Gap with the same aFRR awards" if low is not None else "Gap to ceiling", gap)
         st.caption("Hindsight starts from the same day-ahead and IDA1 positions and reserve awards. It knows later fills and activations, "
                    "and can place fractional lots. The ceiling applies to the same delivery days with a fully delivered activation profile.")
 
@@ -901,12 +909,17 @@ def continuous_forecast_study() -> None:
     matched = [item for item in hindsight if item.get("continuous_study") == selected.parent.name
                and abs(item["strategy_eur"] - candidate["profit_eur"]) < .02 and item["gap_fraction_range"] is not None]
     if matched:
-        linked = min(matched, key=lambda item: item["hindsight_upper_eur"] - item["hindsight_feasible_eur"])
+        linked = min(matched, key=lambda item: (item["fractional_lots"], item["hindsight_upper_eur"] - item["hindsight_feasible_eur"]))
         low, high = linked["gap_fraction_range"]
         st.metric("Calibrated five-market gap to perfect foresight", f"{low:.1%}–{high:.1%}")
         st.caption(f"Perfect foresight uses the calibrated policy’s continuous order prices and can replan trades in all "
                    f"five energy markets. The best linked plan earned {money(linked['hindsight_feasible_eur'])} and the "
                    f"solver’s ceiling was {money(linked['hindsight_upper_eur'])}. The comparison covers energy trading.")
+        if linked["fractional_lots"]:
+            st.caption("This benchmark allows trades smaller than the market lot size.")
+        elif relaxed := next((item for item in matched if item["fractional_lots"]), None):
+            low, high = relaxed["gap_fraction_range"]
+            st.caption(f"Allowing trades smaller than the market lot size gave a gap of {low:.1%}–{high:.1%}.")
     baseline_score, modeled_score = (run["scores"][name] for name in (RECENT, CALIBRATED))
     st.caption(f"Average price error was €{baseline_score['median_mae_eur_mwh']:.2f}/MWh with recent trades "
                f"and €{modeled_score['median_mae_eur_mwh']:.2f}/MWh with calibration. Both policies began with the same "

@@ -7,10 +7,11 @@ from pyomo.opt import SolverResults, TerminationCondition
 
 from bess_optimizer.dispatch import Battery, TradingCosts, make_solver
 from bess_optimizer.five_market_benchmark import (
-    FixedReserve, Opportunity, TradingBatch, auction_opportunities, continuous_batches, solve_benchmark,
+    BenchmarkSolution, FixedReserve, Opportunity, TradingBatch, auction_opportunities, check_continuous_fills, continuous_batches,
+    solve_benchmark, solve_benchmark_model,
 )
 from bess_optimizer.ida1 import AuctionAssumptions
-from bess_optimizer.overnight_hindsight import DeliveryDay, check_continuous_fills, compare
+from bess_optimizer.overnight_hindsight import DeliveryDay, compare
 from bess_optimizer.reserve_activation import activation_ledger
 
 
@@ -151,3 +152,19 @@ class FiveMarketBenchmarkTest(unittest.TestCase):
         self.assertAlmostEqual(linked["priced_upper_eur"].sum(), 90.)
         self.assertAlmostEqual(partitioned["hindsight_feasible_eur"].sum(), 0.)
         self.assertAlmostEqual(partitioned["priced_upper_eur"].sum(), 90.)
+
+    def test_linked_benchmark_uses_feasible_day_ahead_profit_if_full_solve_stops_early(self):
+        day = pd.Timestamp("2026-08-03")
+        batch = TradingBatch(day.tz_localize("UTC"), (Opportunity(0, .05, 0., 50., 0.),), "Continuous")
+        delivery = DeliveryDay(day, np.array([10., 100.]), np.zeros(2), np.zeros(2), (batch,), 2, 2., 2., 0.)
+        battery = Battery(4, 4, 4, 2, 1, 1)
+
+        def solve(model, solver):
+            if len(model.day[0].batch):
+                return BenchmarkSolution(None, 95.)
+            return solve_benchmark_model(model, solver)
+
+        with patch("bess_optimizer.overnight_hindsight.solve_benchmark_model", side_effect=solve):
+            result = compare([delivery], 1, (1., 3.), battery, TradingCosts(wear_eur_mwh_discharged=0), 0., 0., self.solver)
+        self.assertAlmostEqual(result["hindsight_feasible_eur"].iat[0], 90.)
+        self.assertAlmostEqual(result["priced_upper_eur"].iat[0], 95.)

@@ -21,10 +21,24 @@ from .rolling_continuous import (
     CALIBRATED, ORDER_COLUMNS, RECENT, archive_days, read_tape, recovery_history, recovery_premiums, replay_day,
 )
 
+TRAIN_ARCHIVE = Path("data/raw/continuous/trades_202606.zip")
+CALIBRATION_ARCHIVE = Path("data/raw/continuous/trades_202607.zip")
+
 
 def digest(path):
     with path.open("rb") as file:
         return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def reproduce_model(audit, train_archive, calibration_archive, hashes, auctions, config, first):
+    sources = {**hashes, "archive": config["archive_sha256"], "train_archive": digest(train_archive),
+               "calibration_archive": digest(calibration_archive)}
+    if sources != audit["inputs_sha256"]:
+        raise ValueError("Use the same fitting and market archives as the calibrated continuous forecast study")
+    model, fit = fit_archives(train_archive, calibration_archive, auctions, config["volume_share"], first)
+    if fit != audit["fit"]:
+        raise ValueError("The model must reproduce the saved continuous training and calibration windows")
+    return model
 
 
 def run(args):
@@ -117,7 +131,7 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    paths = {"train_archive": "data/raw/continuous/trades_202606.zip", "calibration_archive": "data/raw/continuous/trades_202607.zip",
+    paths = {"train_archive": TRAIN_ARCHIVE, "calibration_archive": CALIBRATION_ARCHIVE,
              "archive": "data/fresh/november24/trades_202608_with_prior.zip", "baseline": "runs/overnight_cash_august/carry",
              "auctions": "data/fresh/shape_holdout/omie_combined.csv", "esios": "data/fresh/shape_holdout/esios_combined.csv",
              "gas": "data/fresh/shape_holdout/mibgas_combined.csv", "output": "runs/continuous_forecast_august"}
