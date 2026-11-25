@@ -68,3 +68,20 @@ class JointCapacityHindsightTest(unittest.TestCase):
                                  TradingCosts(wear_eur_mwh_discharged=0.), 0., self.solver, joint_reserve=reserve)
         self.assertAlmostEqual(result.feasible_eur, 0.)
         self.assertAlmostEqual(result.upper_eur, 0.)
+
+    def test_downward_award_can_reverse_export_only_when_configured(self):
+        zero = np.zeros(2)
+        battery = Battery(4, 4, 2, 1, 1, 1)
+        menu = {(0, 1): capacity_segments([(mw, mw, 10. * mw) for mw in range(4)])}
+        reserve = JointReserve(pd.Timestamp("2026-08-04T14:00Z"), menu, np.array([[0., 1.], [0., 0.]]),
+                               np.array([[0., -100.], [0., 0.]]), EnergyPriceLimits(-1000., 1000.), True, False)
+        options = zero, zero, zero, (), 1, 0., battery, TradingCosts(wear_eur_mwh_discharged=0.), 0., self.solver
+        for permitted, expected_mw, expected_cash in ((False, 2., 70.), (True, 3., 105.)):
+            model = build_benchmark(*options, joint_reserve=replace(reserve, allow_mode_switch=permitted))
+            for t, (charge, discharge) in enumerate(((0., .5), (.5, 0.))):
+                model.da.charge[t].fix(charge)
+                model.da.discharge[t].fix(discharge)
+            model.objective = pyo.Objective(expr=model.net_eur, sense=pyo.maximize)
+            result = solve_benchmark_model(model, self.solver)
+            self.assertAlmostEqual(pyo.value(model.capacity[0, 1].award), expected_mw)
+            self.assertAlmostEqual(result.feasible_eur, expected_cash)
