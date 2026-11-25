@@ -1,4 +1,6 @@
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
@@ -13,6 +15,16 @@ class DispatchTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.solver = make_solver("highs")
+
+    def test_automatic_solver_skips_size_limited_gurobi(self):
+        gurobi = SimpleNamespace(available=lambda **_: True, options={})
+        highs = SimpleNamespace(available=lambda **_: True, options={})
+        solvers = {"gurobi_direct": gurobi, "highs": highs}
+        with patch("bess_optimizer.dispatch.pyo.SolverFactory", side_effect=solvers.__getitem__), \
+                patch("bess_optimizer.dispatch.gurobi_supports_replay", return_value=False) as probe:
+            self.assertEqual(make_solver("auto"), ("highs", highs))
+            self.assertEqual(make_solver("gurobi"), ("gurobi", gurobi))
+        probe.assert_called_once_with(gurobi)
 
     def test_power_inventory_and_fee_accounting(self):
         battery = Battery(import_mw=5, export_mw=3, usable_mwh=6, initial_soc_mwh=2)

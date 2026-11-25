@@ -101,10 +101,28 @@ def make_solver(preferred: str = "auto"):
             if solver.available(exception_flag=False):
                 solver.options["MIPGap" if name == "gurobi" else "mip_rel_gap"] = 1e-6
                 solver.options["Threads" if name == "gurobi" else "threads"] = 1
+                if name == "gurobi" and preferred == "auto" and not gurobi_supports_replay(solver):
+                    continue
                 return name, solver
         except (ApplicationError, ImportError):
             continue
     raise RuntimeError(f"No usable MILP solver among {', '.join(candidates)}")
+
+
+def gurobi_supports_replay(solver):
+    """Check automatic selection against the bundled license's model-size limit."""
+    import gurobipy as gp
+
+    probe = pyo.ConcreteModel()
+    probe.position = pyo.Var(range(2001), bounds=(0., 1.))
+    probe.objective = pyo.Objective(expr=sum(probe.position.values()))
+    try:
+        result = solver.solve(probe, load_solutions=False)
+    except gp.GurobiError as error:
+        if error.errno == gp.GRB.Error.SIZE_LIMIT_EXCEEDED:
+            return False
+        raise
+    return result.solver.termination_condition == pyo.TerminationCondition.optimal
 
 
 def battery_model(hours, battery, *, opening_soc=None, fix_terminal=True):
