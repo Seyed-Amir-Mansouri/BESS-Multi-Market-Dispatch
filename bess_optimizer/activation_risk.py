@@ -10,6 +10,10 @@ REPEAT_FIELDS = ("repeat_up_fraction", "repeat_down_fraction")
 REPEAT_HISTORY = {"lookback_days": 28, "delay_days": 3, "quantile": .9, "min_days_per_quarter": 7}
 
 
+def repeat_guard_settings(combine_full_call):
+    return {**REPEAT_HISTORY, "combine_full_call": True} if combine_full_call else REPEAT_HISTORY
+
+
 def read_activation_history(path):
     directions = ("up", "down")
     volumes = [f"afrr_activation_{side}_mwh" for side in directions]
@@ -50,11 +54,16 @@ def validate_fractions(fractions, count):
     return values
 
 
-def protect_repeated_calls(block, soc, up, down, fractions, battery, terminal_margin, recovery_start):
+def protect_repeated_calls(block, soc, up, down, fractions, battery, terminal_margin, recovery_start, *,
+                           combine_full_call=False, allow_mode_switch=False):
     """Keep charge available for cumulative same-direction calls across the day."""
     count = len(soc)
-    duty = validate_fractions(fractions, count) * .25 / battery.discharge_efficiency
+    fraction = validate_fractions(fractions, count)
+    slope = .25 / battery.discharge_efficiency
+    duty = fraction * slope
     block.cumulative = pyo.Var(range(count), range(2), domain=pyo.NonNegativeReals)
+    if combine_full_call:
+        block.extra_call = pyo.Var(range(count), range(2), domain=pyo.NonNegativeReals)
     block.repeat_limits = pyo.ConstraintList()
     target = battery.target_soc_mwh
     for t in range(count):
@@ -62,12 +71,26 @@ def protect_repeated_calls(block, soc, up, down, fractions, battery, terminal_ma
         for side, amount in enumerate((up[t], down[t])):
             previous = block.cumulative[t - 1, side] if t else 0.
             block.repeat_limits.add(block.cumulative[t, side] == previous + duty[t, side] * amount)
-        block.repeat_limits.add(soc[t] >= loss)
-        block.repeat_limits.add(soc[t] <= battery.usable_mwh - gain)
+            if combine_full_call:
+                extra = block.extra_call[t, side]
+                block.repeat_limits.add(extra >= (1 - fraction[t, side]) * slope * amount)
+                if t:
+                    block.repeat_limits.add(extra >= block.extra_call[t - 1, side])
+        physical_loss = loss + block.extra_call[t, 0] if combine_full_call else loss
+        physical_gain = gain + block.extra_call[t, 1] if combine_full_call else gain
+        block.repeat_limits.add(soc[t] >= physical_loss)
+        block.repeat_limits.add(soc[t] <= battery.usable_mwh - physical_gain)
+        if combine_full_call and allow_mode_switch:
+            # A reversal can reach an extreme before the end-of-quarter charge.
+            opening = soc[t - 1] if t else battery.initial_soc_mwh
+            block.repeat_limits.add(opening >= physical_loss)
+            block.repeat_limits.add(opening <= battery.usable_mwh - physical_gain)
         if t == count - 1:
+            # The planning allowance covers ordinary stress. The combined case
+            # can use the separately priced charge recovery window.
             block.repeat_limits.add(soc[t] >= target - terminal_margin + loss)
             block.repeat_limits.add(soc[t] <= target + terminal_margin - gain)
         if 0 < recovery_start < count and t == recovery_start - 1:
             hours = .25 * (count - recovery_start)
-            block.repeat_limits.add(soc[t] >= target - hours * battery.import_mw * battery.charge_efficiency + loss)
-            block.repeat_limits.add(soc[t] <= target + hours * battery.export_mw / battery.discharge_efficiency - gain)
+            block.repeat_limits.add(soc[t] >= target - hours * battery.import_mw * battery.charge_efficiency + physical_loss)
+            block.repeat_limits.add(soc[t] <= target + hours * battery.export_mw / battery.discharge_efficiency - physical_gain)

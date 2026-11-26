@@ -11,12 +11,11 @@ from .settlement import energy_settlement, wear_charges
 
 def corrective_bids(position, hours, battery, economics, reserve, recovery_start, tolerance, solver, *, planning_buffer=True):
     """Reduce charge violations while keeping any subset of fills from worsening them."""
-    lower, upper, loss, gain = reserve.protection(position, hours, battery)
+    lower, upper, minimum, maximum = reserve.position_bounds(position, hours, battery, recovery_start, tolerance,
+                                                             planning_buffer=planning_buffer)
     empty = np.zeros(len(hours)), np.full(len(hours), np.nan)
     if np.any(position < lower - 1e-7) or np.any(position > upper + 1e-7):
         return empty
-    minimum, maximum = reserve.inventory_limits(hours, battery, loss, gain, recovery_start, tolerance,
-                                                planning_buffer=planning_buffer)
     base = battery.initial_soc_mwh + np.cumsum(charge_change(position, battery))
     shortage, excess = base < minimum - 1e-7, base > maximum + 1e-7
     # An order can help only if it precedes an existing violation in its direction.
@@ -91,8 +90,7 @@ def economic_correction(position, hours, battery, economics, reserve, recovery_s
     """Trade a buffer-only deviation if expected net cash beats waiting for charge recovery."""
     if not np.isfinite(prices[recovery_start:]).all():
         return np.zeros(len(hours)), np.full(len(hours), np.nan)
-    lower, upper, loss, gain = reserve.protection(position, hours, battery)
-    minimum, maximum = reserve.inventory_limits(hours, battery, loss, gain, recovery_start, tolerance)
+    lower, upper, minimum, maximum = reserve.position_bounds(position, hours, battery, recovery_start, tolerance)
     soc = battery.initial_soc_mwh + np.cumsum(charge_change(position, battery))
     error = battery.target_soc_mwh - soc[-1]
     direction = -1 if error >= 0. else 1

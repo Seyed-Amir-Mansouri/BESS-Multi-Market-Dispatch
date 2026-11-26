@@ -282,7 +282,9 @@ def build_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
                 sizes = {key: getattr(value, availability) for key, value in model.capacity.items()}
                 up, down = ([sizes.get((t, side), 0.) for t in model.period] for side in range(2))
                 protect_repeated_calls(block, inventory, up, down, joint_reserve.repeat_fractions,
-                                       battery, joint_reserve.terminal_margin_mwh, recovery_start)
+                                       battery, joint_reserve.terminal_margin_mwh, recovery_start,
+                                       combine_full_call=joint_reserve.combine_full_call,
+                                       allow_mode_switch=joint_reserve.allow_mode_switch)
 
         def before_awards():
             positions = {t: exports[t] - imports[t] for t in reserve_periods}
@@ -505,7 +507,8 @@ def solve_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
                 raise RuntimeError("The joint hindsight schedule failed the full-call reserve check")
             if joint_reserve.repeat_fractions is not None:
                 guard = ReserveCommitment(obligation[:, 0], obligation[:, 1], 1, joint_reserve.terminal_margin_mwh,
-                                          joint_reserve.allow_mode_switch, joint_reserve.repeat_fractions)
+                                          joint_reserve.allow_mode_switch, joint_reserve.repeat_fractions,
+                                          joint_reserve.combine_full_call)
                 if not guard.baseline_is_feasible(position, np.full(len(position), .25), battery, recovery_start, None):
                     raise RuntimeError("The joint hindsight schedule failed the repeated-call charge check")
         rows = pd.DataFrame({"delivery_utc": range(len(schedule)), "scheduled_mwh": schedule,

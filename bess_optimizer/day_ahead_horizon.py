@@ -21,7 +21,7 @@ from .forecast import feature_frame, verified_day_ahead_lags
 from .market import MADRID, Market
 from .omie import atomic_write
 from .price_timing import timing_scores
-from .activation_risk import REPEAT_FIELDS, REPEAT_HISTORY, read_activation_history, repeat_call_fractions
+from .activation_risk import REPEAT_FIELDS, read_activation_history, repeat_call_fractions, repeat_guard_settings
 from .reserve_day_ahead import capacity_forecast, plan_reserve_before_auction
 from .weighted_price_timing import weighted_timing
 
@@ -62,7 +62,7 @@ def forward_forecast(inputs, settings, timeline):
 
 def simulate(data, battery, costs, solver, *, cash_paths=None, cash_budget_eur=None, paired_paths=None, recourse_seconds=6.,
              timing_prices=None, reserve_prices=None, reserve_solver=None, reserve_recovery_quarters=8,
-             activation_history=None):
+             activation_history=None, combine_full_call=False):
     """Commit one day's schedule, carrying its charge into the next solve."""
     if battery.target_soc_mwh != battery.initial_soc_mwh:
         raise ValueError("The comparison needs equal charge at the start and end of the full evaluation")
@@ -160,7 +160,8 @@ def simulate(data, battery, costs, solver, *, cash_paths=None, cash_budget_eur=N
                     asset = replace(opening_battery, terminal_soc_mwh=soc[strategy])
                     reserve_result = plan_reserve_before_auction(median, forecast, cash_paths[day], reference, asset, costs,
                                                                  cash_budget_eur, CASH_TAIL_PROBABILITY, reserve_recovery_quarters,
-                                                                 reserve_solver, solver, repeat_fractions=duty)
+                                                                 reserve_solver, solver, repeat_fractions=duty,
+                                                                 combine_full_call=combine_full_call)
                 comparison.append((RESERVE_CARRY, reserve_result[0], opening, portion, shift if tomorrow.size else 0.))
         for strategy, dispatch, start, periods, shift in comparison:
             committed = replace(dispatch, imported_mwh=dispatch.imported_mwh[periods],
@@ -276,7 +277,7 @@ def run(args):
                          "expected_capacity_receipt_fraction": .5, "terminal_margin_mwh": 2.,
                          "energy_cash_budget_eur": budget, "time_limit_seconds": args.reserve_seconds}
         if activation_history is not None:
-            reserve_audit["repeat_call_guard"] = REPEAT_HISTORY
+            reserve_audit["repeat_call_guard"] = repeat_guard_settings(args.combined_call_guard)
     if args.replan_tomorrow:
         timeline = timeline.union(pd.DatetimeIndex(fitted.calibration["delivery_utc"]))
     prices, actual, training = forward_forecast(inputs, settings, timeline)
@@ -304,7 +305,7 @@ def run(args):
     ledger = simulate(data, battery, all_costs, solver, cash_paths=cash_paths, cash_budget_eur=budget,
                       paired_paths=paired_paths, recourse_seconds=args.recourse_seconds, timing_prices=timing_prices,
                       reserve_prices=reserve_prices, reserve_solver=reserve_solver, reserve_recovery_quarters=args.reserve_recovery_quarters,
-                      activation_history=activation_history)
+                      activation_history=activation_history, combine_full_call=args.combined_call_guard)
     daily = ledger.groupby(["date", "strategy"], as_index=False).agg(
         net_eur=("net_eur", "sum"), closing_soc_mwh=("soc_mwh", "last"), opening_soc_mwh=("opening_soc_mwh", "first"),
     )
@@ -359,8 +360,11 @@ def main():
     parser.add_argument("--reserve-seconds", type=float, default=8., help="Time limit for each day-ahead reserve plan")
     parser.add_argument("--reserve-recovery-quarters", type=int, default=8, help="Reserve-free quarters at the end of delivery")
     parser.add_argument("--activation-history", type=Path, help="Guard planned reserve against repeated calls")
+    parser.add_argument("--combined-call-guard", action="store_true", help="Hold charge for repeated calls and one full call together")
     parser.add_argument("--recourse-seconds", type=float, default=6., help="Solver time per two-day scenario plan")
     args = parser.parse_args()
+    if args.combined_call_guard and args.activation_history is None:
+        parser.error("Combined call protection needs --activation-history")
     if args.activation_history is not None and args.reserve_forecast is None:
         parser.error("An activation history must be used with a reserve forecast")
     if args.study.resolve() == args.output.resolve():

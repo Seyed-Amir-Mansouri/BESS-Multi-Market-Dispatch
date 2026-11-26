@@ -108,6 +108,15 @@ def same_replay_conditions(reference, candidate):
                     for key in ("archive_sha256", "forecast_study_inputs_sha256")))
 
 
+def activation_stress(reference, candidate):
+    rows = [pd.read_csv(folder / "afrr_energy_rolling_cases.csv",
+                        usecols=["date", "profile_date", "export_first", "fully_delivered"]) for folder in (reference, candidate)]
+    paired = rows[0].merge(rows[1], on=["date", "profile_date", "export_first"], suffixes=("_reference", "_candidate"),
+                           validate="one_to_one")
+    return {"cases": len(paired), "reference_failures": int((~paired["fully_delivered_reference"]).sum()),
+            "candidate_failures": int((~paired["fully_delivered_candidate"]).sum())}
+
+
 def run(args):
     reference, before = read_run(args.reference)
     candidate, after = read_run(args.candidate)
@@ -115,18 +124,26 @@ def run(args):
     if not same_replay_conditions(reference, candidate):
         raise ValueError("Both reserve plans must use matching activation, offer limits and market data")
     endpoints = pd.read_csv(args.replay / "daily.csv")
-    if args.compare_capacity_forecast:
-        verify_capacity_positions(args.compare_capacity_forecast, candidate["activation_minutes"])
-        if ("capacity_gate_forecast" not in candidate or "capacity_book_scenarios" in reference
-                or ("capacity_gate_forecast" in reference and "capacity_book_scenarios" not in candidate)
-                or reference.get("repeat_call_guard") != candidate.get("repeat_call_guard")):
+    offers = args.compare_capacity_forecast or args.compare_call_guard
+    if offers:
+        verify_capacity_positions(offers, candidate["activation_minutes"])
+        controls = reference.get("repeat_call_guard", {})
+        updated = candidate.get("repeat_call_guard", {})
+        if args.compare_call_guard:
+            if (not controls or controls.get("combine_full_call") or updated != {**controls, "combine_full_call": True}
+                    or any(reference.get(key) != candidate.get(key)
+                           for key in ("capacity_payment_model", "capacity_gate_forecast", "capacity_book_scenarios"))):
+                raise ValueError("The call guard experiment needs the same bidding model and a combined full-call candidate")
+        elif ("capacity_gate_forecast" not in candidate or "capacity_book_scenarios" in reference
+              or ("capacity_gate_forecast" in reference and "capacity_book_scenarios" not in candidate)
+              or controls != updated):
             raise ValueError("Provide comparable capacity bidding policies with the same repeated-call rules")
         benchmark = None
         if args.common_hindsight:
             audit = json.loads((args.common_hindsight / "reserve_replay.json").read_text(encoding="utf-8"))
             joint = audit["joint_hindsight"]
             if (not joint.get("common_capacity_quote_forecasts") or not joint.get("repeat_call_protection")
-                    or reference.get("repeat_call_guard") != audit.get("repeat_call_guard")
+                    or controls != audit.get("repeat_call_guard")
                     or not same_replay_conditions(audit, candidate)):
                 raise ValueError("Supply a common quote benchmark using matching replay and repeated-call rules")
             benchmark = pd.read_csv(args.common_hindsight / "joint_hindsight.csv")
@@ -140,7 +157,7 @@ def run(args):
     test_period = endpoints["date"].sort_values()
     report.update(reserve_model=horizon["reserve_day_ahead_plan"], continuous=horizon["continuous"],
                   first=test_period.iloc[0], last=test_period.iloc[-1])
-    if args.compare_capacity_forecast:
+    if offers:
         report.update(capacity_gate_forecast=candidate["capacity_gate_forecast"],
                       capacity_payment_model=candidate["capacity_payment_model"],
                       first=report["reserve_model"]["forecast_start"], last=report["reserve_model"]["forecast_end"])
@@ -149,8 +166,11 @@ def run(args):
     if "capacity_book_scenarios" in candidate:
         report["capacity_book_scenarios"] = candidate["capacity_book_scenarios"]
         report["reference_capacity_payment_model"] = reference.get("capacity_payment_model", "Day-ahead median price")
-        if args.compare_capacity_forecast:
-            report["award_forecast"] = award_forecast(args.candidate, args.compare_capacity_forecast[1], candidate["activation_minutes"])
+        if offers:
+            report["award_forecast"] = award_forecast(args.candidate, offers[1], candidate["activation_minutes"])
+    if args.compare_call_guard:
+        report["combined_call_comparison"] = True
+        report["activation_stress"] = activation_stress(args.reference, args.candidate)
     atomic_write(args.output / "reserve_planning_cases.csv", paired.to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "reserve_planning.json", json.dumps(report, indent=2, allow_nan=False).encode("utf-8"))
     print(json.dumps(report, indent=2), flush=True)
@@ -160,12 +180,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("reference", "candidate", "replay", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
-    parser.add_argument("--compare-capacity-forecast", nargs=2, type=Path, metavar=("ORIGINAL_OFFERS", "UPDATED_OFFERS"),
-                        help="Compare the reserve gate forecast with the original on the same confirmed energy position")
+    experiments = parser.add_mutually_exclusive_group()
+    experiments.add_argument("--compare-capacity-forecast", nargs=2, type=Path, metavar=("ORIGINAL_OFFERS", "UPDATED_OFFERS"),
+                             help="Compare the reserve gate forecast with the original on the same confirmed energy position")
+    experiments.add_argument("--compare-call-guard", nargs=2, type=Path, metavar=("ORIGINAL_OFFERS", "GUARDED_OFFERS"),
+                             help="Compare the combined call guard on the same confirmed energy position and bidding model")
     parser.add_argument("--common-hindsight", type=Path, help="Use a shared capacity quote benchmark for both strategies")
     args = parser.parse_args()
-    if args.common_hindsight and not args.compare_capacity_forecast:
-        parser.error("A shared quote benchmark needs a matched capacity forecast comparison")
+    if args.common_hindsight and not (args.compare_capacity_forecast or args.compare_call_guard):
+        parser.error("A shared quote benchmark needs a matched bidding or call guard comparison")
     run(args)
 
 

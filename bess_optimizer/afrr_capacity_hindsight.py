@@ -31,6 +31,7 @@ class JointReserve:
     allow_mode_switch: bool
     terminal_margin_mwh: float = 2.0
     repeat_fractions: np.ndarray | None = None
+    combine_full_call: bool = False
 
 
 def capacity_segments(points):

@@ -28,7 +28,7 @@ def capacity_forecast(path, expected, settings):
 
 def plan_reserve_before_auction(median, prices, scenarios, reference, battery, costs, budget, probability,
                                 recovery_quarters, solver, backup_solver, *, expected_fraction=.5, terminal_margin=2.,
-                                repeat_fractions=None):
+                                repeat_fractions=None, combine_full_call=False):
     """Use a discounted capacity forecast and keep the energy-only downside limit."""
     count = len(prices)
     if (median.shape != (count, 2) or not np.isfinite(median).all() or not 1 <= recovery_quarters < count
@@ -39,7 +39,7 @@ def plan_reserve_before_auction(median, prices, scenarios, reference, battery, c
     hours = np.full(count, QUARTER_HOURS)
     nominal = reference.exported_mwh - reference.imported_mwh
     up, down, _ = reserve_plan(nominal, weights, battery, 1, terminal_margin, backup_solver,
-                               recovery_periods=recovery_quarters, repeat_fractions=repeat_fractions)
+                               recovery_periods=recovery_quarters, repeat_fractions=repeat_fractions, combine_full_call=combine_full_call)
     protected = np.column_stack((up, down))
     baseline_objective = float(reference.settle(prices, costs, hours=hours).sum() + (protected * weights).sum())
     reference_profit = reference.settle(scenarios, costs, hours=hours).sum(axis=1)
@@ -62,7 +62,8 @@ def plan_reserve_before_auction(median, prices, scenarios, reference, battery, c
     if repeat_fractions is not None:
         capacity = {key: block.offered for key, block in model.capacity.items()}
         up, down = ([capacity.get((t, side), 0.) for t in range(count)] for side in (0, 1))
-        protect_repeated_calls(model.reserve, inventory, up, down, repeat_fractions, battery, terminal_margin, recovery_start)
+        protect_repeated_calls(model.reserve, inventory, up, down, repeat_fractions, battery, terminal_margin, recovery_start,
+                               combine_full_call=combine_full_call)
     income = sum(weights[t, side] * block.offered for (t, side), block in model.capacity.items())
     model.objective = pyo.Objective(expr=trade_profit(model, prices, costs) + income, sense=pyo.maximize)
     solution = solve_benchmark_model(model, solver)
@@ -79,7 +80,8 @@ def plan_reserve_before_auction(median, prices, scenarios, reference, battery, c
     if min(margins) < -1e-6 or mass @ np.sort(relative) / mass.sum() < -budget - .01:
         raise RuntimeError("The day-ahead reserve plan exceeded its charge or energy cash limit")
     if repeat_fractions is not None:
-        reserve = ReserveCommitment(offers[:, 0], offers[:, 1], 1, terminal_margin, repeat_fractions=repeat_fractions)
+        reserve = ReserveCommitment(offers[:, 0], offers[:, 1], 1, terminal_margin,
+                                    repeat_fractions=repeat_fractions, combine_full_call=combine_full_call)
         if not reserve.baseline_is_feasible(plan.exported_mwh - plan.imported_mwh, hours, battery, recovery_start, None):
             raise RuntimeError("The day-ahead reserve plan exceeded the repeated-call limits")
     return plan, offers, "optimized", float((offers * weights).sum())

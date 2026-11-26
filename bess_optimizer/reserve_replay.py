@@ -326,7 +326,7 @@ def run_replay(args, book):
     ida1 = dispatch.loc[dispatch["strategy"].eq(STACK_LABELS[0])].sort_values("delivery_utc")
     daily, control_intervals, unmatched_awards = [], [], []
     fractional_awards = []
-    activation_cases, activation_intervals = [], []
+    activation_cases, activation_intervals, rolling_intervals = [], [], []
     missing_tape, missing_prior, orders, combined, bounds = [], [], [], [], []
     feedback_cases, feedback_decisions, feedback_intervals = [], [], []
     corrective_cases, corrective_decisions = [], []
@@ -362,9 +362,11 @@ def run_replay(args, book):
                 # replay takes whole-MW awards.
                 fractional_awards.append(delivery_date)
                 continue
-        duty = booked[list(REPEAT_FIELDS)].to_numpy() if "repeat_call_guard" in screen else None
+        repeat = screen.get("repeat_call_guard", {})
+        duty = booked[list(REPEAT_FIELDS)].to_numpy() if repeat else None
         award = ReserveCommitment(awarded[:, 0], awarded[:, 1], args.minutes // 15,
-                                  screen["terminal_margin_mwh"], screen["allow_mode_switch"], duty)
+                                  screen["terminal_margin_mwh"], screen["allow_mode_switch"], duty,
+                                  combine_full_call=repeat.get("combine_full_call", False))
         recovery = len(rows) - recovery_quarters
         if award.recovery_start > recovery:
             raise ValueError("Reserve remains active during the planned charge recovery window")
@@ -489,8 +491,8 @@ def run_replay(args, book):
                     if args.roll_energy_offers:
                         updated, bid_ledger = rolling_offer_profile(updates, periods, profile, quotes, awarded, battery,
                                                                    costs, prices[recovery:], energy_limits, export_first=export_first)
-                        rolled, _ = replay_profile(direct_protected, awarded, updated, battery, costs, recovery,
-                                                   export_first=export_first)
+                        rolled, rolling_ledger = replay_profile(direct_protected, awarded, updated, battery, costs, recovery,
+                                                               export_first=export_first)
                         base_profit = receipts + daily[-1]["energy_eur"]
                         rolling_cases.append({**keys, **rolled, "original_fully_delivered": priced["fully_delivered"],
                                               "backup_profit_eur": base_profit + priced["energy_delta_eur"],
@@ -498,11 +500,13 @@ def run_replay(args, book):
                                               "price_policy_change_eur": rolled["energy_delta_eur"] - priced["energy_delta_eur"]})
                         if delivery_date == profile_date:
                             updated_quotes.extend({**keys, **entry} for entry in bid_ledger)
+                            rolling_intervals.append(rolling_ledger.assign(**keys))
                             if args.joint_curves and rolled["fully_delivered"] and priced["fully_delivered"]:
                                 capacity_gate, _ = afrr_capacity_times(day.date())
                                 reserve = JointReserve(pd.Timestamp(capacity_gate), menus, *profile, energy_limits, export_first,
                                                        screen["allow_mode_switch"], screen["terminal_margin_mwh"],
-                                                       duty if benchmark_quotes is not None else None)
+                                                       duty if benchmark_quotes is not None else None,
+                                                       award.combine_full_call if benchmark_quotes is not None else False)
                                 up, down = rows[["imbalance_up", "imbalance_down"]].to_numpy().T
                                 ceiling = solve_benchmark(rows["price_eur_mwh"].to_numpy(), up, down, joint_batches, recovery,
                                                           tolerance, battery, costs, assumptions.final_import_fee_eur_mwh, joint_solver,
@@ -676,6 +680,9 @@ def run_replay(args, book):
                                               "award_timing": "normal schedule, no receipt time", "acceptance": "quarter-hour effective-price proxy"}
         atomic_write(args.output / "afrr_energy_offers.csv", pd.DataFrame(energy_quotes).to_csv(index=False).encode("utf-8"))
         atomic_write(args.output / "afrr_energy_offer_cases.csv", cases.to_csv(index=False).encode("utf-8"))
+        if rolling_intervals:
+            ledger = pd.concat(rolling_intervals, ignore_index=True)
+            atomic_write(args.output / "afrr_energy_rolling_intervals.csv", ledger.to_csv(index=False).encode("utf-8"))
         if args.roll_energy_offers:
             cases = pd.DataFrame(rolling_cases)
             report["rolling_energy_offers"] = {**compare_offer_cases(cases), "matched_quote_cases": len(updated_quotes),
@@ -711,7 +718,8 @@ def run_replay(args, book):
                                      "recovery": "matched activation replay rule", "single_call_protection": True}
         if benchmark_quotes is not None:
             report["joint_hindsight"].update(common_capacity_quote_forecasts=[path.name for path in args.joint_capacity_forecasts],
-                                             repeat_call_protection=True)
+                                             repeat_call_protection=True,
+                                             combined_call_protection=screen["repeat_call_guard"].get("combine_full_call", False))
         atomic_write(args.output / "joint_hindsight.csv", bounds.to_csv(index=False).encode("utf-8"))
     if args.soc_feedback:
         if not feedback_cases:

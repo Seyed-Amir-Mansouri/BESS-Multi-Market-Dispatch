@@ -150,7 +150,9 @@ def replay_window(args, book):
                 params = source["reserve_day_ahead_plan"]
                 if capacity.any():
                     duty = rows[list(REPEAT_FIELDS)].to_numpy() if "repeat_call_guard" in params else None
-                    planned = ReserveCommitment(capacity[:, 0], capacity[:, 1], 1, params["terminal_margin_mwh"], repeat_fractions=duty)
+                    planned = ReserveCommitment(capacity[:, 0], capacity[:, 1], 1, params["terminal_margin_mwh"],
+                                                repeat_fractions=duty,
+                                                combine_full_call=params.get("repeat_call_guard", {}).get("combine_full_call", False))
                 if recovery > len(timeline) - params["recovery_quarters"]:
                     raise ValueError("The day-ahead reserve plan needs a recovery window after the continuous close")
             stack = list(replay_auction_day(rows, stages, day, battery, costs, assumptions, solver, risk, tolerance,

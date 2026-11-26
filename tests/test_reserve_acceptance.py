@@ -50,3 +50,18 @@ class CapacityAcceptanceTest(unittest.TestCase):
                                    offer_menu=menu, recovery_periods=1)
         self.assertEqual(up.tolist(), [1, 0, 0])
         self.assertEqual(down.tolist(), [0, 0, 0])
+
+    def test_menu_capacity_limits_preserve_the_linear_payment_solution(self):
+        battery = Battery(import_mw=8, export_mw=8, usable_mwh=10, initial_soc_mwh=5)
+        schedule = np.array([-.6, .3, .6 * battery.charge_efficiency * battery.discharge_efficiency - .3, 0.])
+        weights = np.array([[7., 4.], [3., 6.], [5., 2.], [0., 0.]])
+        duty = np.tile([.4, .2], (len(schedule), 1))
+        menu = {(t, side): tuple(Offer(mw, 1., float(mw), mw * weights[t, side]) for mw in range(1, 9))
+                for t in range(len(schedule)) for side in range(2)}
+        solver = make_solver("highs")
+        for seconds in (1, 2, 4):
+            settings = dict(recovery_periods=1, repeat_fractions=duty, combine_full_call=True, allow_mode_switch=True)
+            linear = reserve_plan(schedule, weights, battery, seconds, 1.5, solver, **settings)
+            selected = reserve_plan(schedule, weights, battery, seconds, 1.5, solver, offer_menu=menu, **settings)
+            self.assertAlmostEqual(float((np.column_stack(linear[:2]) * weights).sum()),
+                                   float((np.column_stack(selected[:2]) * weights).sum()))

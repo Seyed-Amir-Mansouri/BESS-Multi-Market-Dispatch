@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 import pyomo.environ as pyo
 
-from .activation_risk import REPEAT_FIELDS, REPEAT_HISTORY, protect_repeated_calls, read_activation_history, repeat_call_fractions
+from .activation_risk import REPEAT_FIELDS, protect_repeated_calls, read_activation_history, repeat_call_fractions, repeat_guard_settings
 from .afrr_public import QUOTE_FIELDS
 from .auction_history import confirmed_issues, gate_times, report_times
 from .auction_stack import STACK_LABELS
@@ -61,10 +61,12 @@ def bid_menu_cash(model, limits, menu):
 
 
 def reserve_plan(schedule, price, battery, periods, terminal_margin, solver, *, allow_mode_switch=False, qualified_mw=None,
-                 recovery_periods=0, repeat_fractions=None, offer_menu=None):
+                 recovery_periods=0, repeat_fractions=None, offer_menu=None, combine_full_call=False):
     """Maximize forecast-weighted MW subject to activation and recovery limits."""
     schedule = np.asarray(schedule, dtype=float)
     price = np.asarray(price, dtype=float)
+    if combine_full_call and repeat_fractions is None:
+        raise ValueError("A combined full and repeated call needs activation history")
     if (schedule.ndim != 1 or not len(schedule) or price.shape != (len(schedule), 2)
             or not np.isfinite(schedule).all() or not np.isfinite(price).all()
             or not 1 <= periods <= len(schedule) or not 0 <= recovery_periods < len(schedule)
@@ -92,13 +94,40 @@ def reserve_plan(schedule, price, battery, periods, terminal_margin, solver, *, 
     if recovery_periods:
         up_cap[-recovery_periods:] = 0
         down_cap[-recovery_periods:] = 0
+    charge, discharge = battery.charge_efficiency, 1 / battery.discharge_efficiency
+    # A charge shift persists after a burst. Track the tightest margin still ahead.
+    lower = np.clip(soc, 0, None)
+    upper = np.clip(battery.usable_mwh - soc, 0, None)
+    lower[-1] = max(0, min(lower[-1], soc[-1] - target + terminal_margin))
+    upper[-1] = max(0, min(upper[-1], target + terminal_margin - soc[-1]))
+    if recovery_periods:
+        t = len(schedule) - recovery_periods - 1
+        remaining = recovery_periods * QUARTER_HOURS
+        recoverable_low = soc[t] - target + remaining * battery.import_mw * charge
+        recoverable_high = target - soc[t] + remaining * battery.export_mw * discharge
+        if min(recoverable_low, recoverable_high) < -1e-6:
+            raise ValueError("The energy position requires a longer final charge recovery window")
+        lower[t] = min(lower[t], max(0, recoverable_low))
+        upper[t] = min(upper[t], max(0, recoverable_high))
+    remaining_lower = np.minimum.accumulate(lower[::-1])[::-1]
+    remaining_upper = np.minimum.accumulate(upper[::-1])[::-1]
+    if offer_menu is not None:
+        # Every admissible burst must also survive the shift from any individual full quarter.
+        def energy_at_charge_change(change):
+            return np.where(change >= 0, -change / charge, -change / discharge)
+
+        up_bound = (energy_at_charge_change(baseline - remaining_lower) - schedule) / QUARTER_HOURS
+        down_bound = (schedule - energy_at_charge_change(baseline + remaining_upper)) / QUARTER_HOURS
+        up_cap = np.minimum(up_cap, np.floor(np.maximum(0., up_bound) + 1e-6))
+        down_cap = np.minimum(down_cap, np.floor(np.maximum(0., down_bound) + 1e-6))
     model = pyo.ConcreteModel()
     model.period = pyo.RangeSet(0, len(schedule) - 1)
-    model.up = pyo.Var(model.period, domain=pyo.NonNegativeIntegers, bounds=lambda _, t: (0, up_cap[t]))
-    model.down = pyo.Var(model.period, domain=pyo.NonNegativeIntegers, bounds=lambda _, t: (0, down_cap[t]))
+    # Menu amounts are integer by construction through their binary selection.
+    domain = pyo.NonNegativeIntegers if offer_menu is None else pyo.NonNegativeReals
+    model.up = pyo.Var(model.period, domain=domain, bounds=lambda _, t: (0, up_cap[t]))
+    model.down = pyo.Var(model.period, domain=domain, bounds=lambda _, t: (0, down_cap[t]))
     model.loss = pyo.Var(model.period, domain=pyo.NonNegativeReals)
     model.gain = pyo.Var(model.period, domain=pyo.NonNegativeReals)
-    charge, discharge = battery.charge_efficiency, 1 / battery.discharge_efficiency
     model.margins = pyo.ConstraintList()
     crossing = [t for t in model.period if schedule[t] > 1e-8 and down_cap[t] * QUARTER_HOURS > schedule[t] + 1e-8]
     model.charging = pyo.Var(crossing, domain=pyo.Binary)
@@ -117,22 +146,6 @@ def reserve_plan(schedule, price, battery, periods, terminal_margin, solver, *, 
         else:
             slope = discharge if schedule[t] > 1e-8 else charge
             model.margins.add(model.gain[t] >= slope * QUARTER_HOURS * model.down[t])
-    # The SOC shift persists after the burst. Check the tightest inventory margin through the rest of the day.
-    lower = np.clip(soc, 0, None)
-    upper = np.clip(battery.usable_mwh - soc, 0, None)
-    lower[-1] = max(0, min(lower[-1], soc[-1] - target + terminal_margin))
-    upper[-1] = max(0, min(upper[-1], target + terminal_margin - soc[-1]))
-    if recovery_periods:
-        t = len(schedule) - recovery_periods - 1
-        remaining = recovery_periods * QUARTER_HOURS
-        recoverable_low = soc[t] - target + remaining * battery.import_mw * charge
-        recoverable_high = target - soc[t] + remaining * battery.export_mw * discharge
-        if min(recoverable_low, recoverable_high) < -1e-6:
-            raise ValueError("The energy position requires a longer final charge recovery window")
-        lower[t] = min(lower[t], max(0, recoverable_low))
-        upper[t] = min(upper[t], max(0, recoverable_high))
-    remaining_lower = np.minimum.accumulate(lower[::-1])[::-1]
-    remaining_upper = np.minimum.accumulate(upper[::-1])[::-1]
     for first in model.period:
         last = min(first + periods, len(schedule)) - 1
         for end in range(first, last + 1):
@@ -142,7 +155,8 @@ def reserve_plan(schedule, price, battery, periods, terminal_margin, solver, *, 
             model.margins.add(sum(model.gain[t] for t in range(first, end + 1)) <= gain_limit)
     recovery_start = len(schedule) - recovery_periods if recovery_periods else 0
     if repeat_fractions is not None:
-        protect_repeated_calls(model, soc, model.up, model.down, repeat_fractions, battery, terminal_margin, recovery_start)
+        protect_repeated_calls(model, soc, model.up, model.down, repeat_fractions, battery, terminal_margin, recovery_start,
+                               combine_full_call=combine_full_call, allow_mode_switch=allow_mode_switch)
     payment = (sum(price[t, 0] * model.up[t] + price[t, 1] * model.down[t] for t in model.period)
                if offer_menu is None else bid_menu_cash(model, np.column_stack((up_cap, down_cap)), offer_menu))
     model.objective = pyo.Objective(expr=payment, sense=pyo.maximize)
@@ -152,7 +166,7 @@ def reserve_plan(schedule, price, battery, periods, terminal_margin, solver, *, 
     if min(margins) < -1e-6:
         raise RuntimeError("Independent activation replay failed the reserve schedule's charge limits")
     if repeat_fractions is not None:
-        commitment = ReserveCommitment(up, down, periods, terminal_margin, allow_mode_switch, repeat_fractions)
+        commitment = ReserveCommitment(up, down, periods, terminal_margin, allow_mode_switch, repeat_fractions, combine_full_call)
         if not commitment.baseline_is_feasible(schedule, np.full(len(schedule), QUARTER_HOURS), battery, recovery_start, None):
             raise RuntimeError("Independent charge check failed the repeated-call limits")
     return up, down, margins
@@ -236,11 +250,12 @@ def run(args):
                 continue
             menu, used = inputs
             book_audit.append({"date": day.date().isoformat(), **used})
-        for minutes in RESERVE_DURATIONS:
+        for minutes in args.minutes:
             up, down, (physical, terminal) = reserve_plan(schedule, price, battery, minutes // 15,
                                                           args.terminal_margin, solver, allow_mode_switch=args.allow_mode_switch,
                                                           qualified_mw=qualified, recovery_periods=args.recovery_quarters,
-                                                          repeat_fractions=duty, offer_menu=menu)
+                                                          repeat_fractions=duty, offer_menu=menu,
+                                                          combine_full_call=args.combined_call_guard)
             bids = evidence.assign(duration_minutes=minutes, reserve_up_mw=up, reserve_down_mw=down)
             if menu is not None:
                 selected_quotes = quotes.copy()
@@ -258,7 +273,8 @@ def run(args):
             capacity.append({"date": day.date().isoformat(), "duration_minutes": minutes, "min_soc_margin_mwh": physical,
                              "min_terminal_margin_mwh": terminal, "decision_cutoff_utc": pd.Timestamp(cutoff).tz_convert("UTC"),
                              "last_position_issue_utc": last_issue})
-        print(f"Checked 15-, 30- and 60-minute reserve on {day:%Y-%m-%d}", flush=True)
+        check = ", ".join(str(minutes) for minutes in args.minutes)
+        print(f"Checked {check} minute reserve on {day:%Y-%m-%d}", flush=True)
     if not entries:
         raise ValueError("No full day has a verified pre-reserve position and forecast")
     data = pd.concat(entries, ignore_index=True)
@@ -273,7 +289,7 @@ def run(args):
               "recovery_quarters": args.recovery_quarters,
               "train_end": forecast["train_end"], "calibration_end": forecast["calibration_end"]}
     if history is not None:
-        report["repeat_call_guard"] = REPEAT_HISTORY
+        report["repeat_call_guard"] = repeat_guard_settings(args.combined_call_guard)
     if at_capacity_gate:
         report["capacity_gate_forecast"] = forecast["capacity_gate_features"]
         report["capacity_payment_model"] = "Expected marginal-price receipts above the median quote"
@@ -293,15 +309,21 @@ def main():
                        "auctions": "data/fresh/omie_combined.csv", "output": "runs/reserve_november"}.items():
         parser.add_argument(f"--{name}", type=Path, default=Path(path))
     parser.add_argument("--terminal-margin", type=float, default=2.0)
+    parser.add_argument("--minutes", nargs="+", type=int, choices=RESERVE_DURATIONS, default=RESERVE_DURATIONS,
+                        help="Reserve durations to size in minutes")
     parser.add_argument("--allow-mode-switch", action="store_true", help="Allow full activation to reverse charge or discharge")
     parser.add_argument("--max-up-mw", type=float, help="Site's qualified upward capacity")
     parser.add_argument("--max-down-mw", type=float, help="Site's qualified downward capacity")
     parser.add_argument("--recovery-quarters", type=int, default=0, help="Leave these final periods free of reserve awards")
     parser.add_argument("--activation-history", type=Path, help="Guard against repeated calls using prior public system activations")
+    parser.add_argument("--combined-call-guard", action="store_true", help="Protect against one full call alongside repeated activations")
     parser.add_argument("--curve-history", type=Path, nargs="+", help="Use earlier public auction books to choose price and MW")
     parser.add_argument("--curve-indicators", type=Path, default=Path("data/balancing.csv"))
     parser.add_argument("--solver", default="auto", choices=("auto", "highs", "gurobi"))
     args = parser.parse_args()
+    args.minutes = sorted(set(args.minutes))
+    if args.combined_call_guard and args.activation_history is None:
+        parser.error("Combined call protection needs --activation-history")
     limits = [args.terminal_margin, *(mw for mw in (args.max_up_mw, args.max_down_mw) if mw is not None)]
     if not np.isfinite(limits).all() or min(limits) < 0:
         parser.error("Terminal margin and reserve limits must be finite and nonnegative")

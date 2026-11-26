@@ -20,6 +20,11 @@ class ReserveCommitment:
     terminal_margin_mwh: float
     allow_mode_switch: bool = False
     repeat_fractions: np.ndarray | None = None
+    combine_full_call: bool = False
+
+    def __post_init__(self):
+        if self.combine_full_call and self.repeat_fractions is None:
+            raise ValueError("Combining a full call with repeated activations needs historical activation fractions")
 
     @property
     def recovery_start(self):
@@ -65,18 +70,33 @@ class ReserveCommitment:
         """Distinguish the planning buffer from physical delivery and recovery limits."""
         lower, upper, loss, gain = self.protection(baseline, hours, battery)
         soc = battery.initial_soc_mwh + np.cumsum(charge_change(baseline, battery))
+        combined = self.combined_margins(hours, battery, loss, gain)
         physical_lo, physical_hi = self.inventory_limits(hours, battery, loss, gain, recovery_start, None,
-                                                         planning_buffer=False)
-        minimum, maximum = self.inventory_limits(hours, battery, loss, gain, recovery_start, terminal_tolerance)
+                                                         planning_buffer=False, combined=combined)
+        minimum, maximum = self.inventory_limits(hours, battery, loss, gain, recovery_start, terminal_tolerance, combined=combined)
         eps = 1e-7
         delivery = bool(np.all(baseline >= lower - eps) and np.all(baseline <= upper + eps)
-                        and np.all(soc >= physical_lo - eps) and np.all(soc <= physical_hi + eps))
+                        and np.all(soc >= physical_lo - eps) and np.all(soc <= physical_hi + eps)
+                        and self.opening_covers_calls(battery, combined))
         buffer = delivery and bool(np.all(soc >= minimum - eps) and np.all(soc <= maximum + eps))
         return buffer, delivery
 
-    def inventory_limits(self, hours, battery, loss, gain, recovery_start, terminal_tolerance, *, planning_buffer=True):
+    def combined_margins(self, hours, battery, loss, gain):
+        if not self.combine_full_call:
+            return loss, gain
+        duty = validate_fractions(self.repeat_fractions, len(hours))
+        possible = np.column_stack((self.up_mw, self.down_mw)) * (hours / battery.discharge_efficiency)[:, None]
+        repeated = np.cumsum(possible * duty, axis=0)
+        extra = np.maximum.accumulate(possible * (1 - duty), axis=0)
+        return np.maximum(np.column_stack((loss, gain)), repeated + extra).T
+
+    def inventory_limits(self, hours, battery, loss, gain, recovery_start, terminal_tolerance, *, planning_buffer=True, combined=None):
         target = battery.target_soc_mwh
-        minimum, maximum = loss.copy(), battery.usable_mwh - gain
+        physical_loss, physical_gain = (loss, gain) if combined is None else combined
+        minimum, maximum = physical_loss.copy(), battery.usable_mwh - physical_gain
+        if self.combine_full_call and self.allow_mode_switch:
+            minimum[:-1] = np.maximum(minimum[:-1], physical_loss[1:])
+            maximum[:-1] = np.minimum(maximum[:-1], battery.usable_mwh - physical_gain[1:])
         if planning_buffer:
             minimum[-1] = max(minimum[-1], target - self.terminal_margin_mwh + loss[-1])
             maximum[-1] = min(maximum[-1], target + self.terminal_margin_mwh - gain[-1])
@@ -85,31 +105,37 @@ class ReserveCommitment:
                 maximum[-1] = min(maximum[-1], target + terminal_tolerance)
         if recovery_start:
             t, remaining = recovery_start - 1, hours[recovery_start:].sum()
-            minimum[t] = max(minimum[t], target - remaining * battery.import_mw * battery.charge_efficiency + loss[t])
-            maximum[t] = min(maximum[t], target + remaining * battery.export_mw / battery.discharge_efficiency - gain[t])
+            minimum[t] = max(minimum[t], target - remaining * battery.import_mw * battery.charge_efficiency + physical_loss[t])
+            maximum[t] = min(maximum[t], target + remaining * battery.export_mw / battery.discharge_efficiency - physical_gain[t])
         return minimum, maximum
+
+    def position_bounds(self, baseline, hours, battery, recovery_start, terminal_tolerance, *, planning_buffer=True):
+        lower, upper, loss, gain = self.protection(baseline, hours, battery)
+        minimum, maximum = self.inventory_limits(hours, battery, loss, gain, recovery_start, terminal_tolerance,
+                                                 planning_buffer=planning_buffer,
+                                                 combined=self.combined_margins(hours, battery, loss, gain))
+        return lower, upper, minimum, maximum
+
+    def opening_covers_calls(self, battery, combined):
+        if not (self.combine_full_call and self.allow_mode_switch):
+            return True
+        loss, gain = combined
+        return loss[0] - 1e-7 <= battery.initial_soc_mwh <= battery.usable_mwh - gain[0] + 1e-7
 
     def protect_orders(self, model, baseline, hours, battery, recovery_start):
         """Protect against adverse partial fills and the configured activation risks."""
-        lower, upper, loss, gain = self.protection(baseline, hours, battery)
+        lower, upper, minimum, maximum = self.position_bounds(baseline, hours, battery, recovery_start, None)
         if (baseline < lower - 1e-6).any() or (baseline > upper + 1e-6).any():
             raise ValueError("The known energy position already conflicts with the awarded reserve")
+        if self.combine_full_call and self.allow_mode_switch:
+            _, _, loss, gain = self.protection(baseline, hours, battery)
+            if not self.opening_covers_calls(battery, self.combined_margins(hours, battery, loss, gain)):
+                raise ValueError("Opening charge cannot support the combined call")
         # Combining the baseline activation shift with the order model's adverse
         # fill slopes is conservative even when activation crosses zero export.
         model.reserve_limits = pyo.ConstraintList()
         for t in model.period:
             model.reserve_limits.add(model.buy[t] <= max(0, baseline[t] - lower[t]))
             model.reserve_limits.add(model.sell[t] <= max(0, upper[t] - baseline[t]))
-            model.reserve_limits.add(model.soc_low[t] >= loss[t])
-            model.reserve_limits.add(model.soc_high[t] <= battery.usable_mwh - gain[t])
-        last = len(baseline) - 1
-        target = battery.target_soc_mwh
-        model.reserve_limits.add(model.soc_low[last] >= target - self.terminal_margin_mwh + loss[last])
-        model.reserve_limits.add(model.soc_high[last] <= target + self.terminal_margin_mwh - gain[last])
-        if recovery_start:
-            t = recovery_start - 1
-            remaining = hours[recovery_start:].sum()
-            model.reserve_limits.add(model.soc_low[t] >= target
-                                     - remaining * battery.import_mw * battery.charge_efficiency + loss[t])
-            model.reserve_limits.add(model.soc_high[t] <= target
-                                     + remaining * battery.export_mw / battery.discharge_efficiency - gain[t])
+            model.reserve_limits.add(model.soc_low[t] >= minimum[t])
+            model.reserve_limits.add(model.soc_high[t] <= maximum[t])

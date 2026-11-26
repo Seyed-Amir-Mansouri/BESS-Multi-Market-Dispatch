@@ -9,6 +9,7 @@ from bess_optimizer.balancing import capacity_features, expected_capacity_paymen
 from bess_optimizer.dispatch import Battery, TradingCosts, make_solver
 from bess_optimizer.forecast import QUANTILES
 from bess_optimizer.ida1 import AuctionAssumptions, make_bids, scheduled_dispatch
+from bess_optimizer.reserve_activation import activation_dispatch
 from bess_optimizer.reserve import reserve_plan, stress_margins
 from bess_optimizer.reserve_commitment import ReserveCommitment
 from bess_optimizer.reserve_replay import burst_recovery_cost
@@ -41,6 +42,40 @@ class ReservePlanTest(unittest.TestCase):
         np.testing.assert_allclose(down, 8.)
         one_call = ReserveCommitment(np.full(8, 8), down, 1, 2., repeat_fractions=duty)
         self.assertEqual(one_call.position_status(schedule, np.full(8, .25), battery, 0, None), (False, False))
+
+    def test_combined_guard_holds_energy_for_a_full_call_after_repeated_calls(self):
+        battery = Battery(import_mw=8, export_mw=8, usable_mwh=4, initial_soc_mwh=1.2,
+                          charge_efficiency=1, discharge_efficiency=1)
+        schedule = np.zeros(3)
+        hours = np.full(3, .25)
+        duty = np.tile([.4, 0.], (3, 1))
+        prices = np.tile([1., 0.], (3, 1))
+        original, _, _ = reserve_plan(schedule, prices, battery, 1, 1.25, self.solver,
+                                      recovery_periods=1, repeat_fractions=duty)
+        protected, down, _ = reserve_plan(schedule, prices, battery, 1, 1.25, self.solver,
+                                         recovery_periods=1, repeat_fractions=duty, combine_full_call=True)
+        self.assertEqual(original.sum(), 8)
+        self.assertEqual(protected.sum(), 6)
+        guard = ReserveCommitment(original, down, 1, 1.25, repeat_fractions=duty, combine_full_call=True)
+        self.assertEqual(guard.position_status(schedule, hours, battery, 2, None), (False, False))
+        safe = ReserveCommitment(protected, down, 1, 1.25, repeat_fractions=duty, combine_full_call=True)
+        self.assertEqual(safe.position_status(schedule, hours, battery, 2, None), (True, True))
+        for t in range(2):
+            activation = duty.copy()
+            activation[t, 0] = 1.
+            actual = activation_dispatch(schedule, np.column_stack((protected, down)), activation, battery, 2,
+                                         export_first=True)
+            np.testing.assert_allclose(actual[3], actual[4])
+            self.assertAlmostEqual(actual[2][-1], battery.target_soc_mwh)
+
+    def test_combined_call_can_use_the_recovery_window_beyond_the_nominal_cash_buffer(self):
+        battery = Battery(import_mw=8, export_mw=8, usable_mwh=10, initial_soc_mwh=5,
+                          charge_efficiency=1, discharge_efficiency=1)
+        schedule = np.zeros(3)
+        duty = np.tile([.5, 0.], (3, 1))
+        accepted, _, _ = reserve_plan(schedule, np.tile([1., 0.], (3, 1)), battery, 1, 1., self.solver,
+                                      recovery_periods=1, repeat_fractions=duty, combine_full_call=True)
+        self.assertEqual(accepted.tolist(), [4, 4, 0])
 
     def test_activation_forecast_excludes_recent_and_future_days(self):
         day = pd.Timestamp("2026-10-25")

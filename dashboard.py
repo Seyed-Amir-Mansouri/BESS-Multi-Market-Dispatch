@@ -460,6 +460,9 @@ def afrr_energy_offer_study() -> None:
         ledger = path.with_name("afrr_energy_updates.csv")
         if ledger.exists():
             st.download_button("Download rolling energy quotes", ledger.read_bytes(), file_name=ledger.name, mime="text/csv")
+        delivery = path.with_name("afrr_energy_rolling_intervals.csv")
+        if delivery.exists():
+            st.download_button("Download rolling delivery trace", delivery.read_bytes(), file_name=delivery.name, mime="text/csv")
     hindsight = run.get("energy_price_hindsight")
     if hindsight:
         income = hindsight["profit_eur_ranges"]
@@ -527,7 +530,9 @@ def reserve_planning_study() -> None:
     st.subheader("aFRR reserve planning and pricing tests")
     def period(path):
         result = reports[path]
-        if "capacity_book_scenarios" in result:
+        if result.get("combined_call_comparison"):
+            test = "combined calls"
+        elif "capacity_book_scenarios" in result:
             test = "predicted reserve awards"
             if result["reference_capacity_payment_model"] != "Day-ahead median price":
                 test += " versus updated prices"
@@ -558,8 +563,14 @@ def reserve_planning_study() -> None:
                f"in {report['candidate_incomplete_cases']} of {2 * report['paired_days']} cases.")
     failed = report.get("candidate_failed_days", [])
     if failed:
-        st.caption(f"Dates with failed checks for the tested strategy ({', '.join(failed)}). "
-                   f"The reference failed on {len(report['reference_failed_days'])} comparable dates.")
+        st.caption(f"Dates with failed checks for the tested strategy ({', '.join(failed)}).")
+    earlier_failures = report.get("reference_failed_days", [])
+    if earlier_failures:
+        st.caption(f"Dates with failed checks for the reference strategy ({', '.join(earlier_failures)}).")
+    stress = report.get("activation_stress")
+    if stress:
+        st.caption(f"Across {stress['cases']} matched activation cases, the reference failed {stress['reference_failures']} "
+                   f"and the tested protection failed {stress['candidate_failures']}.")
     if report["net_change_eur"] is None:
         st.warning("Profit comparison unavailable. The two strategies did not both deliver under both activation orders on a common date.")
         return
