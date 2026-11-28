@@ -23,21 +23,26 @@ class Book:
     target_mw: float
     clearing_price: float
 
+    @property
+    def clearing_index(self):
+        return np.searchsorted(self.cumulative_mw[1:], self.target_mw - 1e-7)
+
+    def rescaled_prices(self, anchor):
+        return np.round(self.prices * (anchor / self.clearing_price), 2)
+
     def offers(self, anchor, quote, sizes):
-        """Clear one candidate quote at every available size against a rescaled book."""
-        prices = np.round(self.prices * (anchor / self.clearing_price), 2)
+        """Clear each candidate quote at every available size against a rescaled book."""
+        prices = self.rescaled_prices(anchor)
+        quote = np.asarray(quote)
         left, right = np.searchsorted(prices, quote, side="left"), np.searchsorted(prices, quote, side="right")
-        below, through_quote = self.cumulative_mw[[left, right]]
+        below, through_quote = self.cumulative_mw[[left, right]][..., None]
         tied = through_quote - below
         available = np.clip((self.target_mw - below) / (tied + sizes), 0., 1.)
         filled = whole_capacity_award(sizes * available)
-        if self.target_mw <= below + 1e-7:
-            before = np.searchsorted(self.cumulative_mw[1:], self.target_mw - 1e-7)
-            prices_paid = np.full(len(sizes), prices[before])
-        else:
-            at_quote = self.target_mw <= through_quote + sizes + 1e-7
-            past_quote = np.searchsorted(self.cumulative_mw[1:], self.target_mw - sizes - 1e-7)
-            prices_paid = np.where(at_quote, quote, prices[past_quote])
+        at_quote = self.target_mw <= through_quote + sizes + 1e-7
+        past_quote = np.searchsorted(self.cumulative_mw[1:], self.target_mw - sizes - 1e-7)
+        prices_paid = np.where(self.target_mw <= below + 1e-7, prices[self.clearing_index],
+                               np.where(at_quote, quote[..., None], prices[past_quote]))
         return filled, filled * prices_paid
 
 
@@ -52,6 +57,17 @@ class Offer:
 def bid_quote_choices(quantiles):
     indices = np.searchsorted(QUANTILES, BID_QUANTILES)
     return np.unique(np.round(np.maximum(0., quantiles[indices]), 2))[::-1]
+
+
+def book_quote_choices(books, anchors):
+    """Enumerate the cent quotes that can maximize expected capacity receipts."""
+    # Between any two ladder prices, the award is constant and payments either
+    # stay flat or rise with our quote. Above all clearing prices there is no award.
+    ladders = [np.rint(100 * book.rescaled_prices(anchor)).astype(int) for book, anchor in zip(books, anchors, strict=True)]
+    highest = max(0, max(ladder[book.clearing_index] for book, ladder in zip(books, ladders, strict=True)))
+    cents = np.unique(np.concatenate(ladders))
+    choices = np.unique(np.r_[0, highest, cents, cents - 1])
+    return choices[(choices >= 0) & (choices <= highest)][::-1] / 100
 
 
 def read_capacity_books(paths, market):
@@ -80,7 +96,7 @@ def read_capacity_books(paths, market):
     return books
 
 
-def capacity_offers(books, delivery, prices, limits):
+def capacity_offers(books, delivery, prices, limits, *, search_book_prices=False):
     """Build price and quantity alternatives using only books available before the gate."""
     local = delivery.tz_convert(MADRID)
     day = local[0].date()
@@ -99,16 +115,15 @@ def capacity_offers(books, delivery, prices, limits):
             counts.append(len(earlier))
             sizes = np.arange(1, int(limits[side]) + 1)
             quantiles = prices[t, side]
-            quotes = bid_quote_choices(quantiles)
             ordered = sorted(earlier, key=lambda book: book.clearing_price)
             ranks = (np.arange(len(ordered)) + .5) / len(ordered)
             anchors = np.maximum(.01, np.interp(ranks, QUANTILES, quantiles))
-            best_cash, best_fill, best_quotes = (np.zeros(len(sizes)) for _ in range(3))
-            for quote in quotes:
-                outcomes = [book.offers(anchor, quote, sizes) for book, anchor in zip(ordered, anchors, strict=True)]
-                fills, payments = np.asarray(outcomes).mean(axis=0)
-                better = payments > best_cash + 1e-8
-                best_cash[better], best_fill[better], best_quotes[better] = payments[better], fills[better], quote
+            quotes = book_quote_choices(ordered, anchors) if search_book_prices else bid_quote_choices(quantiles)
+            outcomes = [book.offers(anchor, quotes, sizes) for book, anchor in zip(ordered, anchors, strict=True)]
+            fills, payments = np.asarray(outcomes).mean(axis=0)
+            selected = np.argmax(payments >= payments.max(axis=0) - 1e-8, axis=0)
+            best_fill, best_cash = (values[selected, np.arange(len(sizes))] for values in (fills, payments))
+            best_quotes = quotes[selected]
             # A larger offer with no additional expected cash only consumes physical headroom.
             smaller_cash = np.r_[0., np.maximum.accumulate(best_cash[:-1])] if len(sizes) else best_cash
             keep = best_cash > smaller_cash + 1e-8

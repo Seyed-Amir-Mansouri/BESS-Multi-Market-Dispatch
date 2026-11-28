@@ -3,7 +3,7 @@ from itertools import product
 
 import numpy as np
 
-from bess_optimizer.auction_tree import AuctionPaths, decision_nodes, solve_auction_tree
+from bess_optimizer.auction_tree import AuctionPaths, DayAheadGuard, decision_nodes, solve_auction_tree
 from bess_optimizer.dispatch import Battery, TradingCosts, make_solver
 from bess_optimizer.ida1 import AuctionAssumptions
 
@@ -49,6 +49,10 @@ class AuctionTreeTest(unittest.TestCase):
         plan = solve_auction_tree(np.array([-2., 2., 0.]), [stage], battery, costs, assumptions, make_solver("highs"),
                                   .1, 0., deficit_eur_soc=100., surplus_eur_soc=100., day_ahead_prices=prices)
         np.testing.assert_allclose(plan.schedule_mwh, [-2., 1., 1.], atol=1e-7)
+        guarded = solve_auction_tree(np.array([-2., 2., 0.]), [stage], battery, costs, assumptions, make_solver("highs"),
+                                     .1, 0., deficit_eur_soc=100., surplus_eur_soc=100., day_ahead_prices=prices,
+                                     day_ahead_guard=DayAheadGuard(.5, 0., .1))
+        np.testing.assert_allclose(guarded.schedule_mwh, [-2., 1.75, .25], atol=1e-7)
 
     def test_tree_can_buy_for_future_auction_and_protect_against_no_fill(self):
         battery = Battery(import_mw=8., export_mw=8., usable_mwh=4., initial_soc_mwh=2.,

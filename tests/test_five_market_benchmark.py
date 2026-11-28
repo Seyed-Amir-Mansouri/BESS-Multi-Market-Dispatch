@@ -1,16 +1,20 @@
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
 
 import numpy as np
 import pandas as pd
 from pyomo.opt import SolverResults, TerminationCondition
 
-from bess_optimizer.dispatch import Battery, TradingCosts, make_solver
+from bess_optimizer.auction_stack import solve_auction_plan
+from bess_optimizer.dispatch import Battery, TradingCosts, make_solver, solve_dispatch
 from bess_optimizer.five_market_benchmark import (
     BenchmarkSolution, FixedReserve, Opportunity, TradingBatch, auction_opportunities, check_continuous_fills, continuous_batches,
-    solve_benchmark, solve_benchmark_model,
+    monthly_performance, solve_benchmark, solve_benchmark_model, summarize_ledger,
 )
 from bess_optimizer.ida1 import AuctionAssumptions
+from bess_optimizer.market_inputs import read_market_inputs
 from bess_optimizer.overnight_hindsight import DeliveryDay, compare
 from bess_optimizer.reserve_activation import activation_ledger
 
@@ -19,6 +23,19 @@ class FiveMarketBenchmarkTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.solver = make_solver("highs")
+
+    def test_market_input_hashes_allow_copies_and_reject_a_revised_csv(self):
+        with TemporaryDirectory() as folder:
+            auctions, esios, gas, copy = (Path(folder) / name for name in ("auctions.csv", "esios.csv", "gas.csv", "copy.csv"))
+            for path in (auctions, esios, gas, copy):
+                path.write_bytes(b"price\n45.10\n")
+            frames, original = read_market_inputs(auctions, esios, gas)
+            _, copied = read_market_inputs(auctions, esios, copy, expected=original)
+            self.assertEqual(original, copied)
+            self.assertEqual(frames[2]["price"].iat[0], 45.1)
+            copy.write_bytes(b"price\n45.11\n")
+            with self.assertRaisesRegex(ValueError, "The gas input differs"):
+                read_market_inputs(auctions, esios, copy, expected=original)
 
     def plan(self, batches, *, recovery_start=3, up=None, down=None):
         battery = Battery(charge_efficiency=1, discharge_efficiency=1)
@@ -34,6 +51,92 @@ class FiveMarketBenchmarkTest(unittest.TestCase):
         window = TradingBatch(time, (Opportunity(0, .60, .60, 10, 100), Opportunity(1, 0, .60, 0, 90)),
                               "Continuous")
         self.assertAlmostEqual(self.plan([window]), 48.0)
+
+    def test_full_hindsight_uses_the_same_day_ahead_fill_and_recovery_limits(self):
+        battery = Battery(20, 20, 20, 10, 1., 1.)
+        prices = np.tile([0., 100.], 4)
+        hours, costs = np.full(len(prices), .25), TradingCosts()
+        limits = {"minimum_day_ahead_fill": .5, "day_ahead_recovery_periods": 1}
+        plan = solve_dispatch(prices, hours, battery, costs, self.solver, **limits)
+        arguments = (prices, prices, prices, (), 7, 0., battery, costs, 0., self.solver)
+        guarded = solve_benchmark(*arguments, **limits)
+        original = solve_benchmark(*arguments)
+        self.assertAlmostEqual(guarded.feasible_eur, plan.settle(prices, costs, hours=hours).sum())
+        self.assertAlmostEqual(guarded.upper_eur, guarded.feasible_eur)
+        self.assertLess(guarded.feasible_eur, original.feasible_eur)
+        empty = np.zeros_like(prices)
+        auction_only, _ = solve_auction_plan(prices, [(empty, empty, empty)] * 3, battery, costs,
+                                             AuctionAssumptions(final_import_fee_eur_mwh=0.), self.solver, **limits)
+        self.assertAlmostEqual(auction_only, guarded.feasible_eur)
+
+    def test_timeout_without_an_incumbent_reports_the_feasible_day_ahead_plan(self):
+        battery = Battery(20, 20, 20, 10, .95, .95)
+        prices = np.tile([-5., 100.], 4)
+        costs = TradingCosts(export_eur_mwh=.50, revenue_tax_fraction=.049, high_power_wear_mw=12., high_power_wear_eur_mwh=2.)
+        args = (prices, prices, prices, (), 7, 0., battery, costs, .0407, self.solver)
+        guard = {"minimum_day_ahead_fill": .8, "day_ahead_recovery_periods": 1}
+        exact = solve_benchmark(*args, **guard)
+        bound = exact.upper_eur + 20.
+        with patch("bess_optimizer.five_market_benchmark.solve_benchmark_model", return_value=BenchmarkSolution(None, bound)):
+            timed = solve_benchmark(*args, **guard, fallback_solver=self.solver)
+        self.assertAlmostEqual(timed.feasible_eur, exact.feasible_eur)
+        self.assertEqual(timed.upper_eur, bound)
+        self.assertTrue(timed.used_day_ahead_fallback)
+
+    def test_auction_only_profit_tightens_the_full_benchmark_lower_bound(self):
+        prices = np.zeros(4)
+        battery = Battery(charge_efficiency=1., discharge_efficiency=1.)
+        costs = TradingCosts(wear_eur_mwh_discharged=0.)
+        auction = TradingBatch(pd.Timestamp("2026-08-01T13:00Z"),
+                               (Opportunity(0, 1., 0., 10., 0.), Opportunity(1, 0., 1., 0., 60.)), "IDA1")
+        continuous = TradingBatch(pd.Timestamp("2026-08-01T17:00Z"), (Opportunity(2, 0., 1., 0., 100.),), "Continuous")
+        setup = (3, 0., battery, costs, 0., self.solver)
+        full = solve_benchmark(prices, prices, prices, (auction, continuous), *setup)
+        restricted = solve_benchmark(prices, prices, prices, (auction,), *setup)
+
+        def timeout_full(model, solver, *, known_upper_eur=None):
+            if known_upper_eur is not None:
+                return solve_benchmark_model(model, solver, known_upper_eur=known_upper_eur)
+            return BenchmarkSolution(None, full.upper_eur)
+
+        with patch("bess_optimizer.five_market_benchmark.solve_benchmark_model", side_effect=timeout_full):
+            result = solve_benchmark(prices, prices, prices, (auction, continuous), *setup, auction_floor_solver=self.solver)
+        self.assertGreater(restricted.feasible_eur, 0.)
+        self.assertAlmostEqual(result.feasible_eur, restricted.feasible_eur)
+        self.assertAlmostEqual(result.upper_eur, full.upper_eur)
+        self.assertTrue(result.used_auction_floor)
+
+    def test_monthly_profit_gap_uses_totals_and_preserves_partial_month_dates(self):
+        ledger = pd.DataFrame({"date": ["2026-06-29", "2026-06-30", "2026-07-01"],
+                               "rolling_eur": [40., 160., -5.], "full_five_market_feasible_eur": [80., 200., 5.],
+                               "full_five_market_eur": [120., 200., 10.]})
+        june, july = monthly_performance(ledger)
+        self.assertEqual((june["first"], june["last"], june["days"]), ("2026-06-29", "2026-06-30", 2))
+        np.testing.assert_allclose(june["gap_fraction"], [1 - 200 / 280, 1 - 200 / 320])
+        self.assertEqual(june["worst_10pct_daily_eur"], 40.)
+        self.assertIsNone(july["gap_fraction"])
+        self.assertEqual(july["worst_10pct_daily_eur"], -5.)
+
+    def test_gap_attribution_uses_opposing_bounds_for_the_day_ahead_difference(self):
+        ledger = pd.DataFrame({"date": ["2026-06-29", "2026-06-30"], "rolling_eur": [80., 80.],
+                               "fixed_five_market_feasible_eur": [120., 100.], "fixed_five_market_eur": [140., 140.],
+                               "full_five_market_feasible_eur": [180., 110.], "full_five_market_eur": [200., 160.]})
+        self.assertEqual(summarize_ledger(ledger)["gap_attribution_eur"], {
+            "improve_later_trades_at_fixed_day_ahead": [60., 120.], "also_change_day_ahead": [40., 140.],
+        })
+
+    def test_market_revenue_tax_uses_gross_sales_and_excludes_ineligible_markets(self):
+        time = pd.Timestamp("2026-08-03T20:00:00Z")
+        orders = (Opportunity(0, 1., 0., 11., 0.), Opportunity(1, 0., 1., 0., 99., fee_eur_mwh=1.))
+        prices = np.zeros(4)
+        battery = Battery(charge_efficiency=1, discharge_efficiency=1)
+        costs = TradingCosts(export_eur_mwh=.50, wear_eur_mwh_discharged=0., revenue_tax_fraction=.049,
+                             revenue_tax_markets=("IDA2",))
+        for market, expected in (("IDA2", 82.60), ("Continuous", 87.50)):
+            result = solve_benchmark(prices, prices, prices, (TradingBatch(time, orders, market),),
+                                     3, 0., battery, costs, 0., self.solver, fixed_day_ahead=prices)
+            self.assertAlmostEqual(result.feasible_eur, expected)
+            self.assertAlmostEqual(result.upper_eur, expected)
 
     def test_hindsight_cannot_combine_the_best_limit_with_another_quotes_fill_size(self):
         time = pd.Timestamp("2026-08-03T20:00:00Z")

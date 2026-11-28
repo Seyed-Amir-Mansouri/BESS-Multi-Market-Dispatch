@@ -6,17 +6,18 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 
-from .auction_history import confirmed_issues, gate_times
+from .auction_history import confirmed_issues, gate_times, report_times
+from .fundamental_history import FUNDAMENTALS, as_of_fundamentals
 from .market import MADRID, Market
 
 QUANTILES = np.array([0.01, 0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95, 0.99])
-FUNDAMENTALS = ["demand_d1", "wind_d1", "solar_d1"]
 FEATURES = [
     "quarter", "weekday", "year_sin", "year_cos",
     "lag_1d", "lag_2d", "lag_7d", "lag_14d", "previous_daily_mean",
     *FUNDAMENTALS, "net_demand",
 ]
 GAS_FEATURES = ["gas_eur_mwh", "gas_change"]
+ROLLING_WINDOW_DAYS = 21
 
 
 def verified_day_ahead_lags(frame, decision, *, lead_days=0):
@@ -39,14 +40,16 @@ def verified_day_ahead_lags(frame, decision, *, lead_days=0):
     return {**lags, "previous_daily_mean": week.iloc[:, 0].to_numpy(), "previous_week_mean": week.mean(axis=1).to_numpy()}
 
 
-def feature_frame(auctions: pd.DataFrame, fundamentals: pd.DataFrame, gas: pd.DataFrame, *, as_of=None) -> pd.DataFrame:
-    frame = auctions.loc[auctions["market"].eq("DA")].sort_values("delivery_utc").copy()
-    frame["delivery_utc"] = pd.to_datetime(frame["delivery_utc"], utc=True)
+def feature_frame(auctions: pd.DataFrame, fundamentals: pd.DataFrame, gas: pd.DataFrame, *, as_of=None,
+                  fundamental_archive=None) -> pd.DataFrame:
+    frame = auctions.loc[auctions["market"].eq("DA")].copy()
+    frame["delivery_utc"] = pd.to_datetime(frame["delivery_utc"], utc=True, format="mixed")
+    frame = frame.sort_values("delivery_utc")
     local = frame["delivery_utc"].dt.tz_convert(MADRID)
     frame["date"] = local.dt.tz_localize(None).dt.normalize()
     frame["quarter"] = local.dt.hour * 4 + local.dt.minute // 15
-    frame["weekday"] = local.dt.dayofweek
-    phase = local.dt.dayofyear * (2 * np.pi / 365.25)
+    frame["weekday"] = local.dt.day_of_week
+    phase = local.dt.day_of_year * (2 * np.pi / 365.25)
     frame["year_sin"], frame["year_cos"] = np.sin(phase), np.cos(phase)
     previous_day = frame["date"] - pd.Timedelta(days=1)
     if as_of is None:
@@ -62,12 +65,16 @@ def feature_frame(auctions: pd.DataFrame, fundamentals: pd.DataFrame, gas: pd.Da
         frame = frame.assign(**verified_day_ahead_lags(frame, as_of))
     frame["price_anchor"] = frame["previous_daily_mean"].fillna(frame["previous_week_mean"]).fillna(0.0)
 
-    fundamentals = fundamentals.set_index(pd.to_datetime(fundamentals["delivery_utc"], utc=True))
-    # The fixed D+1 series represents the operator's scheduled pre-auction forecast.
-    # Preserve its native hourly resolution, even on a clock-change day.
-    aligned = fundamentals[FUNDAMENTALS].reindex(frame["delivery_utc"].dt.floor("h"))
-    frame[FUNDAMENTALS] = aligned.to_numpy()
-    frame["net_demand"] = frame["demand_d1"] - frame["wind_d1"] - frame["solar_d1"]
+    if fundamental_archive is None:
+        fundamentals = fundamentals.set_index(pd.to_datetime(fundamentals["delivery_utc"], utc=True))
+        # The delivery-stamped D+1 series has hourly resolution.
+        aligned = fundamentals[FUNDAMENTALS].reindex(frame["delivery_utc"].dt.floor("h"))
+        frame[FUNDAMENTALS] = aligned.to_numpy()
+        frame["net_demand"] = frame["demand_d1"] - frame["wind_d1"] - frame["solar_d1"]
+    else:
+        if as_of is None:
+            raise ValueError("An auction gate is required for receipt-timestamped forecasts")
+        frame = as_of_fundamentals(frame, fundamental_archive, gate_times(frame["date"], as_of))
 
     gas = gas.set_index(pd.to_datetime(gas["gas_delivery_date"]))["gas_eur_mwh"].sort_index()
     frame["gas_eur_mwh"] = previous_day.map(gas)
@@ -88,15 +95,23 @@ class Forecast:
         predicted = np.column_stack([model.predict(frame[self.features], num_threads=2) for model in self.models])
         return predicted + frame["price_anchor"].to_numpy()[:, None] if self.rolling else predicted
 
-    def predict(self, test: pd.DataFrame, calibration: pd.DataFrame, window_days: int = 21) -> np.ndarray:
-        if not self.rolling:
+    def predict(self, test: pd.DataFrame, calibration: pd.DataFrame, window_days: int = ROLLING_WINDOW_DAYS,
+                *, update_offsets: bool | None = None) -> np.ndarray:
+        if update_offsets is None:
+            update_offsets = self.rolling
+        if not update_offsets:
             return np.sort(self.raw_quantiles(test) + self.offsets, axis=1)
+        if "known_at" not in calibration or "known_at" not in test:
+            raise ValueError("Rolling day-ahead calibration requires clearing report timestamps")
         combined = pd.concat([calibration, test], ignore_index=True)
         raw = self.raw_quantiles(combined)
         error = combined["price_eur_mwh"].to_numpy()[:, None] - raw
         result = np.empty((len(test), len(QUANTILES)))
+        publication = report_times(combined["known_at"])
         for day, indices in test.groupby("date", sort=True).indices.items():
-            known = combined["date"].lt(day) & combined["date"].ge(day - pd.Timedelta(days=window_days))
+            gate = Market.DAY_AHEAD.auction_gate(day.date())
+            known = (combined["date"].lt(day) & combined["date"].ge(day - pd.Timedelta(days=window_days))
+                     & publication.lt(gate))
             historical_errors = error[known]
             historical_errors = historical_errors[np.isfinite(historical_errors).all(axis=1)]
             offsets = self.offsets

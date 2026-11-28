@@ -21,6 +21,7 @@ from .balancing import CAPACITY_GATE, CAPACITY_QUANTILE_FIELDS
 from .continuous_forecast_study import CALIBRATION_ARCHIVE, TRAIN_ARCHIVE, digest, reproduce_model
 from .dispatch import DELIVERY_SOC_COLUMNS, Battery, TradingCosts, battery_for_delivery, make_solver
 from .five_market_benchmark import FixedReserve, available_batches, check_continuous_fills, solve_benchmark
+from .fundamental_history import ARCHIVE_KEY
 from .ida1 import BASELINE, AuctionAssumptions, dispatch_after_fills
 from .market import afrr_backup_deadline, afrr_capacity_times, continuous_gate
 from .omie import atomic_write
@@ -28,7 +29,7 @@ from .reserve import PRICE_FIELDS, QUARTER_HOURS, stress_margins
 from .reserve_acceptance import bid_quote_choices
 from .reserve_activation import ActivationObserver, provider_profiles, replay_profile, system_profiles
 from .reserve_commitment import ReserveCommitment
-from .rolling_continuous import (CALIBRATED, RECENT, archive_days, forecast_recovery_prices, read_tape, recovery_history,
+from .rolling_continuous import (CALIBRATED, ORDER_COLUMNS, RECENT, archive_days, forecast_recovery_prices, read_tape, recovery_history,
                                  recovery_premiums, replay_day, reserve_award_time)
 from .settlement import energy_settlement, high_power_export
 
@@ -182,7 +183,7 @@ def energy_hindsight_report(cases):
             "worst_day_profit_eur": paired[fields].min().to_dict() if len(paired) else {}}
 
 
-def common_capacity_quotes(forecasts, settings):
+def common_capacity_quotes(forecasts, settings, offer_ledgers=()):
     choices = {}
     for folder in forecasts:
         metadata = json.loads((folder / "screen.json").read_text(encoding="utf-8"))
@@ -202,6 +203,21 @@ def common_capacity_quotes(forecasts, settings):
                     raise ValueError("Common capacity quotes must come from finite, ordered forecasts")
                 levels = bid_quote_choices(values) if refreshed else [round(values[0], 2)]
                 choices.setdefault((stamp, direction), set()).update(levels)
+    for path in offer_ledgers:
+        sizes = ("reserve_up_mw", "reserve_down_mw")
+        rows = pd.read_csv(path, usecols=["delivery_utc", "duration_minutes", *sizes, *QUOTE_FIELDS])
+        rows = rows.loc[rows["duration_minutes"].eq(15)]
+        stamps = report_times(rows["delivery_utc"])
+        volumes = rows[list(sizes)].to_numpy()
+        if rows.empty or not stamps.is_unique or stamps.isna().any() or not np.isfinite(volumes).all() or (volumes < 0).any():
+            raise ValueError("Common capacity offers need unique, valid 15-minute bids")
+        for direction, size, field in zip(("up", "down"), sizes, QUOTE_FIELDS, strict=True):
+            submitted = rows[size].gt(0)
+            for stamp, price in zip(stamps.loc[submitted], rows.loc[submitted, field], strict=True):
+                key = stamp, direction
+                if key not in choices or not np.isfinite(price) or abs(price - round(price, 2)) > 1e-8:
+                    raise ValueError("Each added capacity quote needs a forecast interval and a valid cent price")
+                choices[key].add(round(price, 2))
     return {key: tuple(sorted(levels)) for key, levels in choices.items()}
 
 
@@ -227,6 +243,8 @@ def run(args):
         raise ValueError("Joint hindsight requires 15-minute reserve, rolling energy offers and a positive solve time")
     if args.joint_capacity_forecasts and not args.joint_curves:
         raise ValueError("Common capacity quotes require a joint hindsight comparison")
+    if args.joint_capacity_offers and not args.joint_capacity_forecasts:
+        raise ValueError("Add the shared forecast menu when including recorded capacity offers in joint hindsight")
     with (ZipFile(args.continuous_archive) if args.continuous_archive else nullcontext()) as tape:
         run_replay(args, tape)
 
@@ -241,7 +259,7 @@ def run_replay(args, book):
     if args.joint_capacity_forecasts:
         if "repeat_call_guard" not in screen:
             raise ValueError("Use repeated-call protection in both the common quote benchmark and the reserve policy")
-        benchmark_quotes = common_capacity_quotes(args.joint_capacity_forecasts, settings)
+        benchmark_quotes = common_capacity_quotes(args.joint_capacity_forecasts, settings, args.joint_capacity_offers or ())
     recovery_quarters = screen.get("recovery_quarters", 0)
     if not recovery_quarters:
         raise ValueError("Prepare reserve offers with --recovery-quarters before testing same-day charge recovery")
@@ -278,6 +296,7 @@ def run_replay(args, book):
         keys = ("train_end", "calibration_end")
         if (asset != Battery(**policy["battery"]) or costs != TradingCosts(**policy["costs"])
                 or any(settings[key] != policy[key] for key in keys)
+                or settings.get(ARCHIVE_KEY, {}).get("sha256") != policy.get(ARCHIVE_KEY, {}).get("sha256")
                 or any(params[key] != policy["auction_stack"][key] for key in ("assumptions", "risk_weight", "max_terminal_error_mwh"))
                 or quote_quantiles != tuple(policy["auction_stack"].get("quote_quantiles", ()))
                 or (quote_quantiles and quote_seconds != policy["auction_stack"].get("quote_seconds", 5.))):
@@ -366,7 +385,8 @@ def run_replay(args, book):
         duty = booked[list(REPEAT_FIELDS)].to_numpy() if repeat else None
         award = ReserveCommitment(awarded[:, 0], awarded[:, 1], args.minutes // 15,
                                   screen["terminal_margin_mwh"], screen["allow_mode_switch"], duty,
-                                  combine_full_call=repeat.get("combine_full_call", False))
+                                  combine_full_call=repeat.get("combine_full_call", False),
+                                  mode_specific_efficiency=repeat.get("mode_specific_efficiency", False))
         recovery = len(rows) - recovery_quarters
         if award.recovery_start > recovery:
             raise ValueError("Reserve remains active during the planned charge recovery window")
@@ -506,7 +526,8 @@ def run_replay(args, book):
                                 reserve = JointReserve(pd.Timestamp(capacity_gate), menus, *profile, energy_limits, export_first,
                                                        screen["allow_mode_switch"], screen["terminal_margin_mwh"],
                                                        duty if benchmark_quotes is not None else None,
-                                                       award.combine_full_call if benchmark_quotes is not None else False)
+                                                       award.combine_full_call if benchmark_quotes is not None else False,
+                                                       award.mode_specific_efficiency if benchmark_quotes is not None else False)
                                 up, down = rows[["imbalance_up", "imbalance_down"]].to_numpy().T
                                 ceiling = solve_benchmark(rows["price_eur_mwh"].to_numpy(), up, down, joint_batches, recovery,
                                                           tolerance, battery, costs, assumptions.final_import_fee_eur_mwh, joint_solver,
@@ -590,7 +611,8 @@ def run_replay(args, book):
                             submitted = pd.DataFrame(protected_orders, columns=["delivery_utc", "decision_utc", "filled_mwh", "limit_eur_mwh"])
                             check_continuous_fills(day, timeline, rows, direct_protected, batches, submitted, continuous.fee_eur_mwh)
                         trading_cash = (direct_protected["da_trade_eur"] + direct_protected["ida1_trade_eur"]
-                                        - direct_protected["ida1_fee_eur"]).sum()
+                                        - direct_protected["ida1_fee_eur"] - direct_protected["da_revenue_tax_eur"]
+                                        - direct_protected["ida1_revenue_tax_eur"]).sum()
                         reserve = FixedReserve(snapshot["scheduled_mwh"].to_numpy(), float(trading_cash), receipts,
                                                awarded, *profile, export_first)
                         up, down = rows[["imbalance_up", "imbalance_down"]].to_numpy().T
@@ -603,7 +625,10 @@ def run_replay(args, book):
                         feasible = max(replay_profit, ceiling.feasible_eur) if ceiling.feasible_eur is not None else replay_profit
                         bounds.append({"date": delivery_date, "replay_eur": replay_profit, "feasible_eur": feasible,
                                        "upper_eur": max(ceiling.upper_eur, feasible)})
-        control_intervals.append(direct_control[["delivery_utc", "net_eur"]])
+        tax_columns = [column for column in direct_control if column.endswith("_revenue_tax_eur")]
+        control_intervals.append(direct_control[["delivery_utc", "net_eur"]].assign(
+            net_eur_before_revenue_tax=direct_control["net_eur"] + direct_control[tax_columns].sum(axis=1),
+        ))
         print(f"Replayed {day:%Y-%m-%d} with reserve protection and {stress.activation_cases} activation starts", flush=True)
     if not daily:
         raise ValueError("No matching reserve schedules")
@@ -616,6 +641,8 @@ def run_replay(args, book):
               "activation_cases": int(data["activation_cases"].sum())}
     if "repeat_call_guard" in screen:
         report["repeat_call_guard"] = screen["repeat_call_guard"]
+    if "solve_budget" in screen:
+        report["solve_budget"] = screen["solve_budget"]
     if "capacity_gate_forecast" in screen:
         report["capacity_gate_forecast"] = screen["capacity_gate_forecast"]
         report["capacity_payment_model"] = screen["capacity_payment_model"]
@@ -634,8 +661,7 @@ def run_replay(args, book):
             report["continuous_replay"].update(quote_policy=CALIBRATED, fit=continuous_study["fit"],
                                                forecast_study_inputs_sha256=continuous_study["inputs_sha256"])
         atomic_write(args.output / "combined_dispatch.csv", pd.concat(combined).to_csv(index=False).encode("utf-8"))
-        order_fields = ["date", "strategy", "delivery_utc", "decision_utc", "expiry_utc", "last_observation_utc", "forecast_eur_mwh",
-                        "bid_mw", "limit_eur_mwh", "filled_mwh", "trade_eur", "fee_eur"]
+        order_fields = ["date", *ORDER_COLUMNS]
         atomic_write(args.output / "continuous_orders.csv", pd.DataFrame(orders, columns=order_fields).to_csv(index=False).encode("utf-8"))
     if args.market_prices is not None:
         report["capacity_scenario"] = capacity_comparison(offers, data, args.market_prices)
@@ -720,6 +746,10 @@ def run_replay(args, book):
             report["joint_hindsight"].update(common_capacity_quote_forecasts=[path.name for path in args.joint_capacity_forecasts],
                                              repeat_call_protection=True,
                                              combined_call_protection=screen["repeat_call_guard"].get("combine_full_call", False))
+            if screen["repeat_call_guard"].get("mode_specific_efficiency"):
+                report["joint_hindsight"]["mode_specific_efficiency"] = True
+            if args.joint_capacity_offers:
+                report["joint_hindsight"]["common_capacity_offer_sha256"] = [digest(path) for path in args.joint_capacity_offers]
         atomic_write(args.output / "joint_hindsight.csv", bounds.to_csv(index=False).encode("utf-8"))
     if args.soc_feedback:
         if not feedback_cases:
@@ -794,6 +824,7 @@ def main():
     parser.add_argument("--joint-curves", type=Path, nargs="+", help="Public aFRR capacity curves used for the joint benchmark")
     parser.add_argument("--joint-hindsight-seconds", type=int, help="Time limit per joint benchmark solve")
     parser.add_argument("--joint-capacity-forecasts", type=Path, nargs="+", help="Allow a common menu of forecast capacity quotes")
+    parser.add_argument("--joint-capacity-offers", type=Path, nargs="+", help="Add quotes from both policies' saved reserve_intervals.csv files")
     parser.add_argument("--joint-fractional-lots", action="store_true", help="Relax intraday trade lots in the joint benchmark")
     parser.add_argument("--soc-feedback", action="store_true", help="Compare trading with simulated charge observations at each decision")
     correction = parser.add_mutually_exclusive_group()

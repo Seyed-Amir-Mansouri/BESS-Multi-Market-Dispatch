@@ -1,11 +1,15 @@
 import unittest
+import json
+from itertools import product
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pandas as pd
 
+from bess_optimizer.backtest import asset_settings
 from bess_optimizer.day_ahead_horizon import ALIGNED_CARRY, CARRY, GUARDED_CARRY, RESET, simulate
+from bess_optimizer.day_ahead_fill_study import cleared_position
 from bess_optimizer.dispatch import Battery, PrefixCashLimit, TradingCosts, battery_for_delivery, make_solver, solve_dispatch
 from bess_optimizer.ida1 import dispatch_after_fills
 from bess_optimizer.overnight_replay import value_overnight_inventory
@@ -16,6 +20,25 @@ class DispatchTest(unittest.TestCase):
     def setUpClass(cls):
         cls.solver = make_solver("highs")
 
+    def test_asset_config_preserves_reference_defaults_and_explicit_zero_overrides(self):
+        args = SimpleNamespace(asset_config=None, import_mw=None, export_mw=None, usable_mwh=None, import_cost=None,
+                               export_cost=None, import_tax=None, export_tax=None, wear_cost=None)
+        battery, costs, assumptions, continuous = asset_settings(args)
+        self.assertEqual((battery, costs, assumptions, continuous), (Battery(), TradingCosts(), None, None))
+        args.asset_config = Mock()
+        args.asset_config.read_text.return_value = json.dumps({
+            "battery": {"usable_mwh": 32, "terminal_soc_mwh": 15, "charge_efficiency": .91},
+            "costs": {"export_eur_mwh": .5, "revenue_tax_fraction": .049},
+            "auction_assumptions": {"final_import_fee_eur_mwh": .27},
+            "continuous_assumptions": {"fee_eur_mwh": .17, "opposing_volume_share": .015},
+        })
+        args.export_cost = 0.
+        battery, costs, assumptions, continuous = asset_settings(args)
+        self.assertEqual((battery.initial_soc_mwh, battery.target_soc_mwh, battery.charge_efficiency), (16., 15., .91))
+        self.assertEqual((costs.export_eur_mwh, costs.revenue_tax_fraction), (0., .049))
+        self.assertEqual(assumptions.final_import_fee_eur_mwh, .27)
+        self.assertEqual((continuous.fee_eur_mwh, continuous.opposing_volume_share, continuous.slippage_eur_mwh), (.17, .015, 2.))
+
     def test_automatic_solver_skips_size_limited_gurobi(self):
         gurobi = SimpleNamespace(available=lambda **_: True, options={})
         highs = SimpleNamespace(available=lambda **_: True, options={})
@@ -25,6 +48,24 @@ class DispatchTest(unittest.TestCase):
             self.assertEqual(make_solver("auto"), ("highs", highs))
             self.assertEqual(make_solver("gurobi"), ("gurobi", gurobi))
         probe.assert_called_once_with(gurobi)
+
+    def test_automatic_solver_falls_back_when_license_is_unavailable_during_probe(self):
+        class GurobiError(Exception):
+            def __init__(self, errno):
+                self.errno = errno
+
+        codes = SimpleNamespace(NO_LICENSE=10009, SIZE_LIMIT_EXCEEDED=10010)
+        module = SimpleNamespace(GurobiError=GurobiError, GRB=SimpleNamespace(Error=codes))
+        gurobi = SimpleNamespace(available=lambda **_: True, options={}, solve=Mock())
+        solvers = {"gurobi_direct": gurobi, "highs": self.solver[1]}
+        with patch.dict("sys.modules", {"gurobipy": module}), \
+                patch("bess_optimizer.dispatch.pyo.SolverFactory", side_effect=solvers.__getitem__):
+            for code in (codes.NO_LICENSE, codes.SIZE_LIMIT_EXCEEDED):
+                gurobi.solve.side_effect = GurobiError(code)
+                self.assertEqual(make_solver("auto")[0], "highs")
+            gurobi.solve.side_effect = GurobiError(10014)
+            with self.assertRaises(GurobiError):
+                make_solver("auto")
 
     def test_power_inventory_and_fee_accounting(self):
         battery = Battery(import_mw=5, export_mw=3, usable_mwh=6, initial_soc_mwh=2)
@@ -49,6 +90,52 @@ class DispatchTest(unittest.TestCase):
         defensive = solve_dispatch(prices, np.ones(2), Battery(), costs, self.solver, risk_weight=1)
         self.assertGreater(risk_neutral.exported_mwh.sum(), 1)
         np.testing.assert_allclose(defensive.exported_mwh, 0, atol=1e-8)
+
+    def test_day_ahead_fill_guard_protects_every_independent_fill_path(self):
+        battery = Battery(5, 5, 2, 1, .9, .95)
+        prices, hours, costs = np.array([0., 100., 0., 100.]), np.ones(4), TradingCosts()
+        unguarded = solve_dispatch(prices, hours, battery, costs, self.solver)
+        guarded = solve_dispatch(prices, hours, battery, costs, self.solver, minimum_day_ahead_fill=.8)
+
+        def charge_paths(dispatch):
+            change = dispatch.imported_mwh * battery.charge_efficiency - dispatch.exported_mwh / battery.discharge_efficiency
+            return battery.initial_soc_mwh + np.cumsum(np.array(list(product((.8, 1.), repeat=4))) * change, axis=1)
+
+        self.assertLess(charge_paths(unguarded).min(), 0.)
+        guarded_paths = charge_paths(guarded)
+        self.assertGreaterEqual(guarded_paths.min(), -1e-8)
+        self.assertLessEqual(guarded_paths.max(), battery.usable_mwh + 1e-8)
+        self.assertAlmostEqual(guarded.soc_mwh[-1], battery.target_soc_mwh)
+        self.assertGreater(guarded.exported_mwh.sum(), 0.)
+
+    def test_day_ahead_fill_guard_keeps_the_target_reachable_after_the_cutoff(self):
+        battery = Battery(2, 2, 20, 10, 1., 1.)
+        prices, hours, costs = np.tile([0., 100.], 5), np.ones(10), TradingCosts()
+        protected_charge = solve_dispatch(prices, hours, battery, costs, self.solver, minimum_day_ahead_fill=.5)
+        protected_recovery = solve_dispatch(prices, hours, battery, costs, self.solver, minimum_day_ahead_fill=.5,
+                                            day_ahead_recovery_periods=1)
+        full_schedule = protected_charge.exported_mwh - protected_charge.imported_mwh
+        reduced_buys = np.where(full_schedule < 0, full_schedule * .5, full_schedule)
+        with self.assertRaisesRegex(RuntimeError, "Terminal SOC cannot be restored"):
+            dispatch_after_fills(reduced_buys, hours, battery, self.solver, first_period=9)
+
+        guarded_schedule = protected_recovery.exported_mwh - protected_recovery.imported_mwh
+        for fill in product((.5, 1.), repeat=len(hours)):
+            physical = dispatch_after_fills(guarded_schedule * fill, hours, battery, self.solver, first_period=9)
+            self.assertAlmostEqual(physical.soc_mwh[-1], battery.target_soc_mwh)
+
+    def test_day_ahead_fill_study_keeps_unsafe_days_out_of_profit_comparisons(self):
+        battery = Battery(8, 8, 4, 2, 1., 1.)
+        rows = pd.DataFrame({"imported_mwh": [0., 2., 2., 0.], "exported_mwh": [2., 0., 0., 2.], "duration_minutes": 15})
+        _, unsafe = cleared_position(rows, battery, .75, "sell", 2, 2.)
+        self.assertEqual(unsafe["status"], "Charge outside limits")
+
+        cleared, physical = cleared_position(rows, battery, .75, "buy", 2, 2.)
+        self.assertEqual(physical["status"], "Replay")
+        np.testing.assert_allclose(cleared["imported_mwh"], [0., 1.5, 1.5, 0.])
+        np.testing.assert_allclose(cleared["exported_mwh"], rows["exported_mwh"])
+        _, out_of_tolerance = cleared_position(rows, battery, .75, "buy", 2, .5)
+        self.assertEqual(out_of_tolerance["status"], "Closing schedule outside intraday tolerance")
 
     def test_single_negative_price_interval_cannot_make_money_by_cycling_in_place(self):
         decision = solve_dispatch(np.array([-150.]), np.full(1, 0.25), Battery(), TradingCosts(), self.solver,
@@ -91,6 +178,17 @@ class DispatchTest(unittest.TestCase):
             with self.subTest(charges=charges):
                 taxed = solve_dispatch(prices, hours, battery, TradingCosts(**charges), self.solver)
                 np.testing.assert_allclose(taxed.exported_mwh, 0, atol=1e-8)
+
+    def test_expected_revenue_tax_is_calculated_before_averaging_prices(self):
+        battery = Battery(1., 1., 1., 0., 1., 1.)
+        prices = np.array([[9., 100.], [9., -80.]])
+        hours = np.ones(2)
+        untaxed = solve_dispatch(prices, hours, battery, TradingCosts(wear_eur_mwh_discharged=0.), self.solver)
+        self.assertAlmostEqual(untaxed.exported_mwh.sum(), 1.)
+        costs = TradingCosts(wear_eur_mwh_discharged=0., revenue_tax_fraction=.049)
+        self.assertAlmostEqual(untaxed.settle(prices, costs, hours=hours).sum(axis=1).mean(), -1.45)
+        taxed = solve_dispatch(prices, hours, battery, costs, self.solver)
+        np.testing.assert_allclose(taxed.exported_mwh, 0, atol=1e-8)
 
     def test_power_wear_can_make_slower_discharge_more_profitable(self):
         prices = np.array([0., 100., 90.])

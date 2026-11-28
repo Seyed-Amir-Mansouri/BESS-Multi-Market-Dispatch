@@ -84,7 +84,7 @@ def forecast_horizon(inputs, archive, settings, battery, assumptions):
             size = volumes.reindex(products["quarter"]).fillna(0).to_numpy() * assumptions.opposing_volume_share
             caps = np.zeros((len(rows), 2))
             caps[positions] = np.floor(np.minimum(size, [battery.import_mw, battery.export_mw]) * 10 + 1e-7) / 40
-            auctions.append(AuctionPaths(projected, median, caps[:, 0], caps[:, 1]))
+            auctions.append(AuctionPaths(projected, median, caps[:, 0], caps[:, 1], market))
         recovery_history = available[Market.IDA3][0]
         _, premiums = recovery_inputs(recovery_history, day, Market.DAY_AHEAD.auction_gate(day.date()), rows["quarter"])
         horizons[day] = DayAheadHorizon(timeline, prices, tuple(auctions), float(np.abs(quantiles[-4:, 4]).mean()), premiums)

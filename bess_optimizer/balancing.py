@@ -14,6 +14,7 @@ from .auction_history import confirmed_issues, gate_times, report_times
 from .auction_stack import STACK_LABELS
 from .dispatch import Battery
 from .forecast import QUANTILES, feature_frame, fit_forecast
+from .fundamental_history import ARCHIVE_KEY, as_of_fundamentals, coverage, saved_archive
 from .fundamentals import esios_series, monthly_ranges
 from .market import Market, afrr_capacity_times
 from .omie import atomic_write
@@ -33,9 +34,13 @@ CAPACITY_QUANTILE_FIELDS = tuple(tuple(f"{name}_q{round(level * 100):02d}" for l
                                  for name in CAPACITY_PRICES)
 
 
+def capacity_gates(delivery_dates):
+    decision_times = {day: afrr_capacity_times(day.date())[0] for day in delivery_dates.unique()}
+    return pd.to_datetime(delivery_dates.map(decision_times), utc=True)
+
+
 def capacity_features(frame, auctions):
-    decision_times = {day: afrr_capacity_times(day.date())[0] for day in frame["date"].unique()}
-    gate = pd.to_datetime(frame["date"].map(decision_times), utc=True)
+    gate = capacity_gates(frame["date"])
     fields = {}
     for market, field in ((Market.DAY_AHEAD, "da_known_price"), (Market.IDA1, "ida1_known_price")):
         prices = auctions.loc[auctions["market"].eq(market)].copy()
@@ -99,10 +104,14 @@ def forecast(args):
     market = pd.read_csv(args.data, parse_dates=["delivery_utc"]).set_index("delivery_utc").sort_index()
     market.index = pd.to_datetime(market.index, utc=True)
     auctions = pd.read_csv(args.auctions)
-    features = feature_frame(auctions, pd.read_csv(args.esios), pd.read_csv(args.gas), as_of=Market.DAY_AHEAD)
+    fundamental_archive = saved_archive(source)
+    features = feature_frame(auctions, pd.read_csv(args.esios), pd.read_csv(args.gas), as_of=Market.DAY_AHEAD,
+                             fundamental_archive=fundamental_archive)
     frame = features.join(market, on="delivery_utc", validate="one_to_one")
     if args.capacity_gate:
         frame = capacity_features(frame, auctions)
+        if fundamental_archive is not None:
+            frame = as_of_fundamentals(frame, fundamental_archive, capacity_gates(frame["date"]))
     test = frame.loc[frame["date"].between(first, last)].reset_index(drop=True)
     if test.empty:
         raise ValueError("No matching forecast dates")
@@ -159,6 +168,9 @@ def forecast(args):
         details["capacity_gate_features"] = {"known_day_ahead_prices": int(test["da_known_price"].count()),
                                              "known_ida1_spreads": int(test["ida1_known_spread"].count()),
                                              "reserve_price_lag_days": RECENT_CAPACITY_LAGS}
+    if fundamental_archive is not None:
+        details[ARCHIVE_KEY] = source[ARCHIVE_KEY]
+        details["fundamental_availability"] = {"intervals": len(test), **coverage(test)}
     atomic_write(args.output / "intervals.csv", output.to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "screen.json", json.dumps(details, indent=2).encode("utf-8"))
     print(pd.DataFrame(scores).T.round(3).to_string())

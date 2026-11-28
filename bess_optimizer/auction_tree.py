@@ -1,11 +1,12 @@
 """Optimize auction order quantities on a tree of as-of-gate price scenarios."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from numbers import Real
 
 import numpy as np
 import pyomo.environ as pyo
 
-from .dispatch import add_power_wear, battery_model, load_solution, power_wear_at
+from .dispatch import add_power_wear, battery_model, load_solution, power_wear_at, trade_profit
 from .settlement import high_power_export
 from .ida1 import bid_limits, price_fill_fraction
 
@@ -22,12 +23,26 @@ class AuctionPaths:
     median: np.ndarray
     buy_cap_mwh: np.ndarray
     sell_cap_mwh: np.ndarray
+    market: str | None = None
 
 
 @dataclass(frozen=True)
 class DayAheadPlan:
     schedule_mwh: np.ndarray
     status: str
+
+
+@dataclass(frozen=True)
+class DayAheadGuard:
+    max_change_mwh: float
+    max_standalone_loss_eur: float
+    min_projected_gain_eur: float
+
+    def __post_init__(self):
+        if not all(np.isfinite(value) and value >= 0 for value in (
+            self.max_change_mwh, self.max_standalone_loss_eur, self.min_projected_gain_eur,
+        )):
+            raise ValueError("Day-ahead change, loss and gain limits must be finite and nonnegative")
 
 
 def decision_nodes(auctions, day_ahead_prices=None):
@@ -53,7 +68,7 @@ def decision_nodes(auctions, day_ahead_prices=None):
 
 
 def solve_auction_tree(schedule, auctions, battery, costs, assumptions, solver, risk_weight, terminal_tolerance,
-                       *, deficit_eur_soc, surplus_eur_soc, day_ahead_prices=None):
+                       *, deficit_eur_soc, surplus_eur_soc, day_ahead_prices=None, day_ahead_guard=None):
     """Return the current gate's decision. Each later node shares orders across its paths."""
     schedule = np.asarray(schedule, dtype=float)
     if (schedule.ndim != 1 or not len(schedule) or not np.isfinite(schedule).all() or not auctions
@@ -73,6 +88,8 @@ def solve_auction_tree(schedule, auctions, battery, costs, assumptions, solver, 
         day_ahead_prices = np.asarray(day_ahead_prices, dtype=float)
         if day_ahead_prices.shape != (path_count, len(schedule)) or not np.isfinite(day_ahead_prices).all():
             raise ValueError("Day-ahead prices must align with the auction scenario paths")
+    elif day_ahead_guard is not None:
+        raise ValueError("Day-ahead forecasts are required to limit changes to the day-ahead schedule")
     nodes = decision_nodes(auctions, day_ahead_prices)
     stages, paths = nodes.shape
     periods = len(schedule)
@@ -107,12 +124,28 @@ def solve_auction_tree(schedule, auctions, battery, costs, assumptions, solver, 
     model.path = pyo.RangeSet(0, paths - 1)
     model.state = pyo.RangeSet(0, stages)
     model.period = pyo.RangeSet(0, periods - 1)
+    forward_tax = np.array([costs.sale_tax(a.prices, a.market) for a in auctions])
     if day_ahead_prices is None:
         day_ahead = schedule
     else:
+        stage_costs = replace(costs, import_eur_mwh=costs.import_eur_mwh + assumptions.final_import_fee_eur_mwh)
         model.day_ahead = pyo.Block(concrete=True)
-        model.day_ahead.transfer_attributes_from(battery_model(np.full(periods, 0.25), battery))
+        model.day_ahead.transfer_attributes_from(battery_model(np.full(periods, 0.25), battery, costs=stage_costs))
         day_ahead = [model.day_ahead.discharge[t] - model.day_ahead.charge[t] for t in model.period]
+        imports, exports = np.maximum(-schedule, 0), np.maximum(schedule, 0)
+        expenses = (stage_costs.marginal_import_eur_mwh * imports.sum() + stage_costs.marginal_export_eur_mwh * exports.sum()
+                    + costs.high_power_wear_eur_mwh * high_power_export(exports, .25, costs).sum())
+        da_tax = costs.sale_tax(day_ahead_prices, "DA")
+        fixed_profit = day_ahead_prices @ schedule - da_tax @ exports - expenses
+        if day_ahead_guard is not None:
+            model.change_up = pyo.Var(model.period, domain=pyo.NonNegativeReals)
+            model.change_down = pyo.Var(model.period, domain=pyo.NonNegativeReals)
+            model.schedule_change = pyo.Constraint(model.period, rule=lambda m, t:
+                                                   day_ahead[t] - schedule[t] == m.change_up[t] - m.change_down[t])
+            model.change_budget = pyo.Constraint(expr=sum(model.change_up.values()) + sum(model.change_down.values())
+                                                 <= day_ahead_guard.max_change_mwh)
+            model.standalone_cash_limit = pyo.Constraint(model.path, rule=lambda m, s:
+                trade_profit(m.day_ahead, day_ahead_prices[s], stage_costs) >= fixed_profit[s] - day_ahead_guard.max_standalone_loss_eur)
 
     def submitted(k, s, t):
         if k == stages:
@@ -192,14 +225,14 @@ def solve_auction_tree(schedule, auctions, battery, costs, assumptions, solver, 
     def profit(m, s):
         fees = assumptions.fee_eur_mwh
         cash = sum(
-            sell_fraction[k, s, t] * (prices[k, s, t] - fees) * sell
+            sell_fraction[k, s, t] * (prices[k, s, t] - fees - forward_tax[k, s, t]) * sell
             - buy_fraction[k, s, t] * (prices[k, s, t] + fees) * buy
             for k in range(stages) for t in m.period for buy, sell in (submitted(k, s, t),)
         )
         expenses = sum((costs.marginal_import_eur_mwh + assumptions.final_import_fee_eur_mwh) * m.imported[s, t]
                        + costs.marginal_export_eur_mwh * m.exported[s, t] + power_wear_at(m, (s, t)) for t in m.period)
         if day_ahead_prices is not None:
-            cash += sum(day_ahead_prices[s, t] * day_ahead[t] for t in m.period)
+            cash += sum(day_ahead_prices[s, t] * day_ahead[t] - da_tax[s, t] * m.day_ahead.discharge[t] for t in m.period)
         return cash - expenses - m.recovery[s]
 
     model.profit = pyo.Expression(model.path, rule=profit)
@@ -215,6 +248,24 @@ def solve_auction_tree(schedule, auctions, battery, costs, assumptions, solver, 
     gross_orders = sum(model.buy.values()) + sum(model.sell.values())
     model.objective = pyo.Objective(expr=objective - gross_orders * 1e-5, sense=pyo.maximize)
     if day_ahead_prices is not None:
+        if day_ahead_guard is not None:
+            for t in model.period:
+                model.day_ahead.charge[t].fix(imports[t])
+                model.day_ahead.discharge[t].fix(exports[t])
+            reference = solver[1].solve(model, load_solutions=False)
+            status = reference.solver.termination_condition
+            bound = reference.problem.upper_bound
+            if (status not in (pyo.TerminationCondition.optimal, pyo.TerminationCondition.maxTimeLimit)
+                    or not isinstance(bound, Real) or not np.isfinite(bound)):
+                return DayAheadPlan(schedule, "Kept schedule without a reference bound")
+            fixed_objective = float(bound) + day_ahead_guard.min_projected_gain_eur
+            for t in model.period:
+                model.day_ahead.charge[t].unfix()
+                model.day_ahead.discharge[t].unfix()
+        else:
+            weights = np.clip(paths * TAIL_MASS - np.arange(paths), 0, 1)
+            fixed_tail = np.dot(weights, np.sort(fixed_profit)) / weights.sum()
+            fixed_objective = (1 - risk_weight) * fixed_profit.mean() + risk_weight * fixed_tail
         result = solver[1].solve(model, load_solutions=False)
         condition = result.solver.termination_condition
         if condition == pyo.TerminationCondition.maxTimeLimit and not len(result.solution):
@@ -222,14 +273,6 @@ def solve_auction_tree(schedule, auctions, battery, costs, assumptions, solver, 
         if condition not in (pyo.TerminationCondition.optimal, pyo.TerminationCondition.maxTimeLimit):
             raise RuntimeError(f"{solver[0]} returned {condition} for the day-ahead plan")
         model.solutions.load_from(result)
-        exports = np.maximum(schedule, 0)
-        expenses = ((costs.marginal_import_eur_mwh + assumptions.final_import_fee_eur_mwh) * np.maximum(-schedule, 0).sum()
-                    + costs.marginal_export_eur_mwh * exports.sum()
-                    + costs.high_power_wear_eur_mwh * high_power_export(exports, .25, costs).sum())
-        fixed_profit = day_ahead_prices @ schedule - expenses
-        weights = np.clip(paths * TAIL_MASS - np.arange(paths), 0, 1)
-        fixed_tail = np.dot(weights, np.sort(fixed_profit)) / weights.sum()
-        fixed_objective = (1 - risk_weight) * fixed_profit.mean() + risk_weight * fixed_tail
         if pyo.value(model.objective) <= fixed_objective + 0.01:
             return DayAheadPlan(schedule, "Kept day-ahead control")
         status = "Optimal" if condition == pyo.TerminationCondition.optimal else "Feasible at time limit"

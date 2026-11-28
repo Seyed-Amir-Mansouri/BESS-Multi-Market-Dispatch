@@ -13,9 +13,10 @@ import pyomo.environ as pyo
 from .auction_history import confirmed_issues, gate_times, intraday_fit_history
 from .dispatch import Battery, Dispatch, TradingCosts, battery_model, load_solution, make_solver, power_wear_at
 from .forecast import QUANTILES, feature_frame, fit_forecast
+from .fundamental_history import saved_archive
 from .market import Market
 from .omie import atomic_write
-from .settlement import energy_settlement, wear_charges
+from .settlement import energy_settlement, export_levy, wear_charges
 
 BASELINE = "Day-ahead only"
 REPLAY = "Day-ahead + IDA1"
@@ -47,9 +48,10 @@ def gate_for_delivery(delivery_date):
     return Market.IDA1.intraday_gate(delivery_date)
 
 
-def spread_frame(auctions, esios, gas, market=Market.IDA1, *, as_of=None):
+def spread_frame(auctions, esios, gas, market=Market.IDA1, *, as_of=None, fundamental_archive=None):
     decision = market if as_of is None else as_of
-    da = feature_frame(auctions, esios, gas, as_of=decision).rename(columns={"price_eur_mwh": "da_price", "status": "da_status"})
+    da = feature_frame(auctions, esios, gas, as_of=decision, fundamental_archive=fundamental_archive)
+    da = da.rename(columns={"price_eur_mwh": "da_price", "status": "da_status"})
     ida = auctions.loc[auctions["market"].eq(market), [
         "delivery_utc", "price_eur_mwh", "status", "volume_report_issued_at", "cleared_buy_mw", "cleared_sell_mw",
     ]].rename(columns={"price_eur_mwh": "ida_price", "status": "ida_status", "volume_report_issued_at": "ida_issued_at",
@@ -96,6 +98,7 @@ class BidEconomics:
     buy_limit: np.ndarray
     sell_limit: np.ndarray
     settle_at_limit: bool = False
+    sell_tax_fraction: float = 0.
 
 
 def bid_limits(median, side, assumptions):
@@ -118,8 +121,12 @@ def price_fill_fraction(improvement, marginal_fill):
 
 
 def estimate_bid_economics(da_prices, quantiles, price_paths, volume, recovery_premiums, battery, costs, assumptions,
-                           *, acceptance_quantile=None, settle_at_limit=False, execution_buffer=0.0, activity_paths=None):
+                           *, acceptance_quantile=None, settle_at_limit=False, execution_buffer=0.0, activity_paths=None,
+                           market="IDA1", quote_offset_eur_mwh=0.):
     buy_limit, sell_limit = auction_quote_limits(quantiles, assumptions, acceptance_quantile)
+    if quote_offset_eur_mwh:
+        buy_limit = np.clip(np.round(buy_limit + quote_offset_eur_mwh, 2), PRICE_FLOOR, PRICE_CEILING)
+        sell_limit = np.clip(np.round(sell_limit - quote_offset_eur_mwh, 2), PRICE_FLOOR, PRICE_CEILING)
     buys = price_fill_fraction(buy_limit - price_paths - execution_buffer, assumptions.marginal_fill)
     sells = price_fill_fraction(price_paths - sell_limit - execution_buffer, assumptions.marginal_fill)
     if activity_paths is not None:
@@ -133,10 +140,11 @@ def estimate_bid_economics(da_prices, quantiles, price_paths, volume, recovery_p
     surplus = (late_price + recovery_premiums[1] + costs.recovery_export_cost(battery.export_mw)) * battery.discharge_efficiency
     buy_price = buy_limit if settle_at_limit else price_paths
     sell_price = sell_limit if settle_at_limit else price_paths
+    rate = costs.tax_fraction_for(market)
     return BidEconomics(caps[:, 0], caps[:, 1], buys.mean(axis=0), sells.mean(axis=0),
                         (-buys * (buy_price + assumptions.fee_eur_mwh)).mean(axis=0),
-                        (sells * (sell_price - assumptions.fee_eur_mwh)).mean(axis=0),
-                         buys, sells, price_paths, deficit, surplus, buy_limit, sell_limit, settle_at_limit)
+                        (sells * (sell_price - export_levy(sell_price, rate) - assumptions.fee_eur_mwh)).mean(axis=0),
+                        buys, sells, price_paths, deficit, surplus, buy_limit, sell_limit, settle_at_limit, rate)
 
 
 def add_quote_options(model, hours, base_net, battery, choices):
@@ -255,7 +263,7 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
     median = quantiles[:, 4]
     if economics is None:
         buy_value = -median - assumptions.fee_eur_mwh
-        sell_value = median - assumptions.fee_eur_mwh
+        sell_value = median - costs.sale_tax(median, "IDA1") - assumptions.fee_eur_mwh
         recovery_cost = 0
     else:
         buy_value, sell_value = economics.buy_value, economics.sell_value
@@ -310,13 +318,16 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
         def path_shortfall(m, s):
             price = economics.price_paths[s]
             if quote_options:
-                cash = sum(values[1][s] * (key[1] * (values[3] if economics.settle_at_limit else price[key[0]])
-                                          - assumptions.fee_eur_mwh) * m.quote_volume[key]
-                           for key, values in bids.items())
+                cash = 0.
+                for key, values in bids.items():
+                    unit = values[3] if economics.settle_at_limit else price[key[0]]
+                    sale_tax = export_levy(unit, economics.sell_tax_fraction) if key[1] > 0 else 0.
+                    cash += values[1][s] * (key[1] * unit - sale_tax - assumptions.fee_eur_mwh) * m.quote_volume[key]
                 return m.tail_shortfall[s] >= m.tail_threshold - cash + m.recovery_cost[s]
             buy_price = economics.buy_limit if economics.settle_at_limit else price
             sell_price = economics.sell_limit if economics.settle_at_limit else price
-            cash = sum(economics.sell_paths[s, t] * (sell_price[t] - assumptions.fee_eur_mwh) * m.sell[t]
+            sell_credit = sell_price - export_levy(sell_price, economics.sell_tax_fraction) - assumptions.fee_eur_mwh
+            cash = sum(economics.sell_paths[s, t] * sell_credit[t] * m.sell[t]
                        - economics.buy_paths[s, t] * (buy_price[t] + assumptions.fee_eur_mwh) * m.buy[t] for t in m.period)
             return m.tail_shortfall[s] >= m.tail_threshold - cash + m.recovery_cost[s]
 
@@ -427,17 +438,20 @@ def replay_day(rows, baseline, estimate, battery, costs, assumptions, solver, ec
     ida_eur = fills * np.where(fills != 0, ida_price, 0)
     ida_fee = np.abs(fills) * assumptions.fee_eur_mwh
     da_eur = da_net * rows["da_price"].to_numpy()
+    da_tax = np.maximum(da_net, 0.) * costs.sale_tax(rows["da_price"].to_numpy(), "DA")
+    ida_tax = np.maximum(fills, 0.) * costs.sale_tax(np.where(fills != 0, ida_price, 0.), "IDA1")
     wear = wear_charges(physical.exported_mwh, hours, costs)
     if rows["ida_status"].eq("cancelled").all() and rows["da_known"].all():
         reason = "Auction cancelled"
     net = (da_eur + ida_eur - ida_fee + settlement["imbalance_eur"] - settlement["final_import_fee_eur"]
-           - settlement["grid_charge_eur"] - settlement["energy_tax_eur"] - wear)
+           - settlement["grid_charge_eur"] - settlement["energy_tax_eur"] - wear - da_tax - ida_tax)
     return {
         **settlement,
         "ida1_status": rows["ida_status"].to_numpy(), "ida1_gate_utc": rows["gate"].to_numpy(),
         "bid_status": reason, "ida1_price_eur_mwh": ida_price, "ida1_bid_mw": offered,
         "ida1_limit_eur_mwh": limit, "ida1_filled_mwh": fills, "scheduled_mwh": scheduled,
         "da_trade_eur": da_eur, "ida1_trade_eur": ida_eur, "ida1_fee_eur": ida_fee,
+        "da_revenue_tax_eur": da_tax, "ida1_revenue_tax_eur": ida_tax,
         "imported_mwh": physical.imported_mwh, "exported_mwh": physical.exported_mwh,
         "soc_mwh": physical.soc_mwh, "wear_eur": wear,
         "net_eur": net,
@@ -473,7 +487,7 @@ def run(args):
     )
     solver = make_solver(args.solver)
     esios = pd.read_csv(args.esios)
-    frame = spread_frame(pd.read_csv(args.auctions), esios, pd.read_csv(args.gas))
+    frame = spread_frame(pd.read_csv(args.auctions), esios, pd.read_csv(args.gas), fundamental_archive=saved_archive(source_metadata))
     esios["delivery_utc"] = pd.to_datetime(esios["delivery_utc"], utc=True)
     frame = frame.merge(esios[["delivery_utc", "imbalance_up", "imbalance_down"]], on="delivery_utc",
                         how="left", validate="one_to_one")

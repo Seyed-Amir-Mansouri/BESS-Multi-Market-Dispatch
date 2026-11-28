@@ -9,7 +9,7 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 
-from .auction_history import confirmed_issues, gate_times
+from .auction_history import confirmed_prices, published_history
 from .auction_calibration import MINIMUM_DAYS, MINIMUM_WIDTH_EUR_MWH, RECENT_WEIGHT, WINDOW_DAYS
 from .auction_stack import bid_at_gate, fit_auction, settle
 from .dispatch import Battery, TradingCosts, make_solver, solve_dispatch
@@ -65,31 +65,6 @@ def predict_shapes(train, test, base, features, *, weights=None):
     current_shape = daily_center(base, dates)
     relative = daily_center(model.predict(test[features], num_threads=2), dates)
     return base - current_shape + relative
-
-
-def confirmed_prices(frame):
-    gates = gate_times(frame["date"], Market.DAY_AHEAD)
-    issued = confirmed_issues(frame["volume_report_issued_at"], gates)
-    valid = issued.notna() & frame["status"].eq("cleared") & np.isfinite(frame["price_eur_mwh"])
-    complete = [day for day, rows in frame.groupby("date", sort=False)
-                if valid.loc[rows.index].all() and pd.DatetimeIndex(rows["delivery_utc"]).equals(
-                    pd.DatetimeIndex(Market.DAY_AHEAD.periods(day.date())))]
-    return issued.groupby(frame["date"]).transform("max").where(frame["date"].isin(complete))
-
-
-def published_history(history, calibration_start, evaluation_start):
-    dates, known = history["date"], history["known_at"]
-    train_gate = pd.Timestamp(Market.DAY_AHEAD.auction_gate(calibration_start.date()))
-    evaluation_gate = pd.Timestamp(Market.DAY_AHEAD.auction_gate(evaluation_start.date()))
-    train = history.loc[dates.lt(calibration_start) & known.lt(train_gate)]
-    calibration = history.loc[dates.ge(calibration_start) & dates.lt(evaluation_start) & known.lt(evaluation_gate)]
-    audit = {"train_cutoff_utc": train_gate.tz_convert("UTC").isoformat(),
-             "calibration_cutoff_utc": evaluation_gate.tz_convert("UTC").isoformat(),
-             "calibration_start": calibration_start.date().isoformat(),
-             "training_days": train["date"].nunique(), "calibration_days": calibration["date"].nunique(),
-             "latest_training_issue_utc": train["known_at"].max().isoformat(),
-             "latest_calibration_issue_utc": calibration["known_at"].max().isoformat()}
-    return train, calibration, audit
 
 
 def fit_published_forecast(history, calibration_start, evaluation_start):
@@ -378,9 +353,10 @@ def run(args, *, asset=None):
     if not train_end < calibration_end < test_start <= dev_end < comparison_end < end:
         raise ValueError("Use ordered training, calibration, development, comparison and new-date windows")
     inputs = [pd.read_csv(path) for path in (args.auctions, args.esios, args.gas)]
-    raw, features = shape_features(feature_frame(*inputs))
-    train = raw.loc[raw["date"].le(train_end)].copy()
-    calibration = raw.loc[raw["date"].gt(train_end) & raw["date"].le(calibration_end)]
+    raw, features = shape_features(feature_frame(*inputs, as_of=Market.DAY_AHEAD))
+    raw["known_at"] = confirmed_prices(raw)
+    one_day = pd.Timedelta(days=1)
+    train, calibration, target_history = published_history(raw, train_end + one_day, calibration_end + one_day)
     test = raw.loc[raw["date"].between(test_start, end)].reset_index(drop=True)
     if test["date"].nunique() != (end - test_start).days + 1:
         raise ValueError("The archive does not cover all test days")
@@ -435,7 +411,7 @@ def run(args, *, asset=None):
     report = {**{key: value.date().isoformat() for key, value in settings.items()},
               "selection": chosen, "summary": summary, "import_fee_eur_mwh": assumptions.final_import_fee_eur_mwh,
               "battery": asdict(battery), "costs": asdict(costs), "auction_assumptions": asdict(assumptions),
-              "wear_eur_mwh": costs.wear_eur_mwh_discharged, "solver": solver[0]}
+              "wear_eur_mwh": costs.wear_eur_mwh_discharged, "solver": solver[0], "published_history": target_history}
     if folds:
         report["refits"] = {"scenarios": SCENARIOS, "risk_weight": DAY_AHEAD_RISK, "folds": folds,
                             "forecast_scores": score_quantiles(test, quantiles, settings)}

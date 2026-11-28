@@ -1,8 +1,12 @@
 import unittest
 from itertools import product
+from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
+import pyomo.environ as pyo
+from pyomo.opt import SolverResults
 
 from bess_optimizer.activation_risk import REPEAT_FIELDS, repeat_call_fractions
 from bess_optimizer.balancing import capacity_features, expected_capacity_payment
@@ -11,7 +15,8 @@ from bess_optimizer.forecast import QUANTILES
 from bess_optimizer.ida1 import AuctionAssumptions, make_bids, scheduled_dispatch
 from bess_optimizer.reserve_activation import activation_dispatch
 from bess_optimizer.reserve import reserve_plan, stress_margins
-from bess_optimizer.reserve_commitment import ReserveCommitment
+from bess_optimizer.reserve_commitment import ReserveCommitment, charge_change
+from bess_optimizer.reserve_planning_study import verify_capacity_positions
 from bess_optimizer.reserve_replay import burst_recovery_cost
 
 
@@ -19,6 +24,53 @@ class ReservePlanTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.solver = make_solver("highs")
+
+    def test_time_limit_retains_an_independently_verified_bid(self):
+        battery = Battery(import_mw=8, export_mw=8, usable_mwh=10, initial_soc_mwh=5)
+        schedule, prices = np.zeros(4), np.ones((4, 2))
+        options = {"recovery_periods": 1, "repeat_fractions": np.full((4, 2), .25), "combine_full_call": True}
+        expected = reserve_plan(schedule, prices, battery, 1, 2., self.solver, **options)
+        backend = self.solver[1]
+        solve = backend.solve
+
+        def stop_with_bid(model, **settings):
+            self.assertEqual(settings["options"], {"time_limit": 1.})
+            result = solve(model, load_solutions=False)
+            result.solver.termination_condition = pyo.TerminationCondition.maxTimeLimit
+            return result
+
+        audit = {}
+        with patch.object(backend, "solve", side_effect=stop_with_bid):
+            actual = reserve_plan(schedule, prices, battery, 1, 2., self.solver, **options, solve_seconds=1., solve_audit=audit)
+        np.testing.assert_array_equal(actual[:2], expected[:2])
+        self.assertGreater(np.sum(actual[:2]), 0)
+        self.assertEqual(audit["solver_status"], "time limit with a bid")
+
+    def test_time_limit_without_a_verified_bid_leaves_energy_position_unencumbered(self):
+        battery = Battery(import_mw=8, export_mw=8, usable_mwh=10, initial_soc_mwh=5)
+        schedule, prices = np.zeros(4), np.ones((4, 2))
+        options = {"recovery_periods": 1, "repeat_fractions": np.ones((4, 2)), "combine_full_call": True,
+                   "solve_seconds": .1}
+        result = SolverResults()
+        result.solver.termination_condition = pyo.TerminationCondition.maxTimeLimit
+        audit = {}
+        with patch.object(self.solver[1], "solve", return_value=result):
+            actual = reserve_plan(schedule, prices, battery, 1, 2., self.solver, **options, solve_audit=audit)
+        np.testing.assert_array_equal(actual[:2], np.zeros((2, 4)))
+        self.assertEqual(audit["solver_status"], "time limit without a bid")
+
+        def unsafe_incumbent(model, *_):
+            for t in model.period:
+                model.up[t].value = 5 if t < 3 else 0
+                model.down[t].value = 0
+            return "time limit with a bid"
+
+        audit = {}
+        with patch("bess_optimizer.reserve.solve_reserve_model", side_effect=unsafe_incumbent):
+            actual = reserve_plan(schedule, prices, battery, 1, 2., self.solver, **options, solve_audit=audit)
+        np.testing.assert_array_equal(actual[:2], np.zeros((2, 4)))
+        self.assertEqual(audit["solver_status"], "time limit with a bid that failed verification")
+        self.assertIn("reserve and recovery", audit["rejected_bid_reason"])
 
     def test_larger_burst_reduces_joint_reserve_offer(self):
         battery = Battery(usable_mwh=10, initial_soc_mwh=5, charge_efficiency=1, discharge_efficiency=1)
@@ -77,6 +129,44 @@ class ReservePlanTest(unittest.TestCase):
                                       recovery_periods=1, repeat_fractions=duty, combine_full_call=True)
         self.assertEqual(accepted.tolist(), [4, 4, 0])
 
+    def test_fixed_charging_efficiency_recovers_capacity_with_the_same_stress(self):
+        battery = Battery(import_mw=8, export_mw=8, usable_mwh=10, initial_soc_mwh=8,
+                          charge_efficiency=.8, discharge_efficiency=.8)
+        schedule = np.zeros(3)
+        duty = np.tile([0., .5], (3, 1))
+        prices = np.tile([0., 15.], (3, 1))
+        options = dict(recovery_periods=1, repeat_fractions=duty, combine_full_call=True)
+        old = reserve_plan(schedule, prices, battery, 1, 2., self.solver, **options)
+        new = reserve_plan(schedule, prices, battery, 1, 2., self.solver,
+                           mode_specific_efficiency=True, **options)
+        self.assertEqual(old[1].sum(), 8)
+        self.assertEqual(new[1].sum(), 13)
+        for full in range(2):
+            fractions = duty.copy()
+            fractions[full, 1] = 1.
+            for export_first in (True, False):
+                _, _, energy, requested, delivered, _, _ = activation_dispatch(
+                    schedule, np.column_stack(new[:2]), fractions, battery, 2, export_first=export_first)
+                np.testing.assert_allclose(requested, delivered)
+                self.assertAlmostEqual(energy[-1], battery.target_soc_mwh)
+
+    def test_mode_specific_charge_shifts_remain_valid_after_partial_energy_fills(self):
+        battery = Battery(import_mw=8, export_mw=8, usable_mwh=10, initial_soc_mwh=5,
+                          charge_efficiency=.8, discharge_efficiency=.85)
+        position = np.array([-.8, .8, 0., 0., 0.])
+        duration = np.full(len(position), .25)
+        up, down = np.array([1., 1., 2., 0., 2.]), np.array([1., 1., 0., 2., 2.])
+        guard = ReserveCommitment(up, down, 1, 2., repeat_fractions=np.full((len(position), 2), .2),
+                                  combine_full_call=True, mode_specific_efficiency=True)
+        lower, upper, _, _ = guard.protection(position, duration, battery)
+        expected = guard.full_call_shifts(position, duration, battery)
+        for share in (0., .35, 1.):
+            partial = lower + share * (upper - lower)
+            base = charge_change(partial, battery)
+            actual = np.column_stack((base - charge_change(partial + duration * up, battery),
+                                      charge_change(partial - duration * down, battery) - base))
+            np.testing.assert_allclose(expected, actual, atol=1e-9)
+
     def test_activation_forecast_excludes_recent_and_future_days(self):
         day = pd.Timestamp("2026-10-25")
         periods = pd.date_range("2026-10-25 00:00", periods=100, freq="15min", tz="Europe/Madrid").tz_convert("UTC")
@@ -87,6 +177,28 @@ class ReservePlanTest(unittest.TestCase):
         fractions = repeat_call_fractions(history, periods)
         np.testing.assert_allclose(fractions, np.tile([.25, .125], (100, 1)))
         self.assertIsNone(repeat_call_fractions(history.loc[history["quarter"].ne(3)], periods))
+        older_peak = history["date"].eq(day - pd.Timedelta(days=4))
+        history.loc[older_peak, REPEAT_FIELDS[0]] = .8
+        higher = repeat_call_fractions(history, periods, quantile=.95)
+        ordinary = repeat_call_fractions(history, periods)
+        np.testing.assert_allclose(ordinary[:, 0], .415)
+        np.testing.assert_allclose(higher[:, 0], .6075)
+        with self.assertRaises(ValueError):
+            repeat_call_fractions(history, periods, quantile=1.01)
+
+    def test_tighter_quantile_comparison_rejects_weaker_fractions_or_changed_schedule(self):
+        before = pd.DataFrame({"delivery_utc": ["2026-10-05T00:00Z"], "duration_minutes": [15],
+                               "scheduled_mwh": [1.], REPEAT_FIELDS[0]: [.2], REPEAT_FIELDS[1]: [.3]})
+        after = before.assign(**{REPEAT_FIELDS[0]: .25, REPEAT_FIELDS[1]: .32})
+        offers = (Path("reference"), Path("candidate"))
+        with patch("bess_optimizer.reserve_planning_study.pd.read_csv", side_effect=[before, after]):
+            verify_capacity_positions(offers, 15, tighter_quantile=True)
+        invalid = (after.assign(**{REPEAT_FIELDS[1]: .29}), after.assign(scheduled_mwh=-1.),
+                   after.drop(columns="scheduled_mwh"))
+        for candidate in invalid:
+            with patch("bess_optimizer.reserve_planning_study.pd.read_csv", side_effect=[before, candidate]):
+                with self.assertRaises(ValueError):
+                    verify_capacity_positions(offers, 15, tighter_quantile=True)
 
     def test_capacity_forecast_uses_auction_results_released_before_the_date_specific_gate(self):
         dates = pd.to_datetime(["2026-08-06", "2026-08-06", "2026-08-06", "2026-11-06"])

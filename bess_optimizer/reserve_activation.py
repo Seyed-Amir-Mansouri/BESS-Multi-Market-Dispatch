@@ -157,8 +157,13 @@ class ActivationObserver:
     export_first: bool
     corrective_trades: bool = False
     recovery_prices: np.ndarray | None = None
+    corrective_price_offset_eur_mwh: float = 0.
     records: list = field(default_factory=list, init=False)
     result: dict = field(default_factory=dict, init=False)
+
+    def __post_init__(self):
+        if not np.isfinite(self.corrective_price_offset_eur_mwh) or self.corrective_price_offset_eur_mwh < 0:
+            raise ValueError("The corrective price offset must be finite and nonnegative")
 
     def planning_position(self, schedule, timeline, decision, battery, recovery_start, tolerance, stage):
         """Represent completed physical intervals in the planner without changing financial positions."""

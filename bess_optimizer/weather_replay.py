@@ -8,9 +8,11 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from .auction_history import confirmed_prices, published_history
 from .auction_stack import bid_at_gate, fit_auction, settle
 from .dispatch import Battery, TradingCosts, make_solver, solve_dispatch
 from .forecast import QUANTILES, feature_frame, fit_forecast
+from .fundamental_history import ARCHIVE_KEY, load_archive
 from .ida1 import AuctionAssumptions
 from .market import Market
 from .omie import atomic_write
@@ -30,8 +32,9 @@ def score(actual, estimates):
 def day_ahead(frame, weather, settings):
     if weather is not None:
         frame = weather_features(frame, weather, Market.DAY_AHEAD)
-    train = frame.loc[frame["date"].le(settings["train_end"])]
-    calibration = frame.loc[frame["date"].gt(settings["train_end"]) & frame["date"].le(settings["calibration_end"])]
+    one_day = pd.Timedelta(days=1)
+    train, calibration, audit = published_history(frame, pd.Timestamp(settings["train_end"]) + one_day,
+                                                 pd.Timestamp(settings["calibration_end"]) + one_day)
     test = frame.loc[frame["date"].between(settings["test_start"], settings["test_end"])].copy()
     for label, partition in (("training", train), ("calibration", calibration), ("test", test)):
         if partition.empty or not np.isfinite(partition["price_eur_mwh"]).all():
@@ -40,7 +43,7 @@ def day_ahead(frame, weather, settings):
                          extra_features=WEATHER_COLUMNS if weather is not None else ())
     estimates = model.predict(test, calibration)
     test["q10"], test["q50"], test["q90"] = estimates[:, [2, 4, 6]].T
-    return test, score(test["price_eur_mwh"].to_numpy(), estimates)
+    return test, score(test["price_eur_mwh"].to_numpy(), estimates), audit
 
 
 def replay(da, ida, archive, battery, costs, assumptions, solver, settings, label, oracle_market=None):
@@ -107,13 +110,17 @@ def run(args):
         raise ValueError("Use chronological training, calibration and test cutoffs")
     settings = {key: getattr(args, key) for key in ("train_end", "calibration_end", "test_start", "test_end")}
     settings.update(scenarios=32, risk_weight=0.10, max_terminal_error_mwh=2.0)
+    fundamental_archive = None
+    if args.fundamental_vintages is not None:
+        fundamental_archive, settings[ARCHIVE_KEY] = load_archive(args.fundamental_vintages)
     weather = pd.read_csv(args.weather, parse_dates=TIMESTAMP_COLUMNS)
     auctions, esios, gas = (pd.read_csv(path) for path in (args.auctions, args.esios, args.gas))
     auctions["delivery_utc"] = pd.to_datetime(auctions["delivery_utc"], utc=True, format="mixed")
     esios["delivery_utc"] = pd.to_datetime(esios["delivery_utc"], utc=True, format="mixed")
     archive = esios.set_index("delivery_utc")[["imbalance_up", "imbalance_down"]]
-    frame = feature_frame(auctions, esios, gas)
+    frame = feature_frame(auctions, esios, gas, as_of=Market.DAY_AHEAD, fundamental_archive=fundamental_archive)
     frame = frame.loc[frame["date"].le(args.test_end)]
+    frame["known_at"] = confirmed_prices(frame)
     day_count = (pd.Timestamp(args.test_end) - pd.Timestamp(args.test_start)).days + 1
     if frame.loc[frame["date"].between(args.test_start, args.test_end), "date"].nunique() != day_count:
         raise ValueError("The auction archive does not cover the complete test period")
@@ -126,8 +133,8 @@ def run(args):
     solver = make_solver(args.solver)
     ledgers, scores = [], {}
     replay_auctions = auctions.loc[auctions["delivery_utc"].le(frame["delivery_utc"].max())]
-    baseline_da, baseline_da_score = day_ahead(frame, None, settings)
-    morning_da, morning_da_score = day_ahead(frame, weather, settings)
+    baseline_da, baseline_da_score, audit = day_ahead(frame, None, settings)
+    morning_da, morning_da_score, _ = day_ahead(frame, weather, settings)
     for i, (label, da, da_score) in enumerate(zip(STRATEGIES,
             (baseline_da, morning_da, morning_da), (baseline_da_score, morning_da_score, morning_da_score), strict=True)):
         ida, ida_score = fit_auction(replay_auctions, esios, gas, Market.IDA1, archive, settings,
@@ -151,6 +158,7 @@ def run(args):
     report = {**settings, "market": "Weather experiment", "solver": solver[0], "battery": asdict(battery),
               "costs": asdict(costs), "auction_assumptions": asdict(assumptions),
               "strategies": list(STRATEGIES), "forecast_scores": scores, "summary": summary,
+              "day_ahead_published_history": audit,
               **report_weather_coverage(weather, args.test_start, args.test_end), "test_days": day_count,
               "price_diagnostic": diagnostic}
     atomic_write(args.output / "dispatch.csv", data.to_csv(index=False).encode("utf-8"))
@@ -164,6 +172,7 @@ def main():
              "gas": "data/fresh/mibgas_combined.csv", "weather": "data/weather.csv", "output": "runs/weather_november"}
     for key, default in paths.items():
         parser.add_argument(f"--{key}", type=Path, default=Path(default))
+    parser.add_argument("--fundamental-vintages", type=Path, help="CSV of forecast values with their recorded receipt times")
     parser.add_argument("--train-end", default="2026-05-31")
     parser.add_argument("--calibration-end", default="2026-07-31")
     parser.add_argument("--test-start", default="2026-11-01")

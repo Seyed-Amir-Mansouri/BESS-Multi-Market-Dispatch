@@ -8,7 +8,7 @@ from bess_optimizer.afrr_public import merit_order, whole_capacity_award
 from bess_optimizer.dispatch import Battery, make_solver
 from bess_optimizer.forecast import QUANTILES
 from bess_optimizer.reserve import reserve_plan
-from bess_optimizer.reserve_acceptance import Book, Offer, capacity_offers
+from bess_optimizer.reserve_acceptance import Book, Offer, book_quote_choices, capacity_offers
 
 
 class CapacityAcceptanceTest(unittest.TestCase):
@@ -38,8 +38,30 @@ class CapacityAcceptanceTest(unittest.TestCase):
         history[day] = panel
         history[day + timedelta(days=1)] = panel
         self.assertEqual(capacity_offers(history, timeline, prices, (4, 4)), (result, audit))
+        searched = capacity_offers(history, timeline, prices, (4, 4), search_book_prices=True)
+        self.assertEqual(searched[1], audit)
+        self.assertTrue(all(max(offer.expected_capacity_eur for offer in searched[0][key])
+                            >= max(offer.expected_capacity_eur for offer in result[key]) for key in result))
         del history[day - timedelta(days=3)]
         self.assertIsNone(capacity_offers(history, timeline, prices, (4, 4)))
+
+    def test_book_price_search_matches_every_cent(self):
+        volumes = (np.array([5., 2., 3., 20.]), np.array([1., 0., 16.]))
+        books = (Book(np.array([.02, .08, .08, .10]), np.r_[0., volumes[0].cumsum()], 8., .08),
+                 Book(np.array([.01, .03, .09]), np.r_[0., volumes[1].cumsum()], 10., .09))
+        anchors, sizes = (.06, .11), np.arange(1, 21)
+        choices = book_quote_choices(books, anchors)
+        found = np.mean([book.offers(anchor, choices, sizes)[1] for book, anchor in zip(books, anchors, strict=True)], axis=0)
+        exhaustive = []
+        for quote in np.arange(15) / 100:
+            receipts = []
+            for book, anchor, volume in zip(books, anchors, volumes, strict=True):
+                ladder = book.rescaled_prices(anchor)
+                cleared = [merit_order(ladder, volume, book.target_mw, quote=quote, offer_mw=mw) for mw in sizes]
+                award, price = np.asarray(cleared).T
+                receipts.append(whole_capacity_award(award) * price)
+            exhaustive.append(np.mean(receipts, axis=0))
+        np.testing.assert_allclose(found.max(axis=0), np.max(exhaustive, axis=0))
 
     def test_planner_respects_the_full_offered_amount_even_if_expected_fill_is_low(self):
         battery = Battery(import_mw=8, export_mw=8, usable_mwh=10, initial_soc_mwh=5,

@@ -1,6 +1,15 @@
 """Meter-based charges and scheduled import fees used in trading replay."""
 
+from math import isfinite
+
 import numpy as np
+
+
+def export_levy(prices, fraction):
+    """Tax only positive unit prices on qualifying sales in the revenue sensitivity."""
+    if not isfinite(fraction) or not 0 <= fraction < 1:
+        raise ValueError("The revenue tax fraction must be between zero and one")
+    return fraction * np.maximum(prices, 0.)
 
 
 def high_power_export(exported_mwh, hours, costs):

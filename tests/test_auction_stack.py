@@ -27,16 +27,21 @@ class MarketExecutionTest(unittest.TestCase):
         award = ReserveCommitment(np.array([4., 0., 0., 0., 0., 0.]), np.zeros(6), 1, 2.)
         fractions = np.zeros((6, 2))
         fractions[0, 0] = 1.
-        observer = ActivationObserver(award, fractions, np.zeros_like(fractions), True, corrective_trades=True)
         assumptions = AuctionAssumptions(opposing_volume_share=.5, fee_eur_mwh=.1)
-        filled, cash, ledger, known = bid_at_gate(Market.IDA3, stage, timeline, np.zeros(6), battery, TradingCosts(),
-                                                 assumptions, make_solver("highs"), 0., None, .25, recovery_start=5,
-                                                 reserve=award, activation_observer=observer)
-        self.assertAlmostEqual(filled.sum(), -.75)
-        self.assertAlmostEqual(cash.sum(), -.75 * 100.1)
-        self.assertEqual(ledger["ida3_status"], "Corrective bids submitted")
-        self.assertEqual(known, rows["ida_published_at"].iat[0])
-        self.assertTrue(observer.records[0]["corrective_restored_margin"])
+        for clearing, offset, expected_fill in ((100., 0., -.75), (110., 0., 0.), (110., 10., -.75)):
+            with self.subTest(clearing=clearing, offset=offset):
+                rows["ida_price"] = clearing
+                observer = ActivationObserver(award, fractions, np.zeros_like(fractions), True, corrective_trades=True,
+                                              corrective_price_offset_eur_mwh=offset)
+                filled, cash, ledger, known = bid_at_gate(Market.IDA3, stage, timeline, np.zeros(6), battery, TradingCosts(),
+                                                         assumptions, make_solver("highs"), 0., None, .25, recovery_start=5,
+                                                         reserve=award, activation_observer=observer)
+                self.assertAlmostEqual(filled.sum(), expected_fill)
+                self.assertAlmostEqual(cash.sum(), expected_fill * (clearing + .1))
+                self.assertEqual(ledger["ida3_limit_eur_mwh"][3], 105. + offset)
+                self.assertEqual(ledger["ida3_status"], "Corrective bids submitted")
+                self.assertEqual(known, rows["ida_published_at"].iat[0])
+                self.assertEqual(observer.records[0]["corrective_restored_margin"], bool(expected_fill))
 
     def test_unavailable_and_cancelled_auctions_have_no_score(self):
         rows = pd.DataFrame({"da_known": [False, True], "ida_status": ["cleared", "cancelled"],

@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 
 from .activation_risk import REPEAT_FIELDS
+from .continuous_forecast_study import digest
 from .day_ahead_horizon import CASH_LIMITED_CARRY, RESERVE_CARRY
 from .dispatch import DELIVERY_SOC_COLUMNS
 from .omie import atomic_write
@@ -68,17 +69,31 @@ def compare(reference, candidate, benchmark=None):
     return paired, result
 
 
-def verify_capacity_positions(paths, minutes):
+def verify_capacity_positions(paths, minutes, *, tighter_quantile=False):
     def schedule(root):
         data = pd.read_csv(root / "reserve_intervals.csv")
+        required = {"delivery_utc", "duration_minutes", "scheduled_mwh"}
+        if tighter_quantile:
+            required.update(REPEAT_FIELDS)
+        if required.difference(data.columns):
+            raise ValueError("Both offer ledgers must include the confirmed energy position and applicable call fractions")
         rows = data.loc[data["duration_minutes"].eq(minutes)].set_index("delivery_utc").sort_index()
         fields = ["scheduled_mwh", *DELIVERY_SOC_COLUMNS, *REPEAT_FIELDS]
         return rows[[field for field in fields if field in rows]]
 
     reference, candidate = (schedule(path) for path in paths)
-    if (not len(reference) or not reference.index.equals(candidate.index) or not reference.columns.equals(candidate.columns)
+    if not len(reference) or not reference.index.is_unique or not reference.index.equals(candidate.index):
+        raise ValueError("Both policies must use the same delivery intervals")
+    if tighter_quantile:
+        fields = list(REPEAT_FIELDS)
+        fractions = np.asarray([reference[fields].to_numpy(), candidate[fields].to_numpy()])
+        if (not np.isfinite(fractions).all() or np.any((fractions < 0) | (fractions > 1))
+                or np.any(fractions[1] < fractions[0] - 1e-9)):
+            raise ValueError("A higher repeat-call quantile must preserve or increase prior call fractions")
+        reference, candidate = (positions.drop(columns=fields) for positions in (reference, candidate))
+    if (not reference.columns.equals(candidate.columns)
             or not np.allclose(reference.to_numpy(), candidate.to_numpy(), rtol=0, atol=1e-6)):
-        raise ValueError("Both capacity forecast policies must use the same confirmed energy position, charge and call limits")
+        raise ValueError("Both policies must use the same confirmed energy position and charge, with other call limits held constant")
 
 
 def award_forecast(candidate, offers, minutes):
@@ -113,7 +128,9 @@ def activation_stress(reference, candidate):
                         usecols=["date", "profile_date", "export_first", "fully_delivered"]) for folder in (reference, candidate)]
     paired = rows[0].merge(rows[1], on=["date", "profile_date", "export_first"], suffixes=("_reference", "_candidate"),
                            validate="one_to_one")
-    return {"cases": len(paired), "reference_failures": int((~paired["fully_delivered_reference"]).sum()),
+    return {"cases": len(paired), "reference_only_cases": len(rows[0]) - len(paired),
+            "candidate_only_cases": len(rows[1]) - len(paired),
+            "reference_failures": int((~paired["fully_delivered_reference"]).sum()),
             "candidate_failures": int((~paired["fully_delivered_candidate"]).sum())}
 
 
@@ -124,16 +141,40 @@ def run(args):
     if not same_replay_conditions(reference, candidate):
         raise ValueError("Both reserve plans must use matching activation, offer limits and market data")
     endpoints = pd.read_csv(args.replay / "daily.csv")
-    offers = args.compare_capacity_forecast or args.compare_call_guard
+    guard_comparison = args.compare_call_guard or args.compare_efficiency or args.compare_repeat_quantile
+    offers = args.compare_capacity_forecast or guard_comparison or args.compare_capacity_quotes or args.compare_solve_budget
     if offers:
-        verify_capacity_positions(offers, candidate["activation_minutes"])
+        verify_capacity_positions(offers, candidate["activation_minutes"], tighter_quantile=bool(args.compare_repeat_quantile))
         controls = reference.get("repeat_call_guard", {})
         updated = candidate.get("repeat_call_guard", {})
-        if args.compare_call_guard:
-            if (not controls or controls.get("combine_full_call") or updated != {**controls, "combine_full_call": True}
+        if guard_comparison:
+            if args.compare_repeat_quantile:
+                changed_guard, value = "quantile", updated.get("quantile", 0.)
+                changed = 0 < controls.get("quantile", 0.) < value <= 1
+            else:
+                changed_guard = "mode_specific_efficiency" if args.compare_efficiency else "combine_full_call"
+                value, changed = True, not controls.get(changed_guard)
+            if (not controls or not changed or updated != {**controls, changed_guard: value}
                     or any(reference.get(key) != candidate.get(key)
                            for key in ("capacity_payment_model", "capacity_gate_forecast", "capacity_book_scenarios"))):
-                raise ValueError("The call guard experiment needs the same bidding model and a combined full-call candidate")
+                raise ValueError("A guard experiment needs matching bidding models and only the tested guard change")
+        elif args.compare_capacity_quotes:
+            original_books = reference.get("capacity_book_scenarios", {}).copy()
+            proposed_books = candidate.get("capacity_book_scenarios", {}).copy()
+            if (not original_books.pop("bid_quantiles", None) or not proposed_books.pop("quote_search", None)
+                    or controls != updated or original_books != proposed_books
+                    or any(reference.get(key) != candidate.get(key) for key in ("capacity_payment_model", "capacity_gate_forecast"))):
+                raise ValueError("Changing capacity quotes needs matching auction books, forecasts and activation protection")
+        elif args.compare_solve_budget:
+            screens = [json.loads((path / "reserve_screen.json").read_text(encoding="utf-8")) for path in offers]
+            budgets = [screen.get("solve_budget") for screen in screens]
+            budget_seconds = [info["seconds_per_solve"] if info else None for info in budgets]
+            settings = ("solver", "max_up_mw", "max_down_mw", "allow_mode_switch", "terminal_margin_mwh", "train_end", "calibration_end")
+            if (budget_seconds[1] is None or budget_seconds[0] == budget_seconds[1] or controls != updated
+                    or any(screens[0][key] != screens[1][key] for key in settings)
+                    or any(reference.get(key) != candidate.get(key)
+                           for key in ("capacity_payment_model", "capacity_gate_forecast", "capacity_book_scenarios"))):
+                raise ValueError("A solve budget comparison needs different budgets and matching bid rules and forecasts")
         elif ("capacity_gate_forecast" not in candidate or "capacity_book_scenarios" in reference
               or ("capacity_gate_forecast" in reference and "capacity_book_scenarios" not in candidate)
               or controls != updated):
@@ -142,10 +183,15 @@ def run(args):
         if args.common_hindsight:
             audit = json.loads((args.common_hindsight / "reserve_replay.json").read_text(encoding="utf-8"))
             joint = audit["joint_hindsight"]
+            benchmark_guard = updated if args.compare_efficiency else controls
             if (not joint.get("common_capacity_quote_forecasts") or not joint.get("repeat_call_protection")
-                    or controls != audit.get("repeat_call_guard")
+                    or benchmark_guard != audit.get("repeat_call_guard")
                     or not same_replay_conditions(audit, candidate)):
                 raise ValueError("Supply a common quote benchmark using matching replay and repeated-call rules")
+            if args.compare_capacity_quotes or args.compare_solve_budget:
+                expected = {digest(path / "reserve_intervals.csv") for path in offers}
+                if not expected.issubset(joint.get("common_capacity_offer_sha256", [])):
+                    raise ValueError("The shared benchmark needs quotes from both submitted offer ledgers")
             benchmark = pd.read_csv(args.common_hindsight / "joint_hindsight.csv")
     else:
         positions = endpoints.pivot(index="date", columns="strategy", values=["opening_soc_mwh", "target_soc_mwh"])
@@ -155,7 +201,7 @@ def run(args):
         benchmark = pd.read_csv(args.reference / "joint_hindsight.csv")
     paired, report = compare(before, after, benchmark)
     test_period = endpoints["date"].sort_values()
-    report.update(reserve_model=horizon["reserve_day_ahead_plan"], continuous=horizon["continuous"],
+    report.update(reserve_model=horizon["reserve_day_ahead_plan"], continuous="continuous_replay" in candidate,
                   first=test_period.iloc[0], last=test_period.iloc[-1])
     if offers:
         report.update(capacity_gate_forecast=candidate["capacity_gate_forecast"],
@@ -168,8 +214,20 @@ def run(args):
         report["reference_capacity_payment_model"] = reference.get("capacity_payment_model", "Day-ahead median price")
         if offers:
             report["award_forecast"] = award_forecast(args.candidate, offers[1], candidate["activation_minutes"])
-    if args.compare_call_guard:
-        report["combined_call_comparison"] = True
+    if guard_comparison:
+        if args.compare_repeat_quantile:
+            report["repeat_quantile_comparison"] = {"reference": controls["quantile"], "candidate": updated["quantile"]}
+        else:
+            report["mode_efficiency_comparison" if args.compare_efficiency else "combined_call_comparison"] = True
+    if args.compare_capacity_quotes:
+        report["capacity_quote_comparison"] = True
+    if args.compare_solve_budget:
+        daily = pd.read_csv(offers[1] / "reserve_daily.csv")
+        audit = daily.loc[daily["duration_minutes"].eq(candidate["activation_minutes"])]
+        report["solve_budget_comparison"] = {"reference_seconds": budget_seconds[0], "candidate_seconds": budget_seconds[1],
+                                            "outcomes": audit["solver_status"].value_counts().to_dict(),
+                                            "longest_planning_seconds": float(audit["planning_seconds"].max())}
+    if guard_comparison or args.compare_capacity_quotes or args.compare_solve_budget:
         report["activation_stress"] = activation_stress(args.reference, args.candidate)
     atomic_write(args.output / "reserve_planning_cases.csv", paired.to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "reserve_planning.json", json.dumps(report, indent=2, allow_nan=False).encode("utf-8"))
@@ -185,9 +243,18 @@ def main():
                              help="Compare the reserve gate forecast with the original on the same confirmed energy position")
     experiments.add_argument("--compare-call-guard", nargs=2, type=Path, metavar=("ORIGINAL_OFFERS", "GUARDED_OFFERS"),
                              help="Compare the combined call guard on the same confirmed energy position and bidding model")
+    experiments.add_argument("--compare-efficiency", nargs=2, type=Path, metavar=("ORIGINAL_OFFERS", "UPDATED_OFFERS"),
+                             help="Compare mode-specific efficiency with a common activation profile and bidding model")
+    experiments.add_argument("--compare-repeat-quantile", nargs=2, type=Path, metavar=("ORIGINAL_OFFERS", "UPDATED_OFFERS"),
+                             help="Compare a higher repeated-call quantile with all other inputs held constant")
+    experiments.add_argument("--compare-capacity-quotes", nargs=2, type=Path, metavar=("ORIGINAL_OFFERS", "UPDATED_OFFERS"),
+                             help="Compare a search of historical book prices with the fixed forecast quantiles")
+    experiments.add_argument("--compare-solve-budget", nargs=2, type=Path, metavar=("ORIGINAL_OFFERS", "TIMED_OFFERS"),
+                             help="Measure what profit and delivery the reserve bidding solver retains with a time budget")
     parser.add_argument("--common-hindsight", type=Path, help="Use a shared capacity quote benchmark for both strategies")
     args = parser.parse_args()
-    if args.common_hindsight and not (args.compare_capacity_forecast or args.compare_call_guard):
+    if args.common_hindsight and not (args.compare_capacity_forecast or args.compare_call_guard or args.compare_efficiency
+                                     or args.compare_repeat_quantile or args.compare_capacity_quotes or args.compare_solve_budget):
         parser.error("A shared quote benchmark needs a matched bidding or call guard comparison")
     run(args)
 

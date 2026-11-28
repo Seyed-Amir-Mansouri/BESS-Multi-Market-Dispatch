@@ -7,11 +7,17 @@ import pyomo.environ as pyo
 from .market import MADRID
 
 REPEAT_FIELDS = ("repeat_up_fraction", "repeat_down_fraction")
-REPEAT_HISTORY = {"lookback_days": 28, "delay_days": 3, "quantile": .9, "min_days_per_quarter": 7}
+REPEAT_CALL_QUANTILE = .9
+REPEAT_HISTORY = {"lookback_days": 28, "delay_days": 3, "min_days_per_quarter": 7}
 
 
-def repeat_guard_settings(combine_full_call):
-    return {**REPEAT_HISTORY, "combine_full_call": True} if combine_full_call else REPEAT_HISTORY
+def repeat_guard_settings(combine_full_call, mode_specific_efficiency=False, *, quantile=REPEAT_CALL_QUANTILE):
+    settings = {**REPEAT_HISTORY, "quantile": quantile}
+    if combine_full_call:
+        settings["combine_full_call"] = True
+    if mode_specific_efficiency:
+        settings["mode_specific_efficiency"] = True
+    return settings
 
 
 def read_activation_history(path):
@@ -32,8 +38,10 @@ def read_activation_history(path):
         date=local.tz_localize(None).normalize(), quarter=local.hour * 4 + local.minute // 15)
 
 
-def repeat_call_fractions(history, periods):
+def repeat_call_fractions(history, periods, *, quantile=REPEAT_CALL_QUANTILE):
     """Use only earlier dates, with a publication delay before the bid gate."""
+    if not 0 < quantile <= 1:
+        raise ValueError("Repeated-call quantile must be greater than zero and at most one")
     local = periods.tz_convert(MADRID)
     day = local[0].tz_localize(None).normalize()
     edge = day - pd.Timedelta(days=REPEAT_HISTORY["delay_days"])
@@ -41,7 +49,7 @@ def repeat_call_fractions(history, periods):
     earlier = history.loc[history["date"].between(start, edge)]
     daily = earlier.groupby(["quarter", "date"])[list(REPEAT_FIELDS)].max()
     by_quarter = daily.groupby(level="quarter")
-    estimated = by_quarter.quantile(REPEAT_HISTORY["quantile"]).where(
+    estimated = by_quarter.quantile(quantile).where(
         by_quarter.size().ge(REPEAT_HISTORY["min_days_per_quarter"]), axis=0)
     profile = estimated.reindex(local.hour * 4 + local.minute // 15).to_numpy()
     return profile if np.isfinite(profile).all() else None
@@ -54,13 +62,21 @@ def validate_fractions(fractions, count):
     return values
 
 
+def fixed_mode_charge_rates(position, battery):
+    """Convert an upward or downward energy change into stored energy in fixed power modes."""
+    charge, discharge = battery.charge_efficiency, 1 / battery.discharge_efficiency
+    return np.column_stack((np.where(position < -1e-8, charge, discharge),
+                            np.where(position > 0., discharge, charge)))
+
+
 def protect_repeated_calls(block, soc, up, down, fractions, battery, terminal_margin, recovery_start, *,
-                           combine_full_call=False, allow_mode_switch=False):
+                           combine_full_call=False, allow_mode_switch=False, full_call_shifts=None):
     """Keep charge available for cumulative same-direction calls across the day."""
     count = len(soc)
     fraction = validate_fractions(fractions, count)
-    slope = .25 / battery.discharge_efficiency
-    duty = fraction * slope
+    if full_call_shifts is None:
+        slope = .25 / battery.discharge_efficiency
+        full_call_shifts = ([slope * up[t] for t in range(count)], [slope * down[t] for t in range(count)])
     block.cumulative = pyo.Var(range(count), range(2), domain=pyo.NonNegativeReals)
     if combine_full_call:
         block.extra_call = pyo.Var(range(count), range(2), domain=pyo.NonNegativeReals)
@@ -68,12 +84,13 @@ def protect_repeated_calls(block, soc, up, down, fractions, battery, terminal_ma
     target = battery.target_soc_mwh
     for t in range(count):
         loss, gain = block.cumulative[t, 0], block.cumulative[t, 1]
-        for side, amount in enumerate((up[t], down[t])):
+        for side, shifts in enumerate(full_call_shifts):
+            full_shift = shifts[t]
             previous = block.cumulative[t - 1, side] if t else 0.
-            block.repeat_limits.add(block.cumulative[t, side] == previous + duty[t, side] * amount)
+            block.repeat_limits.add(block.cumulative[t, side] == previous + fraction[t, side] * full_shift)
             if combine_full_call:
                 extra = block.extra_call[t, side]
-                block.repeat_limits.add(extra >= (1 - fraction[t, side]) * slope * amount)
+                block.repeat_limits.add(extra >= (1 - fraction[t, side]) * full_shift)
                 if t:
                     block.repeat_limits.add(extra >= block.extra_call[t - 1, side])
         physical_loss = loss + block.extra_call[t, 0] if combine_full_call else loss

@@ -4,6 +4,8 @@ import argparse
 import hashlib
 import json
 import re
+from dataclasses import dataclass
+from math import isfinite
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -20,6 +22,20 @@ CONTINUOUS = "Day-ahead + IDA1 + IDA2 + IDA3 + continuous recovery"
 CONTRACT = re.compile(r"(\d{8} \d{2}:\d{2})-(\d{8} \d{2}:\d{2})")
 TRADE_NUMBER = re.compile(r"[+-]?(?:\d+|\d{1,3}(?:\.\d{3})+)(?:,\d+)?")
 SPAIN = "10YES-REE------0"
+
+
+@dataclass(frozen=True)
+class ContinuousAssumptions:
+    fee_eur_mwh: float = 0.1
+    opposing_volume_share: float = 0.01
+    quote_buffer_eur_mwh: float = 3.0
+    slippage_eur_mwh: float = 2.0
+
+    def __post_init__(self):
+        if (not 0 < self.opposing_volume_share <= 1
+                or not all(isfinite(value) and value >= 0 for value in
+                           (self.fee_eur_mwh, self.quote_buffer_eur_mwh, self.slippage_eur_mwh))):
+            raise ValueError("Continuous assumptions require a positive volume share and finite nonnegative fees and prices")
 
 
 def recovery_windows(timeline, *, near_gate=False):

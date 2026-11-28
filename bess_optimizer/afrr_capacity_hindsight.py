@@ -32,6 +32,7 @@ class JointReserve:
     terminal_margin_mwh: float = 2.0
     repeat_fractions: np.ndarray | None = None
     combine_full_call: bool = False
+    mode_specific_efficiency: bool = False
 
 
 def capacity_segments(points):
@@ -163,6 +164,30 @@ def guard_capacity(block, capacity, positions, periods, max_buy, max_sell, *, av
             floor, ceiling = -max_buy * (1 - selling), max_sell * (1 - buying)
         block.capacity_limits.add(net - down >= floor)
         block.capacity_limits.add(net + up <= ceiling)
+
+
+def fixed_mode_call_shifts(block, capacity, reserve, battery, count, availability):
+    """Linearize charge and discharge efficiencies for variable nominal schedules."""
+    if reserve.allow_mode_switch:
+        raise ValueError("Mode-specific repeated-call efficiency needs fixed power modes")
+    indices = tuple(reserve.menus)
+    limits = {key: max(span.last_mw for span in reserve.menus[key]) for key in indices}
+    block.mode_mw = pyo.Var(indices, bounds=lambda _, t, side: (0., limits[t, side]))
+    block.mode_shift = pyo.ConstraintList()
+    charge, discharge = battery.charge_efficiency, 1 / battery.discharge_efficiency
+    shifts = ([0.] * count, [0.] * count)
+    for t, side in indices:
+        amount = getattr(capacity[t, side], availability)
+        mode = block.import_mode[t] if side == 0 else block.export_mode[t]
+        selected = block.mode_mw[t, side]
+        block.mode_shift.add(selected <= limits[t, side] * mode)
+        block.mode_shift.add(selected <= amount)
+        block.mode_shift.add(selected >= amount - limits[t, side] * (1 - mode))
+        if side == 0:
+            shifts[side][t] = .25 * (discharge * amount - (discharge - charge) * selected)
+        else:
+            shifts[side][t] = .25 * (charge * amount + (discharge - charge) * selected)
+    return shifts
 
 
 def guard_single_call(block, capacity, imports, exports, inventory, battery, recovery_start, *, availability,

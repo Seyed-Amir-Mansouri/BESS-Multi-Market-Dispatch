@@ -7,7 +7,7 @@ import numpy as np
 import pyomo.environ as pyo
 from pyomo.common.errors import ApplicationError
 
-from .settlement import high_power_export
+from .settlement import export_levy, high_power_export
 
 
 @dataclass(frozen=True)
@@ -59,8 +59,15 @@ class TradingCosts:
     export_tax_eur_mwh: float = 0.0
     high_power_wear_mw: float | None = None
     high_power_wear_eur_mwh: float = 0.0
+    revenue_tax_fraction: float = 0.0
+    revenue_tax_markets: tuple[str, ...] = ("DA", "IDA1", "IDA2", "IDA3", "Continuous")
 
     def __post_init__(self):
+        export_levy(0., self.revenue_tax_fraction)
+        markets = tuple(self.revenue_tax_markets)
+        if len(set(markets)) != len(markets) or any(m not in ("DA", "IDA1", "IDA2", "IDA3", "Continuous") for m in markets):
+            raise ValueError("Revenue tax markets must be unique five-market identifiers")
+        object.__setattr__(self, "revenue_tax_markets", markets)
         if not all(isfinite(value) and value >= 0 for value in (
             self.import_eur_mwh, self.export_eur_mwh, self.wear_eur_mwh_discharged,
             self.import_tax_eur_mwh, self.export_tax_eur_mwh, self.high_power_wear_eur_mwh,
@@ -83,6 +90,12 @@ class TradingCosts:
         surcharge = self.high_power_wear_eur_mwh if self.high_power_wear_mw is not None and export_mw > self.high_power_wear_mw else 0.
         return self.marginal_export_eur_mwh + surcharge
 
+    def sale_tax(self, prices, market):
+        return export_levy(prices, self.tax_fraction_for(market))
+
+    def tax_fraction_for(self, market):
+        return self.revenue_tax_fraction if market in self.revenue_tax_markets else 0.
+
 
 @dataclass(frozen=True)
 class Dispatch:
@@ -93,7 +106,7 @@ class Dispatch:
 
     def settle(self, price_eur_mwh: np.ndarray, costs: TradingCosts, *, hours=None) -> np.ndarray:
         return (
-            self.exported_mwh * (price_eur_mwh - costs.marginal_export_eur_mwh)
+            self.exported_mwh * (price_eur_mwh - costs.marginal_export_eur_mwh - costs.sale_tax(price_eur_mwh, "DA"))
             - self.imported_mwh * (price_eur_mwh + costs.marginal_import_eur_mwh)
             - costs.high_power_wear_eur_mwh * high_power_export(self.exported_mwh, hours, costs)
         )
@@ -123,7 +136,7 @@ def make_solver(preferred: str = "auto"):
 
 
 def gurobi_supports_replay(solver):
-    """Check automatic selection against the bundled license's model-size limit."""
+    """Check that Gurobi can obtain a license and solve beyond the bundled size limit."""
     import gurobipy as gp
 
     probe = pyo.ConcreteModel()
@@ -132,7 +145,7 @@ def gurobi_supports_replay(solver):
     try:
         result = solver.solve(probe, load_solutions=False)
     except gp.GurobiError as error:
-        if error.errno == gp.GRB.Error.SIZE_LIMIT_EXCEEDED:
+        if error.errno in (gp.GRB.Error.NO_LICENSE, gp.GRB.Error.SIZE_LIMIT_EXCEEDED):
             return False
         raise
     return result.solver.termination_condition == pyo.TerminationCondition.optimal
@@ -197,8 +210,13 @@ def load_solution(model, solver):
 
 def trade_profit(block, path, costs):
     buy_cost, sell_cost = costs.marginal_import_eur_mwh, costs.marginal_export_eur_mwh
-    return sum((price - sell_cost) * block.discharge[t] - (price + buy_cost) * block.charge[t] - power_wear_at(block, t)
-               for t, price in enumerate(path))
+    prices = np.asarray(path)
+    sale_prices = prices - costs.sale_tax(prices, "DA")
+    if prices.ndim == 2:
+        # The tax applies to positive sale revenue in each scenario.
+        prices, sale_prices = prices.mean(axis=0), sale_prices.mean(axis=0)
+    return sum((sale_prices[t] - sell_cost) * block.discharge[t] - (price + buy_cost) * block.charge[t] - power_wear_at(block, t)
+               for t, price in enumerate(prices))
 
 
 def relax_unprofitable_cycles(block, minimum_prices, battery, costs):
@@ -230,6 +248,39 @@ def add_cash_limit(model, block, cash_limit, probability, costs):
     return prices
 
 
+def add_day_ahead_fill_guard(model, hours, battery, minimum_day_ahead_fill, day_ahead_recovery_periods, *, start, target):
+    """Constrain the extreme charge paths when every interval can partially fill."""
+    if not 0 <= minimum_day_ahead_fill <= 1:
+        raise ValueError("Minimum day-ahead fill must be between zero and one")
+    if day_ahead_recovery_periods is not None and day_ahead_recovery_periods not in range(1, len(hours) + 1):
+        raise ValueError("The recovery window must contain between one and all delivery periods")
+    if minimum_day_ahead_fill < 1:
+        model.low_fill_soc = pyo.Var(model.period, bounds=(0, battery.usable_mwh))
+        model.high_fill_soc = pyo.Var(model.period, bounds=(0, battery.usable_mwh))
+
+        def low_fill_inventory(m, t):
+            previous = start if t == 0 else m.low_fill_soc[t - 1]
+            return (m.low_fill_soc[t] == previous + minimum_day_ahead_fill * battery.charge_efficiency * m.charge[t]
+                    - m.discharge[t] / battery.discharge_efficiency)
+
+        def high_fill_inventory(m, t):
+            previous = start if t == 0 else m.high_fill_soc[t - 1]
+            return (m.high_fill_soc[t] == previous + battery.charge_efficiency * m.charge[t]
+                    - minimum_day_ahead_fill * m.discharge[t] / battery.discharge_efficiency)
+
+        model.low_fill_inventory = pyo.Constraint(model.period, rule=low_fill_inventory)
+        model.high_fill_inventory = pyo.Constraint(model.period, rule=high_fill_inventory)
+        if day_ahead_recovery_periods is not None and day_ahead_recovery_periods < len(hours):
+            cutoff = len(hours) - int(day_ahead_recovery_periods)
+            remaining_hours = hours[cutoff:].sum()
+            model.recover_from_low_fill = pyo.Constraint(
+                expr=model.low_fill_soc[cutoff - 1] >= target - remaining_hours * battery.import_mw * battery.charge_efficiency,
+            )
+            model.recover_from_high_fill = pyo.Constraint(
+                expr=model.high_fill_soc[cutoff - 1] <= target + remaining_hours * battery.export_mw / battery.discharge_efficiency,
+            )
+
+
 def solve_dispatch(
     scenarios: np.ndarray,
     hours: np.ndarray,
@@ -244,6 +295,8 @@ def solve_dispatch(
     terminal_soc_mwh: float | None = None,
     interim_soc_bounds: tuple[int, float, float] | None = None,
     cash_limit: PrefixCashLimit | None = None,
+    minimum_day_ahead_fill: float = 1.,
+    day_ahead_recovery_periods: int | None = None,
 ) -> Dispatch:
     prices = np.atleast_2d(np.asarray(scenarios, dtype=float))
     hours = np.asarray(hours, dtype=float)
@@ -252,6 +305,9 @@ def solve_dispatch(
             or not 0 <= risk_weight <= 1 or not 0 < tail_probability < 1):
         raise ValueError("Invalid scenario prices, interval durations, or risk settings")
     model = battery_model(hours, battery, costs=costs)
+    target = battery.target_soc_mwh if terminal_soc_mwh is None else terminal_soc_mwh
+    add_day_ahead_fill_guard(model, hours, battery, minimum_day_ahead_fill, day_ahead_recovery_periods,
+                            start=battery.initial_soc_mwh, target=target)
     if terminal_soc_mwh is not None:
         if not 0 <= terminal_soc_mwh <= battery.usable_mwh:
             raise ValueError("Terminal charge must be within usable capacity")
@@ -277,7 +333,7 @@ def solve_dispatch(
             minimum[:prefix] = np.minimum(minimum[:prefix], cash_prices.min(axis=0))
         relax_unprofitable_cycles(model, minimum, battery, costs)
 
-    mean_profit = trade_profit(model, prices.mean(axis=0), costs)
+    mean_profit = trade_profit(model, prices, costs)
     objective = mean_profit
     if risk_weight:
         reference_profit = np.zeros(len(prices))

@@ -5,7 +5,7 @@ from dataclasses import dataclass
 import numpy as np
 import pyomo.environ as pyo
 
-from .activation_risk import validate_fractions
+from .activation_risk import fixed_mode_charge_rates, validate_fractions
 
 
 def charge_change(net_mwh, battery):
@@ -21,10 +21,13 @@ class ReserveCommitment:
     allow_mode_switch: bool = False
     repeat_fractions: np.ndarray | None = None
     combine_full_call: bool = False
+    mode_specific_efficiency: bool = False
 
     def __post_init__(self):
         if self.combine_full_call and self.repeat_fractions is None:
             raise ValueError("Combining a full call with repeated activations needs historical activation fractions")
+        if self.mode_specific_efficiency and (self.repeat_fractions is None or self.allow_mode_switch):
+            raise ValueError("Mode-specific repeated-call efficiency needs fixed power modes and activation history")
 
     @property
     def recovery_start(self):
@@ -58,7 +61,7 @@ class ReserveCommitment:
         gain = worst_burst(charge_change(baseline - down, battery) - base_change)
         if self.repeat_fractions is not None:
             duty = validate_fractions(self.repeat_fractions, len(baseline))
-            repeated = np.cumsum(np.column_stack((up, down)) * duty / battery.discharge_efficiency, axis=0)
+            repeated = np.cumsum(self.full_call_shifts(baseline, hours, battery) * duty, axis=0)
             loss, gain = np.maximum(loss, repeated[:, 0]), np.maximum(gain, repeated[:, 1])
         return lower, upper, loss, gain
 
@@ -70,7 +73,7 @@ class ReserveCommitment:
         """Distinguish the planning buffer from physical delivery and recovery limits."""
         lower, upper, loss, gain = self.protection(baseline, hours, battery)
         soc = battery.initial_soc_mwh + np.cumsum(charge_change(baseline, battery))
-        combined = self.combined_margins(hours, battery, loss, gain)
+        combined = self.combined_margins(baseline, hours, battery, loss, gain)
         physical_lo, physical_hi = self.inventory_limits(hours, battery, loss, gain, recovery_start, None,
                                                          planning_buffer=False, combined=combined)
         minimum, maximum = self.inventory_limits(hours, battery, loss, gain, recovery_start, terminal_tolerance, combined=combined)
@@ -81,11 +84,15 @@ class ReserveCommitment:
         buffer = delivery and bool(np.all(soc >= minimum - eps) and np.all(soc <= maximum + eps))
         return buffer, delivery
 
-    def combined_margins(self, hours, battery, loss, gain):
+    def full_call_shifts(self, baseline, hours, battery):
+        rates = fixed_mode_charge_rates(baseline, battery) if self.mode_specific_efficiency else 1 / battery.discharge_efficiency
+        return np.column_stack((self.up_mw, self.down_mw)) * np.asarray(hours)[:, None] * rates
+
+    def combined_margins(self, baseline, hours, battery, loss, gain):
         if not self.combine_full_call:
             return loss, gain
         duty = validate_fractions(self.repeat_fractions, len(hours))
-        possible = np.column_stack((self.up_mw, self.down_mw)) * (hours / battery.discharge_efficiency)[:, None]
+        possible = self.full_call_shifts(baseline, hours, battery)
         repeated = np.cumsum(possible * duty, axis=0)
         extra = np.maximum.accumulate(possible * (1 - duty), axis=0)
         return np.maximum(np.column_stack((loss, gain)), repeated + extra).T
@@ -113,7 +120,7 @@ class ReserveCommitment:
         lower, upper, loss, gain = self.protection(baseline, hours, battery)
         minimum, maximum = self.inventory_limits(hours, battery, loss, gain, recovery_start, terminal_tolerance,
                                                  planning_buffer=planning_buffer,
-                                                 combined=self.combined_margins(hours, battery, loss, gain))
+                                                 combined=self.combined_margins(baseline, hours, battery, loss, gain))
         return lower, upper, minimum, maximum
 
     def opening_covers_calls(self, battery, combined):
@@ -129,7 +136,7 @@ class ReserveCommitment:
             raise ValueError("The known energy position already conflicts with the awarded reserve")
         if self.combine_full_call and self.allow_mode_switch:
             _, _, loss, gain = self.protection(baseline, hours, battery)
-            if not self.opening_covers_calls(battery, self.combined_margins(hours, battery, loss, gain)):
+            if not self.opening_covers_calls(battery, self.combined_margins(baseline, hours, battery, loss, gain)):
                 raise ValueError("Opening charge cannot support the combined call")
         # Combining the baseline activation shift with the order model's adverse
         # fill slopes is conservative even when activation crosses zero export.

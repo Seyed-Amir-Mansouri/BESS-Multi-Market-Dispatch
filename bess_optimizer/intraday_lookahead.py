@@ -113,7 +113,8 @@ def tree_orders(market, timeline, schedule, offered, limits, *, day, horizons, b
     if any(inputs is None for _, _, inputs in horizon):
         return offered, limits
     auctions = []
-    for rows, quantiles, (volume, _, sampled) in horizon:
+    first = AUCTIONS.index(market)
+    for venue, (rows, quantiles, (volume, _, sampled)) in zip(AUCTIONS[first:first + len(horizon)], horizon, strict=True):
         positions = timeline.get_indexer(rows.index)
         if (positions < 0).any():
             raise ValueError("The projected auction must use the original delivery timeline")
@@ -124,7 +125,7 @@ def tree_orders(market, timeline, schedule, offered, limits, *, day, horizons, b
         caps[positions] = np.floor(volume * assumptions.opposing_volume_share * 10 + 1e-7) / 40
         buy = np.minimum(caps[:, 0], battery.import_mw / 4)
         sell = np.minimum(caps[:, 1], battery.export_mw / 4)
-        auctions.append(AuctionPaths(prices, median, buy, sell))
+        auctions.append(AuctionPaths(prices, median, buy, sell, venue))
     da_prices = horizon[0][0]["da_price"].to_numpy()
     late_price = float(np.abs(da_prices[-4:]).mean())
     buying, selling = horizon[-1][2][1]

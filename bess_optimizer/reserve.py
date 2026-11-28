@@ -3,12 +3,16 @@
 import argparse
 import json
 from pathlib import Path
+from time import monotonic
 
 import numpy as np
 import pandas as pd
 import pyomo.environ as pyo
 
-from .activation_risk import REPEAT_FIELDS, protect_repeated_calls, read_activation_history, repeat_call_fractions, repeat_guard_settings
+from .activation_risk import (
+    REPEAT_CALL_QUANTILE, REPEAT_FIELDS, fixed_mode_charge_rates, protect_repeated_calls, read_activation_history, repeat_call_fractions,
+    repeat_guard_settings,
+)
 from .afrr_public import QUOTE_FIELDS
 from .auction_history import confirmed_issues, gate_times, report_times
 from .auction_stack import STACK_LABELS
@@ -60,13 +64,35 @@ def bid_menu_cash(model, limits, menu):
     return payment
 
 
+def solve_reserve_model(model, solver, solve_seconds):
+    if solve_seconds is None:
+        load_solution(model, solver)
+        return "optimal"
+    name, backend = solver
+    limit = "TimeLimit" if name == "gurobi" else "time_limit"
+    result = backend.solve(model, load_solutions=False, options={limit: solve_seconds})
+    condition = result.solver.termination_condition
+    if condition not in (pyo.TerminationCondition.optimal, pyo.TerminationCondition.maxTimeLimit):
+        raise RuntimeError(f"{name} returned {condition} while sizing reserve")
+    if condition == pyo.TerminationCondition.maxTimeLimit and not len(result.solution):
+        return "time limit without a bid"
+    model.solutions.load_from(result)
+    return "optimal" if condition == pyo.TerminationCondition.optimal else "time limit with a bid"
+
+
 def reserve_plan(schedule, price, battery, periods, terminal_margin, solver, *, allow_mode_switch=False, qualified_mw=None,
-                 recovery_periods=0, repeat_fractions=None, offer_menu=None, combine_full_call=False):
+                 recovery_periods=0, repeat_fractions=None, offer_menu=None, combine_full_call=False,
+                 mode_specific_efficiency=False, solve_seconds=None, solve_audit=None):
     """Maximize forecast-weighted MW subject to activation and recovery limits."""
     schedule = np.asarray(schedule, dtype=float)
     price = np.asarray(price, dtype=float)
     if combine_full_call and repeat_fractions is None:
         raise ValueError("A combined full and repeated call needs activation history")
+    if mode_specific_efficiency and (repeat_fractions is None or allow_mode_switch):
+        raise ValueError("Mode-specific repeated-call efficiency needs fixed power modes and activation history")
+    if solve_seconds is not None and not 0 < solve_seconds < np.inf:
+        raise ValueError("The reserve solve budget must be finite and positive")
+    start = monotonic()
     if (schedule.ndim != 1 or not len(schedule) or price.shape != (len(schedule), 2)
             or not np.isfinite(schedule).all() or not np.isfinite(price).all()
             or not 1 <= periods <= len(schedule) or not 0 <= recovery_periods < len(schedule)
@@ -155,20 +181,52 @@ def reserve_plan(schedule, price, battery, periods, terminal_margin, solver, *, 
             model.margins.add(sum(model.gain[t] for t in range(first, end + 1)) <= gain_limit)
     recovery_start = len(schedule) - recovery_periods if recovery_periods else 0
     if repeat_fractions is not None:
+        shifts = None
+        if mode_specific_efficiency:
+            rates = fixed_mode_charge_rates(schedule, battery) * QUARTER_HOURS
+            shifts = ([rates[t, 0] * model.up[t] for t in model.period],
+                      [rates[t, 1] * model.down[t] for t in model.period])
         protect_repeated_calls(model, soc, model.up, model.down, repeat_fractions, battery, terminal_margin, recovery_start,
-                               combine_full_call=combine_full_call, allow_mode_switch=allow_mode_switch)
+                               combine_full_call=combine_full_call, allow_mode_switch=allow_mode_switch, full_call_shifts=shifts)
     payment = (sum(price[t, 0] * model.up[t] + price[t, 1] * model.down[t] for t in model.period)
                if offer_menu is None else bid_menu_cash(model, np.column_stack((up_cap, down_cap)), offer_menu))
     model.objective = pyo.Objective(expr=payment, sense=pyo.maximize)
-    load_solution(model, solver)
-    up, down = (np.rint([pyo.value(var[t]) for t in model.period]).astype(int) for var in (model.up, model.down))
-    margins = stress_margins(schedule, up, down, battery, periods, terminal_margin)
-    if min(margins) < -1e-6:
-        raise RuntimeError("Independent activation replay failed the reserve schedule's charge limits")
-    if repeat_fractions is not None:
-        commitment = ReserveCommitment(up, down, periods, terminal_margin, allow_mode_switch, repeat_fractions, combine_full_call)
-        if not commitment.baseline_is_feasible(schedule, np.full(len(schedule), QUARTER_HOURS), battery, recovery_start, None):
-            raise RuntimeError("Independent charge check failed the repeated-call limits")
+    status = solve_reserve_model(model, solver, solve_seconds)
+
+    def check(bids):
+        if not np.isfinite(bids).all() or not np.allclose(bids, np.rint(bids), rtol=0, atol=1e-5):
+            raise ValueError("Reserve offers must be finite whole MW")
+        rounded = np.rint(bids)
+        if np.any(rounded < 0) or np.any(rounded > np.stack((up_cap, down_cap))):
+            raise ValueError("Reserve offers exceed the available power or use a recovery quarter")
+        if offer_menu is not None and any(not any(bid.mw == rounded[side, t] for bid in offer_menu[t, side])
+                                          for side, t in np.argwhere(rounded > 0)):
+            raise ValueError("Reserve offers must match a priced quantity in the bid menu")
+        up, down = rounded.astype(int)
+        margins = stress_margins(schedule, up, down, battery, periods, terminal_margin)
+        if min(margins) < -1e-6:
+            raise ValueError("Independent activation replay failed the reserve schedule's charge limits")
+        commitment = ReserveCommitment(up, down, periods, terminal_margin, allow_mode_switch, repeat_fractions,
+                                       combine_full_call, mode_specific_efficiency)
+        if (repeat_fractions is not None or solve_seconds is not None) and not commitment.baseline_is_feasible(
+                schedule, np.full(len(schedule), QUARTER_HOURS), battery, recovery_start, None):
+            raise ValueError("Independent charge check failed the reserve and recovery limits")
+        return up, down, margins
+
+    empty = np.zeros((2, len(schedule)), dtype=int)
+    bid_values = (empty if status == "time limit without a bid" else np.array(
+        [[pyo.value(var[t], exception=False) for t in model.period] for var in (model.up, model.down)], dtype=float))
+    try:
+        up, down, margins = check(bid_values)
+    except ValueError as error:
+        if status != "time limit with a bid":
+            raise RuntimeError(str(error)) from error
+        status = "time limit with a bid that failed verification"
+        if solve_audit is not None:
+            solve_audit["rejected_bid_reason"] = str(error)
+        up, down, margins = check(empty)
+    if solve_audit is not None:
+        solve_audit.update(solver_status=status, planning_seconds=monotonic() - start)
     return up, down, margins
 
 
@@ -238,24 +296,28 @@ def run(args):
             evidence = evidence.assign(**dict(zip(QUOTE_FIELDS, quotes.T, strict=True)))
         duty = None
         if history is not None:
-            duty = repeat_call_fractions(history, pd.DatetimeIndex(rows["delivery_utc"]))
+            duty = repeat_call_fractions(history, pd.DatetimeIndex(rows["delivery_utc"]), quantile=args.repeat_call_quantile)
             if duty is None:
                 skipped.append({"date": day.date().isoformat(), "reason": "Insufficient prior activation history"})
                 continue
             evidence = evidence.assign(**dict(zip(REPEAT_FIELDS, duty.T, strict=True)))
         if books is not None:
-            inputs = capacity_offers(books, pd.DatetimeIndex(rows["delivery_utc"]), quantiles, qualified)
+            inputs = capacity_offers(books, pd.DatetimeIndex(rows["delivery_utc"]), quantiles, qualified,
+                                     search_book_prices=args.search_book_prices)
             if inputs is None:
                 skipped.append({"date": day.date().isoformat(), "reason": "Insufficient earlier auction books"})
                 continue
             menu, used = inputs
             book_audit.append({"date": day.date().isoformat(), **used})
         for minutes in args.minutes:
+            audit = {} if args.solve_seconds is not None else None
             up, down, (physical, terminal) = reserve_plan(schedule, price, battery, minutes // 15,
                                                           args.terminal_margin, solver, allow_mode_switch=args.allow_mode_switch,
                                                           qualified_mw=qualified, recovery_periods=args.recovery_quarters,
                                                           repeat_fractions=duty, offer_menu=menu,
-                                                          combine_full_call=args.combined_call_guard)
+                                                          combine_full_call=args.combined_call_guard,
+                                                          mode_specific_efficiency=args.mode_specific_efficiency,
+                                                          solve_seconds=args.solve_seconds, solve_audit=audit)
             bids = evidence.assign(duration_minutes=minutes, reserve_up_mw=up, reserve_down_mw=down)
             if menu is not None:
                 selected_quotes = quotes.copy()
@@ -272,7 +334,7 @@ def run(args):
             entries.append(bids)
             capacity.append({"date": day.date().isoformat(), "duration_minutes": minutes, "min_soc_margin_mwh": physical,
                              "min_terminal_margin_mwh": terminal, "decision_cutoff_utc": pd.Timestamp(cutoff).tz_convert("UTC"),
-                             "last_position_issue_utc": last_issue})
+                             "last_position_issue_utc": last_issue, **(audit or {})})
         check = ", ".join(str(minutes) for minutes in args.minutes)
         print(f"Checked {check} minute reserve on {day:%Y-%m-%d}", flush=True)
     if not entries:
@@ -288,15 +350,21 @@ def run(args):
               "max_up_mw": qualified[0], "max_down_mw": qualified[1],
               "recovery_quarters": args.recovery_quarters,
               "train_end": forecast["train_end"], "calibration_end": forecast["calibration_end"]}
+    if args.solve_seconds is not None:
+        report["solve_budget"] = {"seconds_per_solve": args.solve_seconds,
+                                  "outcomes": pd.DataFrame(capacity)["solver_status"].value_counts().to_dict()}
     if history is not None:
-        report["repeat_call_guard"] = repeat_guard_settings(args.combined_call_guard)
+        report["repeat_call_guard"] = repeat_guard_settings(args.combined_call_guard, args.mode_specific_efficiency,
+                                                          quantile=args.repeat_call_quantile)
     if at_capacity_gate:
         report["capacity_gate_forecast"] = forecast["capacity_gate_features"]
         report["capacity_payment_model"] = "Expected marginal-price receipts above the median quote"
     if books is not None:
         report["capacity_payment_model"] = "Expected marginal payment from earlier auction book scenarios"
+        quotes = {"quote_search": "Rescaled cent prices and the cent immediately below"} if args.search_book_prices else {
+            "bid_quantiles": BID_QUANTILES}
         report["capacity_book_scenarios"] = {"lookback_days": CURVE_LOOKBACK_DAYS, "minimum_lag_days": CURVE_DELAY_DAYS,
-                                              "bid_quantiles": BID_QUANTILES, "history_used": book_audit}
+                                              **quotes, "history_used": book_audit}
     for name, result in (("reserve_intervals.csv", data), ("reserve_daily.csv", pd.DataFrame(capacity))):
         atomic_write(args.output / name, result.to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "reserve_screen.json", json.dumps(report, indent=2).encode("utf-8"))
@@ -316,14 +384,27 @@ def main():
     parser.add_argument("--max-down-mw", type=float, help="Site's qualified downward capacity")
     parser.add_argument("--recovery-quarters", type=int, default=0, help="Leave these final periods free of reserve awards")
     parser.add_argument("--activation-history", type=Path, help="Guard against repeated calls using prior public system activations")
+    parser.add_argument("--repeat-call-quantile", type=float, default=REPEAT_CALL_QUANTILE,
+                        help="Quantile of earlier activation fractions for each quarter and direction")
     parser.add_argument("--combined-call-guard", action="store_true", help="Protect against one full call alongside repeated activations")
+    parser.add_argument("--mode-specific-efficiency", action="store_true", help="Use confirmed charge or discharge efficiency for reserve movements")
     parser.add_argument("--curve-history", type=Path, nargs="+", help="Use earlier public auction books to choose price and MW")
+    parser.add_argument("--search-book-prices", action="store_true", help="Price each offer at the best cent implied by the earlier books")
     parser.add_argument("--curve-indicators", type=Path, default=Path("data/balancing.csv"))
     parser.add_argument("--solver", default="auto", choices=("auto", "highs", "gurobi"))
+    parser.add_argument("--solve-seconds", type=float, help="Solver budget per day and reserve duration")
     args = parser.parse_args()
     args.minutes = sorted(set(args.minutes))
+    if args.solve_seconds is not None and not 0 < args.solve_seconds < np.inf:
+        parser.error("Use a finite positive reserve solve budget")
+    if args.search_book_prices and not args.curve_history:
+        parser.error("Searching reserve prices needs --curve-history")
+    if not 0 < args.repeat_call_quantile <= 1 or (args.repeat_call_quantile != REPEAT_CALL_QUANTILE and args.activation_history is None):
+        parser.error("Changing the repeated-call quantile requires activation history and a quantile between zero and one")
     if args.combined_call_guard and args.activation_history is None:
         parser.error("Combined call protection needs --activation-history")
+    if args.mode_specific_efficiency and (args.activation_history is None or args.allow_mode_switch):
+        parser.error("Mode-specific efficiency requires --activation-history and fixed power modes")
     limits = [args.terminal_margin, *(mw for mw in (args.max_up_mw, args.max_down_mw) if mw is not None)]
     if not np.isfinite(limits).all() or min(limits) < 0:
         parser.error("Terminal margin and reserve limits must be finite and nonnegative")

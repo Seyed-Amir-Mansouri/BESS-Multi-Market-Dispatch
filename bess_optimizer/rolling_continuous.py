@@ -4,7 +4,7 @@ import argparse
 import hashlib
 import json
 from collections import Counter
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import date
 from pathlib import Path
 from zipfile import ZipFile
@@ -14,11 +14,12 @@ import pandas as pd
 
 from .auction_history import confirmed_issues
 from .auction_stack import AUCTIONS, STACK_LABELS, bid_at_gate, fit_auction, recorded_ida1, settle
-from .continuous import SPAIN, TRADE_NUMBER, execute_order
+from .continuous import SPAIN, TRADE_NUMBER, ContinuousAssumptions, execute_order
 from .dispatch import Battery, TradingCosts, battery_for_delivery, make_solver
 from .forecast import QUANTILES
 from .ida1 import AuctionAssumptions, BASELINE, estimate_bid_economics, make_bids, scheduled_dispatch
 from .market import MADRID, Market, afrr_capacity_times, continuous_gate
+from .market_inputs import MARKET_INPUT_DEFAULTS, market_input_paths, read_market_inputs
 from .omie import atomic_write
 from .reserve_activation import activation_ledger
 
@@ -32,7 +33,7 @@ LOOKBACK = pd.Timedelta(hours=1)
 LOOKAHEAD = pd.Timedelta(hours=4)
 LATENCY = pd.Timedelta(seconds=1)
 ORDER_COLUMNS = ["strategy", "delivery_utc", "decision_utc", "expiry_utc", "last_observation_utc", "forecast_eur_mwh",
-                 "bid_mw", "limit_eur_mwh", "filled_mwh", "trade_eur", "fee_eur", "quote_solver_status"]
+                 "bid_mw", "limit_eur_mwh", "filled_mwh", "trade_eur", "fee_eur", "revenue_tax_eur", "quote_solver_status"]
 
 
 def archive_days(book):
@@ -44,6 +45,27 @@ def archive_days(book):
             if day not in names or int(version) > names[day][0]:
                 names[day] = int(version), name
     return {day: name for day, (_, name) in names.items()}
+
+
+def select_replay_days(baseline_dates, session_dates, start=None, end=None, *, require_complete=False, require_prior=False):
+    within_window = pd.DatetimeIndex(baseline_dates).unique().sort_values()
+    if start is not None:
+        within_window = within_window[within_window >= pd.Timestamp(start)]
+    if end is not None:
+        within_window = within_window[within_window <= pd.Timestamp(end)]
+    sessions = pd.DatetimeIndex(list(session_dates))
+    matched = within_window.intersection(sessions)
+    if len(matched) == 0:
+        raise ValueError("Continuous archive and auction replay have no matching dates")
+    expected = pd.date_range(start or matched[0], end or matched[-1])
+    missing = [day.date().isoformat() for day in expected.difference(matched)]
+    if require_complete and missing:
+        raise ValueError(f"Missing replay dates: {', '.join(missing)}")
+    if require_prior:
+        preceding = (matched - pd.Timedelta(days=1)).difference(sessions)
+        if len(preceding):
+            raise ValueError(f"Missing preceding trade sessions: {', '.join(preceding.strftime('%Y-%m-%d'))}")
+    return matched, missing
 
 
 def read_tape(book, name, timeline, *, prior_session=None):
@@ -189,7 +211,8 @@ def replay_windows(schedule, cash, entries, timeline, tape, start, stop, known_a
         if price_model is not None:
             quantiles, paths, activity = price_model(timeline, decision, stop, closes, anchor, quantiles, volume, observed)
         economics = estimate_bid_economics(anchor, quantiles, paths, volume, premiums, battery, costs, assumptions,
-                                          settle_at_limit=True, execution_buffer=slippage, activity_paths=activity)
+                                          settle_at_limit=True, execution_buffer=slippage, activity_paths=activity, market="Continuous",
+                                          quote_offset_eur_mwh=activation_observer.corrective_price_offset_eur_mwh if corrective else 0.)
         audit = {}
         if corrective:
             offered, limits = activation_observer.quote_correction(position, hours, battery, economics, active_reserve,
@@ -200,7 +223,7 @@ def replay_windows(schedule, cash, entries, timeline, tape, start, stop, known_a
             if mode == ADAPTIVE:
                 choices = tuple(estimate_bid_economics(
                     anchor, quantiles, paths, volume, premiums, battery, costs, assumptions,
-                    acceptance_quantile=q, settle_at_limit=True, execution_buffer=slippage, activity_paths=activity,
+                    acceptance_quantile=q, settle_at_limit=True, execution_buffer=slippage, activity_paths=activity, market="Continuous",
                 ) for q in CONTINUOUS_QUOTE_LEVELS)
             planned = scheduled_dispatch(position, hours, battery, solver)
             offered, limits = make_bids(planned, hours, quantiles, battery, costs, assumptions, solver, economics,
@@ -211,14 +234,15 @@ def replay_windows(schedule, cash, entries, timeline, tape, start, stop, known_a
             fill = fills_in_window(tape, t, decision, expiry, offered[t], limits[t], assumptions.opposing_volume_share, slippage)
             value = fill * limits[t]
             fee = abs(fill) * assumptions.fee_eur_mwh
+            tax = max(fill, 0.) * costs.sale_tax(limits[t], "Continuous")
             schedule[t] += fill
-            cash[t] += value - fee
+            cash[t] += value - fee - tax
             if corrective:
                 fills[t] = fill
             entries.append({"strategy": mode, "delivery_utc": timeline[t], "decision_utc": decision, "expiry_utc": expiry,
                             "last_observation_utc": observed[t], "forecast_eur_mwh": quantiles[t, 4],
                             "bid_mw": offered[t], "limit_eur_mwh": limits[t], "filled_mwh": fill,
-                            "trade_eur": value, "fee_eur": fee, "quote_solver_status": audit.get("status")})
+                            "trade_eur": value, "fee_eur": fee, "revenue_tax_eur": tax, "quote_solver_status": audit.get("status")})
         if corrective:
             activation_observer.record_correction(position, active_reserve, hours, battery, recovery_start, tolerance, offered, fills)
 
@@ -243,8 +267,11 @@ def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, c
         recovery_start = ordinary_recovery
     elif mode:
         recovery_start = max(ordinary_recovery, recovery_start)
-    if activation_observer is not None and (reserve is None or activation_observer.reserve is not reserve):
-        raise ValueError("The charge observer requires the cleared reserve used by the replay")
+    if activation_observer is not None:
+        observed_reserve = activation_observer.reserve
+        if ((reserve is None and (observed_reserve.up_mw.any() or observed_reserve.down_mw.any()))
+                or (reserve is not None and observed_reserve is not reserve)):
+            raise ValueError("The charge observer requires the cleared reserve used by the replay")
     if (mode == CALIBRATED) != (price_model is not None):
         raise ValueError("Calibrated continuous replay requires its fitted price model")
     if reserve is not None:
@@ -268,13 +295,13 @@ def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, c
                            activation_observer=activation_observer, price_model=price_model, quote_seconds=continuous_quote_seconds)
         stage = stages[market][day]
         if market == Market.IDA1 and ida1_snapshot is not None:
-            fill, value, new_ledger, issue = recorded_ida1(timeline, da, ida1_snapshot)
+            fill, value, new_ledger, issue = recorded_ida1(timeline, da, ida1_snapshot, costs)
         else:
             fill, value, new_ledger, issue = bid_at_gate(
                 market, stage, timeline, schedule, battery, costs, assumptions, solver, risk, issue, tolerance,
                 recovery_start=ordinary_recovery if market == Market.IDA1 else recovery_start,
                 reserve=reserve if market != Market.IDA1 else None,
-                activation_observer=activation_observer if market != Market.IDA1 else None,
+                activation_observer=activation_observer if market != Market.IDA1 or reserve is None else None,
                 quote_quantiles=quote_quantiles,
                 quote_seconds=quote_seconds,
             )
@@ -290,17 +317,18 @@ def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, c
     if activation_observer is None:
         physical = settle(rows, da, schedule, cash, battery, costs, assumptions, solver, recovery_start)
     else:
-        awards = np.column_stack((reserve.up_mw, reserve.down_mw))
+        awards = np.column_stack((observed_reserve.up_mw, observed_reserve.down_mw))
         profile = (activation_observer.fractions, activation_observer.rates)
         activation_observer.result, activated = activation_ledger(rows.assign(scheduled_mwh=schedule), awards, profile, battery,
                                                                  costs, recovery_start, export_first=activation_observer.export_first)
         activated["final_import_fee_eur"] = np.maximum(-schedule, 0) * assumptions.final_import_fee_eur_mwh
         activated["da_trade_eur"] = da * anchor
+        activated["da_revenue_tax_eur"] = np.maximum(da, 0.) * costs.sale_tax(anchor, "DA")
         activated["net_eur"] = (activated["da_trade_eur"] + cash + activated["activation_eur"] + activated["imbalance_eur"]
-                              - activated[["final_import_fee_eur", "grid_charge_eur", "energy_tax_eur", "wear_eur"]].sum(axis=1))
+                              - activated[["final_import_fee_eur", "grid_charge_eur", "energy_tax_eur", "wear_eur", "da_revenue_tax_eur"]].sum(axis=1))
         physical = activated.drop(columns="delivery_utc")
     labels = {"bid_mw": "continuous_bid_mw", "filled_mwh": "continuous_filled_mwh", "trade_eur": "continuous_trade_eur",
-              "fee_eur": "continuous_fee_eur"}
+              "fee_eur": "continuous_fee_eur", "revenue_tax_eur": "continuous_revenue_tax_eur"}
     data = rows.assign(**physical, **auction_ledger, strategy=mode or STACK_LABELS[-1])
     if entries:
         grouped = pd.DataFrame(entries).groupby("delivery_utc")
@@ -316,30 +344,37 @@ def run(args):
     source = metadata["auction_stack"]
     asset, costs = Battery(**metadata["battery"]), TradingCosts(**metadata["costs"])
     assumptions = AuctionAssumptions(**source["assumptions"])
-    continuous_assumptions = replace(assumptions, fee_eur_mwh=args.fee, opposing_volume_share=args.share,
-                                     quote_buffer_eur_mwh=args.limit_buffer)
+    overrides = {"fee_eur_mwh": args.fee, "opposing_volume_share": args.share,
+                 "quote_buffer_eur_mwh": args.limit_buffer, "slippage_eur_mwh": args.slippage}
+    continuous = ContinuousAssumptions(**{**metadata.get("continuous_assumptions", {}),
+                                          **{key: value for key, value in overrides.items() if value is not None}})
+    continuous_assumptions = replace(assumptions, fee_eur_mwh=continuous.fee_eur_mwh,
+                                     opposing_volume_share=continuous.opposing_volume_share,
+                                     quote_buffer_eur_mwh=continuous.quote_buffer_eur_mwh)
     tolerance, risk = source.get("max_terminal_error_mwh"), source["risk_weight"]
     if tolerance is None:
         raise ValueError("Use an auction baseline with an explicit terminal charge tolerance")
     solver = make_solver(args.solver)
     comparison = ADAPTIVE if args.adaptive_quotes else ANCHOR
-    dispatch = pd.read_csv(args.baseline / "dispatch.csv", parse_dates=["date"])
+    modes = (None, RECENT) if args.recent_price_only else (None, RECENT, comparison)
+    dispatch = pd.read_csv(args.baseline / "dispatch.csv", parse_dates=["date"], low_memory=False)
     dispatch["delivery_utc"] = pd.to_datetime(dispatch["delivery_utc"], utc=True, format="mixed")
     baseline = dispatch.loc[dispatch["strategy"].eq(BASELINE)].sort_values("delivery_utc")
-    auctions, esios, gas = (pd.read_csv(path) for path in (args.auctions, args.esios, args.gas))
+    market_paths = market_input_paths(args, metadata.get("auction_market_input_paths"))
+    (auctions, esios, gas), fingerprints = read_market_inputs(**market_paths, expected=metadata.get("auction_market_inputs_sha256"),
+                                                             reference="saved auction replay")
     for frame in (auctions, esios):
         frame["delivery_utc"] = pd.to_datetime(frame["delivery_utc"], utc=True, format="mixed")
     settlement = esios.set_index("delivery_utc")[["imbalance_up", "imbalance_down"]]
 
     output, orders = [], []
     untimed_trades, missing_prior = 0, []
-    with ZipFile(args.archive) as book:
+    with args.archive.open("rb") as archive, ZipFile(archive) as book:
+        archive.seek(0)
+        archive_sha256 = hashlib.file_digest(archive, "sha256").hexdigest()
         names = archive_days(book)
-        matched = sorted(set(baseline["date"]).intersection(names))
-        matched = [day for day in matched if (args.start is None or day.date() >= args.start)
-                   and (args.end is None or day.date() <= args.end)]
-        if not matched:
-            raise ValueError("Continuous archive and auction replay have no matching dates")
+        matched, missing = select_replay_days(baseline["date"], names, args.start, args.end,
+                                              require_complete=args.require_complete_period, require_prior=args.require_prior_session)
         settings = {**metadata, "test_start": matched[0].date().isoformat(), "test_end": matched[-1].date().isoformat()}
         stages = {market: fit_auction(auctions, esios, gas, market, settlement, settings)[0] for market in AUCTIONS}
         history = recovery_history(settlement, auctions)
@@ -355,9 +390,9 @@ def run(args):
             untimed_trades += untimed
             premiums = recovery_premiums(history, day)
             output.append(rows)
-            for mode in (None, RECENT, comparison):
+            for mode in modes:
                 result, ledger = replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions,
-                                            continuous_assumptions, solver, risk, tolerance, mode, args.slippage,
+                                            continuous_assumptions, solver, risk, tolerance, mode, continuous.slippage_eur_mwh,
                                             quote_quantiles=tuple(source.get("quote_quantiles", ())),
                                             quote_seconds=source.get("quote_seconds", 5.),
                                             continuous_quote_seconds=args.continuous_quote_seconds)
@@ -366,15 +401,18 @@ def run(args):
             print(f"Replayed continuous trading on {day:%Y-%m-%d}", flush=True)
 
     results = pd.concat(output, ignore_index=True)
-    settings.update(market="Auctions and rolling continuous trading", solver=solver[0])
-    settings["auction_stack"] = {**source, "strategies": [RECENT, comparison, STACK_LABELS[-1], BASELINE]}
+    settings.update(market="Auctions and rolling continuous trading", solver=solver[0], continuous_assumptions=asdict(continuous))
+    settings["auction_stack"] = {**source, "strategies": [*modes[1:], STACK_LABELS[-1], BASELINE]}
     for key in ("day_ahead_oracle_eur", "auction_oracle_eur"):
         settings["auction_stack"].pop(key, None)
-    settings["rolling_continuous"] = {"archive": args.archive.name, "archive_sha256": hashlib.sha256(args.archive.read_bytes()).hexdigest(),
+    settings["rolling_continuous"] = {"archive": args.archive.name, "archive_sha256": archive_sha256,
+                                      "market_inputs_sha256": fingerprints,
+                                      "market_input_paths": {key: str(path) for key, path in market_paths.items()},
                                       "days": len(matched), "untimed_trades_excluded": untimed_trades,
+                                      "missing_delivery_dates": missing,
                                       "prior_session_tape": True, "missing_prior_session_dates": missing_prior,
-                                      "fee_eur_mwh": args.fee, "volume_share": args.share,
-                                      "quote_buffer_eur_mwh": args.limit_buffer, "slippage_eur_mwh": args.slippage}
+                                      "fee_eur_mwh": continuous.fee_eur_mwh, "volume_share": continuous.opposing_volume_share,
+                                      "quote_buffer_eur_mwh": continuous.quote_buffer_eur_mwh, "slippage_eur_mwh": continuous.slippage_eur_mwh}
     if args.adaptive_quotes:
         settings["rolling_continuous"]["adaptive_quote_levels"] = CONTINUOUS_QUOTE_LEVELS
         settings["rolling_continuous"]["adaptive_quote_seconds"] = args.continuous_quote_seconds
@@ -388,26 +426,29 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for label, path in {
         "archive": "data/raw/continuous/trades_202608.zip", "baseline": "runs/auction_stack_development_inventory_cap",
-        "output": "runs/rolling_continuous_august", "auctions": "data/fresh/day_ahead_study/omie_combined.csv",
-        "esios": "data/fresh/day_ahead_study/esios_combined.csv", "gas": "data/fresh/day_ahead_study/mibgas_combined.csv",
+        "output": "runs/rolling_continuous_august",
     }.items():
         parser.add_argument(f"--{label}", type=Path, default=Path(path))
+    for label in MARKET_INPUT_DEFAULTS:
+        parser.add_argument(f"--{label}", type=Path, help="Use this file instead of the recorded auction input")
     parser.add_argument("--solver", choices=("auto", "gurobi", "highs"), default="auto")
     parser.add_argument("--start", type=date.fromisoformat)
     parser.add_argument("--end", type=date.fromisoformat)
-    parser.add_argument("--fee", type=float, default=0.1)
-    parser.add_argument("--share", type=float, default=0.01)
-    parser.add_argument("--limit-buffer", type=float, default=3.0)
-    parser.add_argument("--slippage", type=float, default=2.0)
-    parser.add_argument("--adaptive-quotes", action="store_true", help="Compare recent-price fixed limits with optimized limits")
+    parser.add_argument("--require-complete-period", action="store_true", help="Reject gaps in the requested delivery dates")
+    parser.add_argument("--require-prior-session", action="store_true", help="Require preceding trade sessions for every replayed day")
+    parser.add_argument("--fee", type=float)
+    parser.add_argument("--share", type=float)
+    parser.add_argument("--limit-buffer", type=float)
+    parser.add_argument("--slippage", type=float)
+    policy = parser.add_mutually_exclusive_group()
+    policy.add_argument("--adaptive-quotes", action="store_true", help="Compare recent-price fixed limits with optimized limits")
+    policy.add_argument("--recent-price-only", action="store_true", help="Replay auctions and the recent-price continuous strategy")
     parser.add_argument("--continuous-quote-seconds", type=float, default=2., help="Solver time per continuous quote decision")
     args = parser.parse_args()
     if args.start is not None and args.end is not None and args.start > args.end:
         parser.error("The first delivery date must be no later than the last")
-    if (args.output.resolve() == args.baseline.resolve() or not 0 < args.share <= 1
-            or not np.isfinite(args.continuous_quote_seconds) or args.continuous_quote_seconds <= 0
-            or not all(np.isfinite(value) and value >= 0 for value in (args.fee, args.limit_buffer, args.slippage))):
-        parser.error("Use separate input and output folders, a positive volume share, and finite nonnegative prices")
+    if args.output.resolve() == args.baseline.resolve() or not np.isfinite(args.continuous_quote_seconds) or args.continuous_quote_seconds <= 0:
+        parser.error("Use separate input and output folders and a finite positive quote time limit")
     run(args)
 
 

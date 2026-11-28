@@ -85,6 +85,26 @@ class JointCapacityHindsightTest(unittest.TestCase):
         self.assertAlmostEqual(original.feasible_eur, 80.)
         self.assertAlmostEqual(updated.feasible_eur, 50.)
 
+    def test_joint_benchmark_credits_charging_efficiency_for_downward_calls(self):
+        zeros = np.zeros(3)
+        battery = Battery(import_mw=8, export_mw=8, usable_mwh=10, initial_soc_mwh=8,
+                          charge_efficiency=.8, discharge_efficiency=.8)
+        menu = {(t, 1): capacity_segments([(mw, mw, 15. * mw) for mw in range(9)]) for t in range(2)}
+        reserve = JointReserve(pd.Timestamp("2026-08-04T14:00Z"), menu, np.zeros((3, 2)), np.zeros((3, 2)),
+                               EnergyPriceLimits(-1000., 1000.), True, False, terminal_margin_mwh=2.,
+                               repeat_fractions=np.tile([0., .5], (3, 1)), combine_full_call=True)
+        values = []
+        for mode_specific in (False, True):
+            policy = replace(reserve, mode_specific_efficiency=mode_specific)
+            model = build_benchmark(zeros, zeros, zeros, (), 2, 0., battery, TradingCosts(), 0., self.solver,
+                                    joint_reserve=policy)
+            for t in model.period:
+                model.da.charge[t].fix(0.)
+                model.da.discharge[t].fix(0.)
+            model.objective = pyo.Objective(expr=model.net_eur, sense=pyo.maximize)
+            values.append(solve_benchmark_model(model, self.solver).feasible_eur)
+        np.testing.assert_allclose(values, [120., 195.])
+
     def test_joint_clearing_changes_day_ahead_to_leave_capacity_for_a_call(self):
         battery = Battery(4, 4, 2, 1, 1, 1)
         costs = TradingCosts(wear_eur_mwh_discharged=0.)
