@@ -1213,6 +1213,27 @@ def continuous_forecast_study() -> None:
     chart(px.line(difference, x="date", y="gain_eur", markers=True), y="Cumulative change in profit (€)", height=270)
 
 
+def day_ahead_information(path: Path, benchmark: dict) -> None:
+    if not path.is_file():
+        return
+    study = json.loads(path.read_text(encoding="utf-8"))
+    fields = ("first", "last", "days", "archive_sha256", "market_inputs_sha256")
+    if any(study.get(key) != benchmark.get(key) for key in fields):
+        st.warning("The day-ahead price test belongs to a different replay.")
+        return
+    labels = {"original": "Original forecast", "true_level": "Realized daily median price",
+              "true_shape": "Realized differences within the day", "true_day_ahead": "All realized day-ahead prices"}
+    results = pd.DataFrame(study["policies"]).assign(policy=lambda rows: rows["policy"].map(labels)).drop(columns="better_days")
+    with st.expander("Which day-ahead price errors mattered?"):
+        st.caption("Each hindsight test changes the prices used to schedule the battery for day-ahead. Later trading follows the saved forecast policy.")
+        st.dataframe(results, hide_index=True, width="stretch", column_config={
+            "policy": "Information used by the day-ahead planner",
+            "profit_eur": st.column_config.NumberColumn("Five-market profit (€)", format="%.0f"),
+            "gain_eur": st.column_config.NumberColumn("Change from original (€)", format="%.0f"),
+            "worst_10pct_eur": st.column_config.NumberColumn("Average on worst 10% of days (€)", format="%.0f"),
+        })
+
+
 def five_market_hindsight() -> None:
     paths = sorted((ROOT / "runs").glob("*/five_market_benchmark.json"))
     if not paths:
@@ -1297,6 +1318,7 @@ def five_market_hindsight() -> None:
         labels["adaptive_eur"] = "Optimized continuous limits"
     if report.get("uses_recorded_overnight_charge"):
         st.caption("This comparison uses the recorded opening and closing charge for each delivery day.")
+    day_ahead_information(selected.with_name("day_ahead_information.json"), report)
     if len(report.get("monthly", [])) > 1:
         st.caption(f"Model training ended {report['train_end']}. Initial calibration ended {report['calibration_end']}.")
         monthly = [{"Delivery dates": f"{row['first']} to {row['last']}", "Days": row["days"],
