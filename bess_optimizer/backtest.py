@@ -100,7 +100,10 @@ def run(args):
     if not pd.DatetimeIndex(test["delivery_utc"]).equals(expected) or not test["duration_minutes"].eq(15).all():
         raise ValueError("The holdout must contain every quarter-hour delivery interval in the requested window")
     if not train["duration_minutes"].eq(15).all():
-        raise ValueError("The day-ahead model requires quarter-hour training prices")
+        if not args.allow_hourly_training or not train["duration_minutes"].isin((15, 60)).all():
+            raise ValueError("The day-ahead model requires quarter-hour training prices unless hourly training is enabled")
+        if not calibration["duration_minutes"].eq(15).all():
+            raise ValueError("With hourly training, keep calibration on actual quarter-hour market results")
     partitions = {"training": train, "calibration": calibration, "test": test}
     for label, partition in partitions.items():
         if archive is None and partition[FEATURES[-4:]].isna().any().any():
@@ -140,6 +143,10 @@ def run(args):
     if update_offsets:
         metadata["rolling_calibration"] = {"window_days": ROLLING_WINDOW_DAYS, "history_starts_after": args.train_end,
                                            "requires_clearing_report_before_gate": True}
+    if args.allow_hourly_training:
+        metadata["training_resolution_rows"] = {
+            str(duration): int(count) for duration, count in train["duration_minutes"].value_counts().items()
+        }
     if assumptions is not None:
         metadata["auction_assumptions"] = asdict(assumptions)
         metadata["day_ahead_final_import_fee_eur_mwh"] = assumptions.final_import_fee_eur_mwh
@@ -170,6 +177,8 @@ def main():
     parser.add_argument("--calibration-end", default="2026-07-31")
     parser.add_argument("--test-start", default="2026-08-01")
     parser.add_argument("--test-end", default="2026-10-31")
+    parser.add_argument("--allow-hourly-training", action="store_true",
+                        help="Include native hourly results in training, with actual quarter-hour calibration and evaluation")
     parser.add_argument("--asset-config", type=Path, help="JSON battery, costs, and optional auction or continuous trading assumptions")
     parser.add_argument("--import-mw", type=float)
     parser.add_argument("--export-mw", type=float)

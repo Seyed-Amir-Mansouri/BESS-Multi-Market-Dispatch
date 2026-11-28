@@ -165,6 +165,20 @@ For the August 1–16 comparison, generate a horizon report ending August 16 and
 
 ## Profit gap and coordination tests
 
+### Full-year comparison for the four auctions
+
+Use the day-ahead and intraday auction archives together with hourly ESIOS fundamentals and quarter-hour imbalance prices. The November 2025 to October 2026 comparison fits the day-ahead models on native hourly results through September 2025 and calibrates them on actual quarter-hour results from October. Use `--allow-hourly-training` for this historical transition. Hourly prices stay hourly in training. The calibration and delivery periods use the quarter-hour results. Each intraday forecast uses only auction reports published before the fitting cutoff.
+
+After running `backtest` for the study period, run `auction_stack` on a short pilot with the same inputs, asset and fitting cutoffs. Pass the annual day-ahead run and the pilot's auction configuration to the benchmark. The benchmark reruns the auction decisions for the full year.
+
+```powershell
+python -m bess_optimizer.four_auction_benchmark --baseline runs/full_year_day_ahead `
+  --auction-replay runs/four_auction_pilot --output runs/four_auction_full_year `
+  --solver gurobi --time-limit 5
+```
+
+Set `--solver highs` to run without Gurobi. Use `--start` and `--end` to process blocks of delivery dates. Add the blocks' daily profits and benchmark bounds before calculating the gap. Both policies use the same asset, costs and auction fill rules. The result records the best feasible hindsight profit, its certified upper bound, and average strategy profit on the worst 10% of days.
+
 Create the November paired comparison with `python -m bess_optimizer.stack_study --test-start 2026-11-01 --output runs/day_ahead_stack_november --solver highs`, then run:
 
 ```powershell
