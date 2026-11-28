@@ -632,6 +632,18 @@ def summarize_ledger(ledger):
             "improve_later_trades_at_fixed_day_ahead": bounds[["intraday_low_eur", "intraday_high_eur"]].sum().tolist(),
             "also_change_day_ahead": bounds[["day_ahead_low_eur", "day_ahead_high_eur"]].sum().tolist(),
         }
+        if "fixed_auction_hindsight_eur" in totals:
+            auction_low = ledger["fixed_auction_feasible_eur"]
+            auction_high = ledger["fixed_auction_hindsight_eur"]
+            continuous_low = (ledger["fixed_five_market_feasible_eur"] - auction_high).clip(lower=0.)
+            continuous_high = ledger["fixed_five_market_eur"] - auction_low
+            auctions = totals["auctions_eur"]
+            summary["fixed_day_ahead_market_comparison_eur"] = {
+                "improve_intraday_auctions": [totals["fixed_auction_feasible_eur"] - auctions,
+                                              totals["fixed_auction_hindsight_eur"] - auctions],
+                "add_continuous_in_hindsight": [float(continuous_low.sum()), float(continuous_high.sum())],
+                "continuous_in_replay": totals["rolling_eur"] - auctions,
+            }
     return summary
 
 
@@ -709,11 +721,10 @@ def run(args):
     auctions = AuctionAssumptions(**spec["assumptions"])
     continuous = replace(auctions, fee_eur_mwh=config["fee_eur_mwh"], opposing_volume_share=config["volume_share"],
                          quote_buffer_eur_mwh=config["quote_buffer_eur_mwh"])
-    if args.full_only or full_reference is not None:
-        orders = pd.read_csv(args.replay / "orders.csv")
-        orders = orders.loc[orders["strategy"].eq(RECENT)].copy()
-        for field in ("delivery_utc", "decision_utc"):
-            orders[field] = pd.to_datetime(orders[field], utc=True, format="mixed")
+    orders = pd.read_csv(args.replay / "orders.csv")
+    orders = orders.loc[orders["strategy"].eq(RECENT)].copy()
+    for field in ("delivery_utc", "decision_utc"):
+        orders[field] = pd.to_datetime(orders[field], utc=True, format="mixed")
     solver = make_solver(args.solver)
     fallback_solver = make_solver(solver[0]) if args.time_limit is not None and full_reference is None else None
     auction_floor_solver = None
@@ -753,12 +764,11 @@ def run(args):
             record = {"date": day.date().isoformat(), "rolling_eur": forecast, "auctions_eur": causal_auctions}
             fixed_floor = max(forecast, adaptive, causal_auctions)
             fixed_status = ""
-            if args.full_only or full_reference is not None:
-                delivered = data.loc[data["date"].eq(day) & data["strategy"].eq(RECENT)]
-                original_limits = (tuple(available_batches(*market_inputs, quote_quantiles=quote_quantiles))
-                                   if continuous_quote_levels else batches)
-                check_continuous_fills(day, timeline, rows, delivered, original_limits,
-                                       orders.loc[orders["delivery_utc"].isin(timeline)], continuous.fee_eur_mwh)
+            delivered = data.loc[data["date"].eq(day) & data["strategy"].eq(RECENT)]
+            original_limits = (tuple(available_batches(*market_inputs, quote_quantiles=quote_quantiles))
+                               if continuous_quote_levels else batches)
+            check_continuous_fills(day, timeline, rows, delivered, original_limits,
+                                   orders.loc[orders["delivery_utc"].isin(timeline)], continuous.fee_eur_mwh)
             if not args.full_only:
                 if full_reference is None:
                     auction_only = tuple(batch for batch in batches if batch.market != "Continuous")
@@ -804,6 +814,7 @@ def run(args):
               "fractional_lots": args.fractional_lots, "prior_session_tape": bool(config.get("prior_session_tape")),
               "replay": args.replay.name, "archive_sha256": config["archive_sha256"],
               "market_inputs_sha256": fingerprints, "market_inputs_verified_against_replay": expected_inputs is not None,
+              "recent_price_fills_verified": True,
               "train_end": metadata["train_end"], "calibration_end": metadata["calibration_end"]}
     if selected:
         report["selected_delivery_dates"] = selected

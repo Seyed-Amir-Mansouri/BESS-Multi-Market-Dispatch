@@ -1219,13 +1219,13 @@ def five_market_hindsight() -> None:
         return
     reports = {path: json.loads(path.read_text(encoding="utf-8")) for path in paths}
     paths.sort(key=lambda path: (bool(reports[path].get("prior_session_tape")), reports[path]["last"], reports[path]["days"],
-                                 "refined_delivery_dates" in reports[path], "saved_full_benchmark" in reports[path]), reverse=True)
+                                 "refined_delivery_dates" in reports[path], "gap_attribution_eur" in reports[path]), reverse=True)
     st.subheader("Five-market profit gap")
     def label(path):
         run = reports[path]
         tape = "both session files" if run.get("prior_session_tape") else "same-session file"
         quotes = " · Optimized limits" if "continuous_quote_levels" in run else ""
-        breakdown = " · Day-ahead breakdown" if "saved_full_benchmark" in run else ""
+        breakdown = " · Day-ahead breakdown" if "gap_attribution_eur" in run else ""
         refined = " · Refined bounds" if "refined_delivery_dates" in run else ""
         if "selected_delivery_dates" in run:
             return f"{run['days']} selected days · {run['first']} to {run['last']} · {tape}{quotes}{breakdown}"
@@ -1275,6 +1275,13 @@ def five_market_hindsight() -> None:
         if day_ahead_low > .5:
             st.caption(f"Changing the day-ahead position adds {money(day_ahead_low)} to {money(day_ahead_high)} "
                        "of hindsight profit compared with trading intraday around the existing day-ahead position.")
+        if stages := report.get("fixed_day_ahead_market_comparison_eur"):
+            with st.expander("Intraday auctions and continuous trading"):
+                low, high = stages["improve_intraday_auctions"]
+                st.write(f"Planning the intraday auctions in hindsight adds {money(low)}–{money(high)} to the auctions-only replay.")
+                low, high = stages["add_continuous_in_hindsight"]
+                st.write(f"Continuous trading in hindsight is worth {money(low)}–{money(high)} above the auction benchmark.")
+                st.write(f"Adding continuous trading to the forecast replay changed profit by {money(stages['continuous_in_replay'])}.")
     st.caption("Hindsight can choose which modeled orders to fill. It uses the same quote prices and volume caps, "
                "with extra freedom to size trades and time the final charge correction.")
     if report["fractional_lots"]:

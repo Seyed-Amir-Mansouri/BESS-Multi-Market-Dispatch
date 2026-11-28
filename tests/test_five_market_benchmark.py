@@ -124,6 +124,12 @@ class FiveMarketBenchmarkTest(unittest.TestCase):
         self.assertEqual(summarize_ledger(ledger)["gap_attribution_eur"], {
             "improve_later_trades_at_fixed_day_ahead": [60., 120.], "also_change_day_ahead": [40., 140.],
         })
+        ledger = ledger.assign(auctions_eur=[75., 85.], fixed_auction_feasible_eur=[90., 90.],
+                               fixed_auction_hindsight_eur=[100., 130.])
+        self.assertEqual(summarize_ledger(ledger)["fixed_day_ahead_market_comparison_eur"], {
+            "improve_intraday_auctions": [20., 70.], "add_continuous_in_hindsight": [20., 100.],
+            "continuous_in_replay": 0.,
+        })
 
     def test_market_revenue_tax_uses_gross_sales_and_excludes_ineligible_markets(self):
         time = pd.Timestamp("2026-08-03T20:00:00Z")
