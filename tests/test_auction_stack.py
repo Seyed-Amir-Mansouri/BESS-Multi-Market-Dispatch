@@ -1,10 +1,11 @@
 import unittest
 from datetime import UTC, date, datetime
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
 
-from bess_optimizer.auction_stack import bid_at_gate, score_auction_forecast, solve_auction_plan
+from bess_optimizer.auction_stack import bid_at_gate, prepare_auction_forecast, score_auction_forecast, solve_auction_plan
 from bess_optimizer.balancing import reserve_headroom
 from bess_optimizer.continuous import execute_order, recovery_windows
 from bess_optimizer.dispatch import Battery, TradingCosts, make_solver, solve_dispatch
@@ -15,6 +16,24 @@ from bess_optimizer.reserve_commitment import ReserveCommitment
 
 
 class MarketExecutionTest(unittest.TestCase):
+    def test_sparse_benchmark_requires_results_only_on_the_selected_dates(self):
+        dates = pd.date_range("2026-08-01", periods=3)
+        spread = pd.DataFrame({"date": dates, "delivery_utc": dates.tz_localize("UTC"), "quarter": 0,
+                               "ida_status": ["cleared", "missing", "cleared"], "ida_price": 50., "da_known": False})
+        archive = pd.DataFrame(index=spread["delivery_utc"])
+        settings = {"train_end": "2026-02-28", "calibration_end": "2026-04-30",
+                    "test_start": "2026-08-01", "test_end": "2026-08-03",
+                    "test_delivery_dates": ["2026-08-01", "2026-08-03"]}
+        stats = {"training": {"used_days": 60}, "calibration": {"used_days": 30}}
+        with (patch("bess_optimizer.auction_stack.spread_frame", return_value=spread),
+              patch("bess_optimizer.auction_stack.intraday_fit_history", return_value=(spread, spread, stats)),
+              patch("bess_optimizer.auction_stack.fit_forecast")):
+            _, test, quantiles, _, _ = prepare_auction_forecast(None, None, None, Market.IDA1, archive, settings)
+            self.assertEqual(test["date"].tolist(), [dates[0], dates[2]])
+            self.assertEqual(quantiles.shape, (2, 9))
+            with self.assertRaisesRegex(ValueError, "missing auction outcomes"):
+                prepare_auction_forecast(None, None, None, Market.IDA1, archive, {**settings, "test_delivery_dates": dates[:2]})
+
     def test_later_auction_books_a_corrective_fill_at_the_clearing_price(self):
         timeline = pd.date_range("2026-08-02T08:00:00Z", periods=6, freq="15min")
         gate = timeline[2] + pd.Timedelta(seconds=1)

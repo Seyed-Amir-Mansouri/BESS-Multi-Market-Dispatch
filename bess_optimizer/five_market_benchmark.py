@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 from dataclasses import dataclass, replace
+from datetime import date
 from numbers import Real
 from pathlib import Path
 from zipfile import ZipFile
@@ -666,16 +667,29 @@ def run(args):
     with args.archive.open("rb") as handle:
         if hashlib.file_digest(handle, "sha256").hexdigest() != config["archive_sha256"]:
             raise ValueError("The benchmark must use the same trade archive as the rolling replay")
-    settings = {**metadata, "test_start": args.start or metadata["test_start"],
-                "test_end": args.end or metadata["test_end"]}
+    selected = sorted(args.delivery_dates or ())
+    if len(selected) != len(set(selected)):
+        raise ValueError("Choose distinct delivery dates")
+    window_start = args.start or metadata["test_start"]
+    window_end = args.end or metadata["test_end"]
+    if selected and not window_start <= selected[0] <= selected[-1] <= window_end:
+        raise ValueError("Selected delivery dates must be inside the requested replay window")
+    settings = {**metadata, "test_start": selected[0] if selected else window_start,
+                "test_end": selected[-1] if selected else window_end}
+    if selected:
+        settings["test_delivery_dates"] = selected
     first, last = settings["test_start"], settings["test_end"]
     if not metadata["test_start"] <= first <= last <= metadata["test_end"]:
         raise ValueError("Choose a date window within the rolling replay")
     data = pd.read_csv(args.replay / "dispatch.csv", parse_dates=["date"], low_memory=False)
     data["delivery_utc"] = pd.to_datetime(data["delivery_utc"], utc=True, format="mixed")
     data = data.loc[data["date"].between(first, last)].sort_values("delivery_utc")
+    expected_dates = pd.DatetimeIndex(selected, name="date") if selected else pd.date_range(first, last, name="date")
+    if selected:
+        data = data.loc[data["date"].isin(expected_dates)]
     daily = data.groupby(["date", "strategy"])["net_eur"].sum().unstack("strategy")
-    if not daily.index.equals(pd.date_range(first, last, name="date")) or daily.isna().any().any():
+    required_strategies = {BASELINE, RECENT, STACK_LABELS[-1]}
+    if required_strategies.difference(daily.columns) or not daily.index.equals(expected_dates) or daily.isna().any().any():
         raise ValueError("The replay must cover the same delivery days for every strategy")
     expected_inputs = config.get("market_inputs_sha256")
     market_paths = market_input_paths(args, config.get("market_input_paths"))
@@ -791,6 +805,8 @@ def run(args):
               "replay": args.replay.name, "archive_sha256": config["archive_sha256"],
               "market_inputs_sha256": fingerprints, "market_inputs_verified_against_replay": expected_inputs is not None,
               "train_end": metadata["train_end"], "calibration_end": metadata["calibration_end"]}
+    if selected:
+        report["selected_delivery_dates"] = selected
     if continuous_quote_levels:
         totals = report["totals"]
         report["continuous_quote_levels"] = continuous_quote_levels
@@ -823,8 +839,10 @@ def main():
         parser.add_argument(f"--{key}", type=Path, default=Path(path))
     for key in MARKET_INPUT_DEFAULTS:
         parser.add_argument(f"--{key}", type=Path, help="Use this file instead of the recorded rolling input")
-    parser.add_argument("--start")
-    parser.add_argument("--end")
+    parser.add_argument("--start", type=lambda value: date.fromisoformat(value).isoformat())
+    parser.add_argument("--end", type=lambda value: date.fromisoformat(value).isoformat())
+    parser.add_argument("--delivery-dates", nargs="+", type=lambda value: date.fromisoformat(value).isoformat(),
+                        help="Solve only the listed Madrid delivery dates")
     parser.add_argument("--solver", choices=("auto", "gurobi", "highs"), default="auto")
     parser.add_argument("--time-limit", type=float, help="Seconds per solve. Save the solver's upper bound if time expires")
     parser.add_argument("--auction-floor-seconds", type=float, help="Extra seconds per day to tighten the lower bound using auctions only")

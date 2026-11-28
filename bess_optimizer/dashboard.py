@@ -1219,14 +1219,17 @@ def five_market_hindsight() -> None:
         return
     reports = {path: json.loads(path.read_text(encoding="utf-8")) for path in paths}
     paths.sort(key=lambda path: (bool(reports[path].get("prior_session_tape")), reports[path]["last"], reports[path]["days"],
-                                 "saved_full_benchmark" in reports[path]), reverse=True)
+                                 "refined_delivery_dates" in reports[path], "saved_full_benchmark" in reports[path]), reverse=True)
     st.subheader("Five-market profit gap")
     def label(path):
         run = reports[path]
         tape = "both session files" if run.get("prior_session_tape") else "same-session file"
         quotes = " · Optimized limits" if "continuous_quote_levels" in run else ""
         breakdown = " · Day-ahead breakdown" if "saved_full_benchmark" in run else ""
-        return f"{run['first']} to {run['last']} · {tape}{quotes}{breakdown}"
+        refined = " · Refined bounds" if "refined_delivery_dates" in run else ""
+        if "selected_delivery_dates" in run:
+            return f"{run['days']} selected days · {run['first']} to {run['last']} · {tape}{quotes}{breakdown}"
+        return f"{run['first']} to {run['last']} · {tape}{quotes}{breakdown}{refined}"
 
     selected = st.selectbox("Delivery dates", paths, key="five_market_hindsight",
                             format_func=label)
@@ -1258,6 +1261,8 @@ def five_market_hindsight() -> None:
         st.caption("The saved strategy replay predates the market input version check.")
     if capture_label is not None:
         st.caption("The gap range uses the best hindsight solution found and the solver's upper bound.")
+    if refined := report.get("refined_delivery_dates"):
+        st.caption(f"Gurobi recomputed the hindsight bounds on {len(refined)} dates. The comparison uses the recorded trading strategy.")
     if fixed:
         attribution = report.get("gap_attribution_eur")
         if attribution is not None:

@@ -57,7 +57,10 @@ def prepare_auction_forecast(auctions, esios, gas, market, archive, settings, *,
         extra.append(col)
 
     train, calibration, history = intraday_fit_history(frame, market, decision, settings["train_end"], settings["calibration_end"])
-    test = frame.loc[frame["date"].between(settings["test_start"], settings["test_end"])].copy()
+    window = frame["date"].between(settings["test_start"], settings["test_end"])
+    if "test_delivery_dates" in settings:
+        window &= frame["date"].isin(pd.DatetimeIndex(settings["test_delivery_dates"]))
+    test = frame.loc[window].copy()
     if test.empty or not test["ida_status"].isin(["cleared", "cancelled"]).all():
         raise ValueError(f"{market} has missing auction outcomes in the replay window")
     model = fit_forecast(train, calibration, use_gas=False, rolling=False, extra_features=tuple(extra),
