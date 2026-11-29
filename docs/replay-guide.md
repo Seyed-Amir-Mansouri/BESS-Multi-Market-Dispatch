@@ -191,6 +191,8 @@ python -m bess_optimizer.market_access_study --baseline runs/full_year_day_ahead
 
 Add `--archive` with continuous trade files for a ninth case with all auctions and continuous trading. Supply `--delivery-dates` as a JSON list of ISO dates to use the same dates across all cases. The saved day-ahead forecast supplies the opening commitment. Later schedules are optimized only at the auctions each case can enter. The daily CSV records model profit and both hindsight bounds in euros. Compare the sums across the same delivery dates.
 
+Pass `--share-sweep 0.5 1 1.5 2 2.5 3 3.5 4 4.5 5` to compare fill caps as percentages. Without a trade archive, the study varies the cap for all three auctions. With an archive, it varies the continuous cap and keeps the auction cap from the saved asset settings. At each level, it uses the same cap for order sizing, historical fills and hindsight opportunities. The daily CSV adds the tested cap and filled MWh for the auction and continuous markets.
+
 Create the November paired comparison with `python -m bess_optimizer.stack_study --test-start 2026-11-01 --output runs/day_ahead_stack_november --solver highs`, then run:
 
 ```powershell

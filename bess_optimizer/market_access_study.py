@@ -36,7 +36,7 @@ def record_case(day, case, trading, bottom, top):
 
 
 def day_cases(day, rows, stages, tape, premiums, battery, costs, auction, continuous, solver, benchmark,
-              risk, tolerance, slippage, include_continuous):
+              risk, tolerance, slippage, include_continuous, *, only_full=False):
     timeline = pd.DatetimeIndex(rows["delivery_utc"])
     if not timeline.equals(pd.DatetimeIndex(Market.DAY_AHEAD.periods(day.date()))) or not rows["duration_minutes"].eq(15).all():
         raise ValueError(f"{day:%Y-%m-%d}: incomplete quarter-hour delivery timeline")
@@ -49,7 +49,8 @@ def day_cases(day, rows, stages, tape, premiums, battery, costs, auction, contin
     da_costs = replace(costs, import_eur_mwh=costs.import_eur_mwh + auction.final_import_fee_eur_mwh)
     da_oracle = float(solve_dispatch(price, hours, battery, da_costs, solver).settle(price, da_costs, hours=hours).sum())
     cases = [*MARKET_CASES, AUCTIONS] if include_continuous else MARKET_CASES
-    for case, allowed in enumerate(cases, start=1):
+    eligible = [(len(cases), AUCTIONS)] if only_full else enumerate(cases, start=1)
+    for case, allowed in eligible:
         use_tape = case == 9
         mode = RECENT if use_tape else None
         plan, fills = replay_day(rows, day, stages, tape if use_tape else {}, premiums, battery, costs, auction,
@@ -65,13 +66,27 @@ def day_cases(day, rows, stages, tape, premiums, battery, costs, auction, contin
             yield record_case(day, case, profit, da_oracle, da_oracle)
             continue
         batches = available if use_tape else tuple(batch for batch in available if batch.market in allowed)
+        if only_full:
+            by_market = {(batch.market, order.period): order for batch in batches if batch.market in AUCTIONS
+                         for order in batch.orders}
+            for market in allowed:
+                fills_mwh = plan[f"{market.lower()}_filled_mwh"].to_numpy()
+                for period in np.flatnonzero(np.abs(fills_mwh) > 1e-8):
+                    order = by_market.get((market, period))
+                    fill = fills_mwh[period]
+                    if order is None or fill > order.sell_mwh + 1e-8 or -fill > order.buy_mwh + 1e-8:
+                        raise RuntimeError(f"{day:%Y-%m-%d}: the benchmark cannot reproduce a {market} fill")
         if use_tape:
             orders = pd.DataFrame(fills) if fills else pd.DataFrame({"delivery_utc": pd.DatetimeIndex([], tz="UTC")})
             check_continuous_fills(day, timeline, rows, plan, batches, orders, continuous.fee_eur_mwh)
         bound = solve_benchmark(price, up, down, batches, recovery, tolerance, battery, costs,
                                 auction.final_import_fee_eur_mwh, benchmark, fallback_solver=solver)
         best = da_oracle if bound.feasible_eur is None else max(da_oracle, bound.feasible_eur)
-        yield record_case(day, case, profit, best, bound.upper_eur)
+        record = record_case(day, case, profit, best, bound.upper_eur)
+        if only_full:
+            record["auction_filled_mwh"] = float(sum(plan[f"{market.lower()}_filled_mwh"].abs().sum() for market in allowed))
+            record["continuous_filled_mwh"] = float(sum(abs(order["filled_mwh"]) for order in fills))
+        yield record
 
 
 def run(args):
@@ -125,11 +140,21 @@ def run(args):
                     raise ValueError(f"{day:%Y-%m-%d}: missing current or prior continuous trade session")
                 tape, _ = read_tape(archive, members[day], timeline, prior_session=members[prior])
                 premiums = recovery_premiums(history, day)
-            data.extend(day_cases(day, rows.reset_index(drop=True), stages, tape, premiums, asset, costs, auction, continuous,
-                                  solver, benchmark, baseline["risk_weight"], 2., 2., bool(archive)))
+            rows = rows.reset_index(drop=True)
+            if args.share_sweep:
+                for percent in args.share_sweep:
+                    shared_auction = auction if archive else replace(auction, opposing_volume_share=percent / 100)
+                    shared_tape = replace(continuous, opposing_volume_share=percent / 100) if archive else continuous
+                    record, = day_cases(day, rows, stages, tape, premiums, asset, costs, shared_auction, shared_tape,
+                                        solver, benchmark, baseline["risk_weight"], 2., 2., bool(archive), only_full=True)
+                    data.append({"volume_share_percent": percent, **record})
+            else:
+                data.extend(day_cases(day, rows, stages, tape, premiums, asset, costs, auction, continuous,
+                                      solver, benchmark, baseline["risk_weight"], 2., 2., bool(archive)))
             csv = pd.DataFrame(data).to_csv(index=False).encode("utf-8")
             atomic_write(args.output / "market_access_daily.csv", csv)
-            print(f"Compared cases 1–{9 if archive else 8} on {day:%Y-%m-%d}", flush=True)
+            tested = f"{len(args.share_sweep)} fill caps" if args.share_sweep else f"cases 1–{9 if archive else 8}"
+            print(f"Compared {tested} on {day:%Y-%m-%d}", flush=True)
     report = {"first": first, "last": last, "delivery_dates": wanted.strftime("%Y-%m-%d").tolist(),
               "solver": solver[0], "benchmark_time_limit_seconds": args.time_limit,
               "market_inputs_sha256": fingerprints, "archive_sha256": fingerprint,
@@ -137,6 +162,8 @@ def run(args):
               "battery": asdict(battery), "costs": asdict(costs), "auction_assumptions": asdict(auction),
               "continuous_assumptions": asdict(continuous) if fingerprint else None,
               "risk_weight": baseline["risk_weight"], "auction_forecasts": metrics}
+    if args.share_sweep:
+        report.update(volume_share_grid_percent=args.share_sweep, varied_market="continuous" if args.archive else "auctions")
     atomic_write(args.output / "market_access.json", json.dumps(report, indent=2, allow_nan=False).encode("utf-8"))
 
 
@@ -150,9 +177,16 @@ def main():
         parser.add_argument(f"--{key}", type=lambda value: date.fromisoformat(value).isoformat())
     parser.add_argument("--solver", choices=("gurobi", "highs"), default="gurobi")
     parser.add_argument("--time-limit", type=float, default=2.)
+    parser.add_argument("--share-sweep", type=float, nargs="+", metavar="PERCENT",
+                        help="Test fill caps as percentages for the three auctions, or for continuous when an archive is supplied")
     args = parser.parse_args()
     if not np.isfinite(args.time_limit) or args.time_limit <= 0:
         parser.error("Use a positive hindsight solver time limit")
+    if args.share_sweep and (len(set(args.share_sweep)) != len(args.share_sweep)
+                             or any(not np.isfinite(share) or not 0 < share <= 100 for share in args.share_sweep)):
+        parser.error("Fill caps must be distinct percentages above zero and at most 100")
+    if args.share_sweep:
+        args.share_sweep.sort()
     run(args)
 
 
