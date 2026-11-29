@@ -250,7 +250,7 @@ def replay_windows(schedule, cash, entries, timeline, tape, start, stop, known_a
 def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, continuous_assumptions, solver,
                risk, tolerance, mode, slippage, *, reserve=None, reserve_known_at=None, ida1_snapshot=None,
                recovery_start=None, activation_observer=None, quote_quantiles=(), quote_seconds=5., price_model=None,
-               continuous_quote_seconds=2., eligible_auctions=AUCTIONS):
+               continuous_quote_seconds=2., eligible_auctions=AUCTIONS, auction_economics_policy=None):
     timeline = pd.DatetimeIndex(rows["delivery_utc"])
     if not timeline.equals(pd.DatetimeIndex(Market.DAY_AHEAD.periods(day.date()))):
         raise ValueError(f"Incomplete delivery schedule for {day:%Y-%m-%d}")
@@ -307,6 +307,7 @@ def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, c
                 activation_observer=activation_observer if market != Market.IDA1 or reserve is None else None,
                 quote_quantiles=quote_quantiles,
                 quote_seconds=quote_seconds,
+                economics_policy=auction_economics_policy,
             )
         schedule += fill
         cash += value

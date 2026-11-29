@@ -144,7 +144,8 @@ def fit_auction(auctions, esios, gas, market, archive, settings, *, weather=None
 
 def auction_order(stage, timeline, schedule, battery, costs, assumptions, solver, risk_weight,
                   max_terminal_error_mwh=None, *, acceptance_quantile=None, recovery_start=None, reserve=None,
-                  correction=None, quote_quantiles=(), quote_audit=None, quote_seconds=5., market="IDA1"):
+                  correction=None, quote_quantiles=(), quote_audit=None, quote_seconds=5., market="IDA1",
+                  economics_policy=None):
     rows, estimate, (volume, premium, paths) = stage
     positions = timeline.get_indexer(rows.index)
     if (positions < 0).any():
@@ -161,6 +162,9 @@ def auction_order(stage, timeline, schedule, battery, costs, assumptions, solver
                                       full_volume, premium, battery, costs, assumptions,
                                       acceptance_quantile=acceptance_quantile, market=market,
                                       quote_offset_eur_mwh=correction.corrective_price_offset_eur_mwh if correction else 0.)
+    base_risk_weight = risk_weight
+    if economics_policy is not None:
+        economics, risk_weight = economics_policy(market, economics, risk_weight)
     if correction is not None:
         return correction.quote_correction(schedule, hours, battery, economics, reserve, recovery_start,
                                            max_terminal_error_mwh, solver, costs, assumptions, risk_weight)
@@ -168,6 +172,8 @@ def auction_order(stage, timeline, schedule, battery, costs, assumptions, solver
     quotes = tuple(estimate_bid_economics(rows["da_price"].to_numpy(), full_estimate, full_paths,
                                          full_volume, premium, battery, costs, assumptions, acceptance_quantile=q, market=market)
                    for q in quote_quantiles)
+    if economics_policy is not None:
+        quotes = tuple(economics_policy(market, option, base_risk_weight)[0] for option in quotes)
     return make_bids(current, hours, full_estimate, battery, costs, assumptions, solver,
                      economics, risk_weight, max_terminal_error_mwh, recovery_start=recovery_start, reserve=reserve,
                      quote_options=quotes, quote_audit=quote_audit, quote_seconds=quote_seconds)
@@ -175,7 +181,7 @@ def auction_order(stage, timeline, schedule, battery, costs, assumptions, solver
 
 def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, solver, risk_weight, prior_issue,
                 max_terminal_error_mwh=None, *, acceptance_quantile=None, order_policy=None, recovery_start=None, reserve=None,
-                activation_observer=None, quote_quantiles=(), quote_seconds=5.):
+                activation_observer=None, quote_quantiles=(), quote_seconds=5., economics_policy=None):
     rows, _, inputs = stage
     positions = timeline.get_indexer(rows.index)
     if (positions < 0).any():
@@ -204,7 +210,7 @@ def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, 
                                             recovery_start=recovery_start, reserve=reserve,
                                             correction=activation_observer if corrective else None,
                                             quote_quantiles=quote_quantiles, quote_audit=quote_audit, quote_seconds=quote_seconds,
-                                            market=market)
+                                            market=market, economics_policy=economics_policy)
             if order_policy is not None:
                 proposed, limits = order_policy(market, timeline, schedule, offered, limits)
                 if reserve is not None:

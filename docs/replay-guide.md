@@ -193,6 +193,14 @@ Add `--archive` with continuous trade files for a ninth case with all auctions a
 
 Pass `--share-sweep 0.5 1 1.5 2 2.5 3 3.5 4 4.5 5` to compare fill caps as percentages. Without a trade archive, the study varies the cap for all three auctions. With an archive, it varies the continuous cap and keeps the auction cap from the saved asset settings. At each level, it uses the same cap for order sizing, historical fills and hindsight opportunities. The daily CSV adds the tested cap and filled MWh for the auction and continuous markets.
 
+### Test bid sizing in IDA2 and IDA3
+
+Run `python -m bess_optimizer.intraday_rule_study` using the saved day-ahead baseline and the case 7 daily CSV from the market-access comparison. Supply the same auction, ESIOS and gas files used for the baseline. The study replays changes to charge recovery valuation and the weight on bad price scenarios. It checks each fill against the reference auction opportunities and reconciles after-cost cash and physical battery dispatch.
+
+Use `--start` and `--end` to choose development or evaluation dates. For evaluation, set `--policies current CANDIDATE` and use `--policy-switch` if the candidate was fitted with a conditional rule. The switch accepts a JSON object with the candidate `policy`, `feature`, `threshold`, and `side` (`above` or `below`). The daily output shows the rule applied, net profit and the saved hindsight bounds. Fit the switch and choose the candidate on earlier dates, then pass the saved switch to the later replay.
+
+Use `--policies current ida2-median ida3-median both-median ida2-eight-paths ida3-eight-paths both-eight-paths` to compare scenario counts. The single path uses the calibrated median. The eight-path policy takes a fixed subset of the saved scenario draw. All policies keep the same bid prices and execution rules.
+
 Create the November paired comparison with `python -m bess_optimizer.stack_study --test-start 2026-11-01 --output runs/day_ahead_stack_november --solver highs`, then run:
 
 ```powershell
