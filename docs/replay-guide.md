@@ -201,6 +201,16 @@ Use `--start` and `--end` to choose development or evaluation dates. For evaluat
 
 Use `--policies current ida2-median ida3-median both-median ida2-eight-paths ida3-eight-paths both-eight-paths` to compare scenario counts. The single path uses the calibrated median. The eight-path policy takes a fixed subset of the saved scenario draw. All policies keep the same bid prices and execution rules.
 
+### Learn when to switch auction policies
+
+Run `python -m bess_optimizer.intraday_action_value` with the same input options to replay nine combinations of median-path bidding, scenario-based bidding and skipping at IDA2 and IDA3. All combinations start with the saved median-forecast day-ahead dispatch and share the same fill limits, battery constraints and costs. Each daily ledger records the net profit after settlement, the action and information available before each bid deadline. The saved benchmark covers day-ahead, IDA2 and IDA3.
+
+Fit separate LightGBM models for each auction using `--fit-from runs/action_train_1 runs/action_train_2 --output runs/action_models --fit-end YYYY-MM-DD`. List consecutive replay folders in date order. The labels measure the difference in settled profit when changing one action at a time. For IDA2 the later auction follows its usual 32-scenario policy. For IDA3 the earlier auction action and its resulting position are matched. The features use forecast spreads, uncertainty, expected liquidity and the battery's planned charge. IDA2 also uses an IDA3 price forecast made before the IDA2 gate.
+
+Replay a later period with `--model runs/action_models/model.json --incumbent runs/current_policy_daily.csv`. The incumbent CSV contains `date` and `net_eur` from the same replay assumptions with the median path at IDA2 and the original scenario set at IDA3. The replay compares the incumbent with learned switches in each auction separately and both together. It leaves at least three calendar days between the last training delivery and the first IDA2 gate because the imbalance archive lacks receipt times. These are research policies and require a fresh fit and evaluation for a new market or materially different asset.
+
+### Replay coordination
+
 Create the November paired comparison with `python -m bess_optimizer.stack_study --test-start 2026-11-01 --output runs/day_ahead_stack_november --solver highs`, then run:
 
 ```powershell

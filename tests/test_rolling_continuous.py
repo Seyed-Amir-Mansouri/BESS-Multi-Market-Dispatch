@@ -103,6 +103,47 @@ class RollingContinuousTest(unittest.TestCase):
         self.assertEqual(continuous.call_count, 3)
         self.assertEqual(continuous.call_args_list[0].args[5], stages[Market.IDA1][day][0]["ida_published_at"].iat[0])
 
+    def test_auction_scenario_policy_only_sees_known_positions_and_forecasts(self):
+        day = pd.Timestamp("2026-08-16")
+        timeline = pd.DatetimeIndex(Market.DAY_AHEAD.periods(day.date()))
+        rows = pd.DataFrame({"delivery_utc": timeline, "price_eur_mwh": 50., "imported_mwh": 0.,
+                             "exported_mwh": 0., "imbalance_up": 50., "imbalance_down": 50.})
+        published = pd.Timestamp(Market.DAY_AHEAD.auction_gate(day.date())) + pd.Timedelta(minutes=30)
+        late = pd.Timestamp(Market.IDA3.auction_gate(day.date()))
+        auction_rows = pd.DataFrame({"da_price": 50., "ida_price": 500., "volume_report_issued_at": published,
+                                     "ida_published_at": late}, index=timeline)
+        estimates = np.full((len(timeline), 9), 51.)
+        scenarios = np.full((32, len(timeline)), 52.)
+        median = estimates[:, 4][None, :]
+        stage = (auction_rows, estimates, (np.ones(len(timeline)), 0., scenarios))
+        stages = {market: {day: stage} for market in (Market.IDA1, Market.IDA2, Market.IDA3)}
+        empty = np.zeros(len(timeline))
+        assumptions = AuctionAssumptions()
+
+        for skip in (True, False):
+            with self.subTest(skip=skip):
+                seen = []
+
+                def choose(market, times, position, anchor, quantiles, depth, paths):
+                    seen.append(market)
+                    self.assertTrue(times.equals(timeline))
+                    np.testing.assert_allclose(position, empty)
+                    np.testing.assert_allclose(anchor, 50.)
+                    np.testing.assert_allclose(quantiles, 51.)
+                    np.testing.assert_allclose(depth, 1.)
+                    np.testing.assert_allclose(paths, 52.)
+                    return None if skip and market == Market.IDA2 else median
+
+                with patch("bess_optimizer.rolling_continuous.bid_at_gate", return_value=(empty, empty, {}, late)) as auction:
+                    replay_day(rows, day, stages, {}, np.zeros(2), Battery(), TradingCosts(), assumptions,
+                               assumptions, make_solver("highs"), .1, 2., None, 2.,
+                               eligible_auctions=(Market.IDA2, Market.IDA3), auction_scenario_policy=choose)
+                self.assertEqual(seen, [Market.IDA2, Market.IDA3] if skip else [Market.IDA2])
+                np.testing.assert_array_equal(auction.call_args_list[0].args[1][2][2], median)
+                if not skip:
+                    self.assertEqual(auction.call_args_list[1].args[9], late)
+                    np.testing.assert_array_equal(auction.call_args_list[1].args[1][2][2], scenarios)
+
     def test_cost_aware_policy_attempts_physical_repair_even_at_high_prices(self):
         battery = Battery(4, 8, 4, 2, 1, 1)
         timeline = pd.date_range("2026-08-16T18:00:00Z", periods=17, freq="15min")
