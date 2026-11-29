@@ -209,6 +209,12 @@ Fit separate LightGBM models for each auction using `--fit-from runs/action_trai
 
 Replay a later period with `--model runs/action_models/model.json --incumbent runs/current_policy_daily.csv`. The incumbent CSV contains `date` and `net_eur` from the same replay assumptions with the median path at IDA2 and the original scenario set at IDA3. The replay compares the incumbent with learned switches in each auction separately and both together. It leaves at least three calendar days between the last training delivery and the first IDA2 gate because the imbalance archive lacks receipt times. These are research policies and require a fresh fit and evaluation for a new market or materially different asset.
 
+### Learn which quarter-hour bids are worth offering
+
+Use `python -m bess_optimizer.intraday_quarter_study` with the saved day-ahead run, market-access daily CSV, incumbent daily CSV and the same market archives. Set `--train-end`, `--calibration-end`, `--start`, and `--end` to divide the archive into fitting, calibration and replay periods. Choose policy pairs with `--variants current/current learned/current current/learned learned/learned`. Each pair lists IDA2 first. Use `recent` to calibrate to recent published price errors, `blend` to average the original and learned quantiles, or `learned-median` to use one path at the learned median.
+
+Each LightGBM model learns how far the quarter-hour clearing price tends to differ from the original median forecast. The predictors use earlier auction spreads only after publication. Quantiles and correlated scenarios use a later calibration block. The bids keep the original quote prices and volume caps. The optimizer uses the revised price scenarios to size bids across quarters after expected fees, physical costs, and charge recovery. It enforces the existing limits for arbitrary partial fills. Evaluate decisions on a separate date range after choosing the policy on the earlier replay. The cash ledger records net profit, bid counts, filled MWh and the common hindsight bounds. The forecast score file measures whether clearing prices cross each bid limit, with liquidity applied separately when the replay simulates fills.
+
 ### Replay coordination
 
 Create the November paired comparison with `python -m bess_optimizer.stack_study --test-start 2026-11-01 --output runs/day_ahead_stack_november --solver highs`, then run:
