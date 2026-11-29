@@ -118,6 +118,8 @@ def forecast(args):
     output = test[["date", "delivery_utc"]].copy()
     scores = {}
     series = {name: SERIES[name] for name in CAPACITY_PRICES} if args.capacity_gate else SERIES
+    if getattr(args, "afrr_only", False):
+        series = {name: cadence for name, cadence in series.items() if name.startswith("afrr_")}
     for name in series:
         history = frame
         extra = ()
@@ -148,9 +150,10 @@ def forecast(args):
         for q, level in quantiles:
             label = f"q{round(level * 100):02d}"
             output[f"{name}_{label}"] = estimate[:, q]
-    dispatch = pd.read_csv(args.baseline / "dispatch.csv")
-    dispatch = dispatch.loc[dispatch["strategy"].eq(STACK_LABELS[-1])].copy()
-    dispatch["delivery_utc"] = pd.to_datetime(dispatch["delivery_utc"], utc=True)
+    dispatch = pd.read_csv(args.baseline / "dispatch.csv", parse_dates=["date"])
+    strategy = "Median forecast" if source.get("market") == "Day-ahead" else STACK_LABELS[-1]
+    dispatch = dispatch.loc[dispatch["strategy"].eq(strategy) & dispatch["date"].between(first, last)].copy()
+    dispatch["delivery_utc"] = pd.to_datetime(dispatch["delivery_utc"], utc=True, format="mixed")
     dispatch = dispatch.sort_values("delivery_utc")
     start = dispatch.groupby("date")["soc_mwh"].shift().fillna(battery.initial_soc_mwh).to_numpy()
     net = (dispatch["exported_mwh"] - dispatch["imported_mwh"]).to_numpy() * 4
@@ -194,6 +197,7 @@ def main():
     screen.add_argument("--start", type=lambda text: date.fromisoformat(text).isoformat())
     screen.add_argument("--end", type=lambda text: date.fromisoformat(text).isoformat())
     screen.add_argument("--capacity-gate", action="store_true", help="Refresh capacity prices using observations before the reserve gate")
+    screen.add_argument("--afrr-only", action="store_true", help="Fit only aFRR prices, volumes and activation")
     args = parser.parse_args()
     if args.command == "download":
         if args.start > args.end:

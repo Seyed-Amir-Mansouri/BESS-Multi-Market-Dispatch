@@ -83,6 +83,18 @@ class FiveMarketBenchmarkTest(unittest.TestCase):
         self.assertEqual(timed.upper_eur, bound)
         self.assertTrue(timed.used_day_ahead_fallback)
 
+    def test_gurobi_time_limit_can_report_a_placeholder_without_an_incumbent(self):
+        result = SolverResults()
+        result.solver.termination_condition = TerminationCondition.maxTimeLimit
+        result.problem.upper_bound = 120.
+        result.problem.number_of_solutions = 0
+        result.solution.add()
+        model = Mock()
+        backend = Mock()
+        backend.solve.return_value = result
+        self.assertEqual(solve_benchmark_model(model, ("gurobi", backend)), BenchmarkSolution(None, 120.))
+        model.solutions.load_from.assert_not_called()
+
     def test_auction_only_profit_tightens_the_full_benchmark_lower_bound(self):
         prices = np.zeros(4)
         battery = Battery(charge_efficiency=1., discharge_efficiency=1.)

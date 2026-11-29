@@ -499,7 +499,7 @@ def solve_benchmark_model(model, solver, *, known_upper_eur=None):
         if known_upper_eur is None:
             raise RuntimeError(f"{name} did not certify a finite hindsight upper bound ({termination})")
         bound = known_upper_eur
-    if not len(result.solution):
+    if not len(result.solution) or getattr(result.problem, "number_of_solutions", None) == 0:
         return BenchmarkSolution(None, float(bound))
     model.solutions.load_from(result)
     feasible = float(pyo.value(model.objective))

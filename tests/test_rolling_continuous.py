@@ -80,6 +80,29 @@ class RollingContinuousTest(unittest.TestCase):
         np.testing.assert_allclose(prices[1], [-20., 45.])
         self.assertTrue(np.isnan(prices[[0, 2]]).all())
 
+    def test_market_access_skips_bidding_but_preserves_public_reopening_times(self):
+        day = pd.Timestamp("2026-08-16")
+        timeline = pd.DatetimeIndex(Market.DAY_AHEAD.periods(day.date()))
+        rows = pd.DataFrame({"delivery_utc": timeline, "price_eur_mwh": 50., "imported_mwh": 0.,
+                             "exported_mwh": 0., "imbalance_up": 50., "imbalance_down": 50.})
+        published = pd.Timestamp(Market.DAY_AHEAD.auction_gate(day.date())) + pd.Timedelta(minutes=30)
+        stages = {
+            market: {day: (pd.DataFrame({"da_price": 50., "volume_report_issued_at": published, "ida_published_at":
+                                       pd.Timestamp(market.auction_gate(day.date())) + pd.Timedelta(minutes=25)},
+                                       index=timeline), None, None)}
+            for market in (Market.IDA1, Market.IDA2, Market.IDA3)
+        }
+        empty = np.zeros(len(timeline))
+        assumptions = AuctionAssumptions()
+        with (patch("bess_optimizer.rolling_continuous.bid_at_gate", return_value=(empty, empty, {}, None)) as auction,
+              patch("bess_optimizer.rolling_continuous.replay_windows") as continuous):
+            replay_day(rows, day, stages, {}, np.zeros(2), Battery(), TradingCosts(), assumptions,
+                       assumptions, make_solver("highs"), .1, 2., RECENT, 2., eligible_auctions=(Market.IDA2,))
+        self.assertEqual(auction.call_count, 1)
+        self.assertEqual(auction.call_args.args[0], Market.IDA2)
+        self.assertEqual(continuous.call_count, 3)
+        self.assertEqual(continuous.call_args_list[0].args[5], stages[Market.IDA1][day][0]["ida_published_at"].iat[0])
+
     def test_cost_aware_policy_attempts_physical_repair_even_at_high_prices(self):
         battery = Battery(4, 8, 4, 2, 1, 1)
         timeline = pd.date_range("2026-08-16T18:00:00Z", periods=17, freq="15min")

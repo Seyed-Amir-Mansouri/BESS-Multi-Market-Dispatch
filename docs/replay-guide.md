@@ -179,6 +179,18 @@ python -m bess_optimizer.four_auction_benchmark --baseline runs/full_year_day_ah
 
 Set `--solver highs` to run without Gurobi. Use `--start` and `--end` to process blocks of delivery dates. Add the blocks' daily profits and benchmark bounds before calculating the gap. Both policies use the same asset, costs and auction fill rules. The result records the best feasible hindsight profit, its certified upper bound, and average strategy profit on the worst 10% of days.
 
+### Compare which auctions to enter
+
+`python -m bess_optimizer.market_access_study` starts with a saved day-ahead backtest and runs every combination of IDA1, IDA2 and IDA3, including day-ahead only. Give the day-ahead run an asset file with an `auction_assumptions` object so its dispatch accounts for the same scheduled import fee as the later auctions. Pass the same input archives to the comparison. The study checks their fingerprints against the saved forecast.
+
+```powershell
+python -m bess_optimizer.market_access_study --baseline runs/full_year_day_ahead `
+  --auctions data/fresh/omie_combined.csv --esios data/fresh/esios_combined.csv `
+  --gas data/fresh/mibgas_combined.csv --output runs/market_access_year --solver gurobi
+```
+
+Add `--archive` with continuous trade files for a ninth case with all auctions and continuous trading. Supply `--delivery-dates` as a JSON list of ISO dates to use the same dates across all cases. The saved day-ahead forecast supplies the opening commitment. Later schedules are optimized only at the auctions each case can enter. The daily CSV records model profit and both hindsight bounds in euros. Compare the sums across the same delivery dates.
+
 Create the November paired comparison with `python -m bess_optimizer.stack_study --test-start 2026-11-01 --output runs/day_ahead_stack_november --solver highs`, then run:
 
 ```powershell
