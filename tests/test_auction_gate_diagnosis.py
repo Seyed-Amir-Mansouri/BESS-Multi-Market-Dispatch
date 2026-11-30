@@ -3,13 +3,31 @@ import unittest
 import numpy as np
 import pandas as pd
 
-from bess_optimizer.auction_gate_diagnosis import realized_inputs, reveal_execution
-from bess_optimizer.dispatch import Battery, TradingCosts
+from bess_optimizer.auction_gate_diagnosis import day_ahead_price_factors, linked_day_ahead_plans, realized_inputs, reveal_execution
+from bess_optimizer.dispatch import Battery, TradingCosts, make_solver
 from bess_optimizer.five_market_benchmark import auction_opportunities
 from bess_optimizer.ida1 import AuctionAssumptions, estimate_bid_economics
 
 
 class AuctionGateDiagnosisTest(unittest.TestCase):
+    def test_day_ahead_factors_separate_spread_from_the_daily_price_level(self):
+        schedule = pd.DataFrame({"q50": [40., 45., 50.], "price_eur_mwh": [55., 70., 110.]})
+        factors = day_ahead_price_factors(schedule)
+        np.testing.assert_allclose(factors["level"], [65., 70., 75.])
+        np.testing.assert_allclose(factors["shape"], [30., 45., 85.])
+
+    def test_linked_day_ahead_plans_match_charge_at_block_edges(self):
+        days = pd.date_range("2026-04-01", periods=2)
+        sessions = {day: pd.DataFrame({"price_eur_mwh": [price] * 2, "duration_minutes": [15.] * 2})
+                    for day, price in zip(days, (5., 100.), strict=True)}
+        control = pd.DataFrame({"opening_soc_mwh": [1., 1.], "closing_soc_mwh": [1., 1.]}, index=days)
+        battery = Battery(usable_mwh=2., initial_soc_mwh=1., charge_efficiency=1., discharge_efficiency=1.)
+        plan = dict(linked_day_ahead_plans(days, sessions, control, battery, TradingCosts(), (.5, 1.5), make_solver("highs")))
+        self.assertAlmostEqual(plan[days[0]][1].initial_soc_mwh, 1.)
+        self.assertAlmostEqual(plan[days[0]][1].target_soc_mwh, 1.5)
+        self.assertAlmostEqual(plan[days[1]][1].initial_soc_mwh, 1.5)
+        self.assertAlmostEqual(plan[days[1]][1].target_soc_mwh, 1.)
+
     def test_execution_probe_retains_price_uncertainty_inside_executable_quote_limits(self):
         assumptions = AuctionAssumptions()
         forecasts = np.array([[10., 10.], [80., 80.], [200., 200.]])

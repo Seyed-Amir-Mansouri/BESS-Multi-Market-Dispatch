@@ -126,11 +126,37 @@ def control_day_plan(day, sessions, forward, last, stored, battery, costs, bound
     return scheduled, asset
 
 
-def known_day_ahead_plan(schedule, battery, costs, solver):
+def known_day_ahead_plan(schedule, battery, costs, solver, prices=None):
     """Reveal only today's day-ahead price while keeping the original linked charge target."""
     hours = schedule["duration_minutes"].to_numpy() / 60.
-    plan = solve_dispatch(schedule["price_eur_mwh"].to_numpy(), hours, battery, costs, solver)
+    clear = schedule["price_eur_mwh"].to_numpy() if prices is None else prices
+    plan = solve_dispatch(clear, hours, battery, costs, solver)
     return schedule.assign(imported_mwh=plan.imported_mwh, exported_mwh=plan.exported_mwh)
+
+
+def day_ahead_price_factors(schedule):
+    actual, forecast = schedule[["price_eur_mwh", "q50"]].to_numpy().T
+    level_error = np.median(actual) - np.median(forecast)
+    return {"level": forecast + level_error, "shape": actual - level_error, "price": actual}
+
+
+def linked_day_ahead_plans(days, sessions, control, battery, costs, bounds, solver, *, block_days=7):
+    """Choose overnight charge with known day-ahead prices and matched endpoints per block."""
+    for start in range(0, len(days), block_days):
+        block = days[start:start + block_days]
+        rows = pd.concat([sessions[day] for day in block])
+        endpoints = np.cumsum([len(sessions[day]) for day in block])
+        opening = float(control.at[block[0], "opening_soc_mwh"])
+        final = float(control.at[block[-1], "closing_soc_mwh"])
+        linked = replace(battery, initial_soc_mwh=opening, terminal_soc_mwh=final)
+        plan = solve_dispatch(rows["price_eur_mwh"].to_numpy(), rows["duration_minutes"].to_numpy() / 60.,
+                              linked, costs, solver, interim_soc_bounds=[(end - 1, *bounds) for end in endpoints[:-1]])
+        first = 0
+        for day, end in zip(block, endpoints, strict=True):
+            closing = float(plan.soc_mwh[end - 1])
+            daily = replace(battery, initial_soc_mwh=opening, terminal_soc_mwh=closing)
+            yield day, (sessions[day].assign(imported_mwh=plan.imported_mwh[first:end], exported_mwh=plan.exported_mwh[first:end]), daily)
+            first, opening = end, closing
 
 
 def run(args):
@@ -139,9 +165,10 @@ def run(args):
                               replay_window=(dates[0].date().isoformat(), dates[-1].date().isoformat()))
     metadata, _, inputs, hashes, imbalance, rows = baseline_rows(options)
     battery, costs, auction, bounds = asset_settings(metadata, None)
-    markets = AUCTIONS if args.four_auctions else MARKETS
+    full_control = args.four_auctions or args.day_ahead_factors
+    markets = AUCTIONS if full_control else MARKETS
     probes = (*PROBES, "execution") if args.four_auctions else PROBES
-    if args.four_auctions:
+    if full_control:
         verify_reference(args.control.parent, control, replay_contract(metadata, hashes, bounds, markets))
     da_costs = replace(costs, import_eur_mwh=costs.import_eur_mwh + auction.final_import_fee_eur_mwh)
     solver = make_solver(args.solver)
@@ -154,7 +181,9 @@ def run(args):
     np.testing.assert_allclose(actual, rows["price_eur_mwh"], atol=1e-8, rtol=0)
     forward = pd.Series(prices, index=timeline)
     sessions = dict(tuple(rows.groupby("date", sort=True)))
-    recovery = recovery_history(imbalance, inputs[0])
+    linked = (dict(linked_day_ahead_plans(wanted, sessions, control, battery, da_costs, bounds, solver))
+              if args.day_ahead_factors else {})
+    recovery = None if args.day_ahead_factors else recovery_history(imbalance, inputs[0])
     data, features, outcomes = [], [], []
 
     for day in wanted:
@@ -164,7 +193,7 @@ def run(args):
         opportunities = {market: {item.period: item for item in auction_opportunities(
             stages[market][day], timeline, battery, auction)} for market in markets}
 
-        def replay(probe_market=None, probe=None, market_data=None, *, day_plan=scheduled):
+        def replay(probe_market=None, probe=None, market_data=None, *, day_plan=scheduled, day_asset=asset):
             observed = {}
 
             def paths(market, times, position, anchor, estimates, depth, scenarios):
@@ -186,16 +215,28 @@ def run(args):
                 return replace(economics, buy_cap=np.minimum(economics.buy_cap, buy),
                                sell_cap=np.minimum(economics.sell_cap, sell)), risk
 
-            result, _ = replay_day(day_plan, day, stages, {}, np.zeros(2), asset, costs, auction, auction, solver,
+            result, _ = replay_day(day_plan, day, stages, {}, np.zeros(2), day_asset, costs, auction, auction, solver,
                                    metadata["risk_weight"], TOLERANCE_MWH, None, 0., eligible_auctions=markets,
                                    auction_scenario_policy=paths, auction_economics_policy=cap if probe is not None else None)
-            verify_dispatch(result, day, opportunities, asset, eligible_auctions=markets)
+            verify_dispatch(result, day, opportunities, day_asset, eligible_auctions=markets)
             return result, observed
 
         baseline, known = replay()
         original_profit = float(baseline["net_eur"].sum())
         if abs(original_profit - stored["net_eur"]) >= .02:
             raise ValueError(f"{day:%Y-%m-%d}: cannot reproduce the current strategy's settled cash")
+        if args.day_ahead_factors:
+            plans = {name: (known_day_ahead_plan(scheduled, asset, da_costs, solver, prices), asset)
+                     for name, prices in day_ahead_price_factors(scheduled).items()}
+            plans["price_flexible_overnight"] = linked[day]
+            for name, (plan, probe_asset) in plans.items():
+                traded, _ = replay(day_plan=plan, day_asset=probe_asset)
+                net = float(traded["net_eur"].sum())
+                data.append({"date": day.date().isoformat(), "market": Market.DAY_AHEAD, "probe": name,
+                             "current_eur": original_profit, "probe_eur": net, "gain_eur": net - original_profit,
+                             "opening_soc_mwh": probe_asset.initial_soc_mwh, "closing_soc_mwh": probe_asset.target_soc_mwh})
+            print(f"{day:%Y-%m-%d}: checked day-ahead price shape and overnight charge", flush=True)
+            continue
         if args.four_auctions:
             actual_plan = known_day_ahead_plan(scheduled, asset, da_costs, solver)
             traded, _ = replay(day_plan=actual_plan)
@@ -233,14 +274,17 @@ def run(args):
 
     daily = pd.DataFrame(data)
     report = {"dates": wanted.strftime("%Y-%m-%d").tolist(), "market_inputs_sha256": hashes, "solver": solver[0],
-              "markets": [Market.DAY_AHEAD, *markets] if args.four_auctions else list(markets), "probes": list(probes)}
+              "markets": [Market.DAY_AHEAD, *markets] if full_control else list(markets), "probes": list(daily["probe"].unique())}
     if args.four_auctions:
         report["day_ahead_probe"] = "today's realized price with fixed opening and closing charge"
+    if args.day_ahead_factors:
+        report["overnight_probe"] = "known day-ahead prices in linked seven-day blocks, common endpoints and charge limits"
     gate_data = (pd.concat(features, ignore_index=True) if features
                  else pd.DataFrame(columns=["date", "market", "delivery_utc", "gate_utc"]))
     atomic_write(args.output / "daily.csv", daily.to_csv(index=False).encode())
     atomic_write(args.output / "gate_inputs.csv", gate_data.to_csv(index=False).encode())
-    atomic_write(args.output / "outcomes.csv", pd.concat(outcomes, ignore_index=True).to_csv(index=False).encode())
+    if outcomes:
+        atomic_write(args.output / "outcomes.csv", pd.concat(outcomes, ignore_index=True).to_csv(index=False).encode())
     atomic_write(args.output / "diagnosis.json", json.dumps(report, indent=2).encode())
 
 
@@ -252,7 +296,9 @@ def main():
         parser.add_argument(f"--{key}", type=Path)
     parser.add_argument("--start")
     parser.add_argument("--end")
-    parser.add_argument("--four-auctions", action="store_true", help="Test day-ahead and all three intraday auctions on the matched control")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--four-auctions", action="store_true", help="Test day-ahead and all three intraday auctions on the matched control")
+    mode.add_argument("--day-ahead-factors", action="store_true", help="Separate day-ahead price level, shape and linked charge decisions")
     parser.add_argument("--solver", choices=("gurobi", "highs"), default="gurobi")
     run(parser.parse_args())
 
