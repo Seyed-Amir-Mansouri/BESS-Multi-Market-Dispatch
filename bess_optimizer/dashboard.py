@@ -1436,22 +1436,20 @@ def auction_forecast_holdout() -> None:
     chart(px.line(selected.rename(columns=labels), x="date", y=list(labels.values())), y="Cumulative after-cost profit (€)")
 
 
-def auction_inventory_comparison() -> None:
+def auction_policy_comparison(filename, title, names) -> None:
     reports = {path: json.loads(path.read_text(encoding="utf-8"))
-               for path in (ROOT / "runs").rglob("auction_rule_comparison.json")}
+               for path in (ROOT / "runs").rglob(filename)}
     if not reports:
         return
-    with st.expander("IDA2 and IDA3 bidding rules", expanded=True):
+    with st.expander(title, expanded=True):
         periods = sorted(reports, key=lambda path: (reports[path]["days"], reports[path]["dates"]), reverse=True)
         selected = st.selectbox("Bidding rule test dates", periods,
-                                format_func=lambda path: " to ".join(reports[path]["dates"]))
+                                format_func=lambda path: " to ".join(reports[path]["dates"]), key=f"{filename}-period")
         report = reports[selected]
         markets = ", ".join("Day-ahead" if name == "DA" else name for name in report["markets"])
         lower, upper = map(money, report["perfect_foresight_eur"])
         st.caption(f"{markets} · {report['days']} days · Perfect foresight {lower}–{upper}. "
                    "Fills and after-cost profits are simulated.")
-        names = {"current": "Current strategy", "ida2-import-offsets": "IDA2 charge offsets",
-                 "ida3-evening-offsets-directional": "IDA3 evening charge and recovery", "combined": "Both rules"}
         rows = []
         for name, result in report["results"].items():
             gap_low, gap_high = result["gap_percent"]
@@ -1459,6 +1457,8 @@ def auction_inventory_comparison() -> None:
                          "Change vs current": result["gain_eur"], "Gap to perfect foresight": f"{gap_low:.2f}%–{gap_high:.2f}%",
                          "Worst 10% of days": result["worst_10pct_inventory_adjusted_eur"],
                          "Months with higher profit": result["positive_months"]})
+            if "runtime_seconds" in result:
+                rows[-1]["Replay time (s)"] = result["runtime_seconds"]
         st.dataframe(pd.DataFrame(rows), width="stretch", hide_index=True, column_config={
             "Net profit": st.column_config.NumberColumn(format="€%.2f"),
             "Change vs current": st.column_config.NumberColumn(format="€%.2f"),
@@ -1467,7 +1467,7 @@ def auction_inventory_comparison() -> None:
         })
         policies = [name for name in report["results"] if name != "current"]
         rule = st.selectbox("Rule for monthly comparison", policies, index=len(policies) - 1,
-                            format_func=lambda name: names.get(name, name))
+                            format_func=lambda name: names.get(name, name), key=f"{filename}-monthly-rule")
         monthly = pd.Series(report["results"][rule]["monthly_gain_eur"], name="change_eur").rename_axis("month").reset_index()
         monthly["outcome"] = monthly["change_eur"].ge(0).map({True: "Gain", False: "Loss"})
         figure = px.bar(monthly, x="month", y="change_eur", color="outcome",
@@ -1475,7 +1475,16 @@ def auction_inventory_comparison() -> None:
         chart(figure, x="Delivery month", y="Monthly change vs current (€)", height=260)
 
 
+def auction_inventory_comparison() -> None:
+    names = {"current": "Current strategy", "ida2-import-offsets": "IDA2 charge offsets",
+             "ida3-evening-offsets-directional": "IDA3 evening charge and recovery", "combined": "Both rules"}
+    auction_policy_comparison("auction_rule_comparison.json", "IDA2 and IDA3 bidding rules", names)
+
+
 def profit_gap() -> None:
+    names = {"current": "Current strategy", "fixed_adjustment": "Fixed adjustment", "reviewer": "Learned bid reviewer",
+             "lsmc": "LSMC", "combined": "LSMC and bid reviewer"}
+    auction_policy_comparison("auction_learning_comparison.json", "Auction bidding models", names)
     auction_inventory_comparison()
     energy_tax_comparison()
     auction_quote_comparison()

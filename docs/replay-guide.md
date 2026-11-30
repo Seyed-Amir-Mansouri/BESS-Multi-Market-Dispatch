@@ -271,6 +271,8 @@ Run `auction_learning_study train --development DEV_DIRS --output MODEL_DIR`, li
 
 The `paths` command takes the same inputs as `collect` and saves a development archive of aligned intraday price ranks and volume shocks. A path uses the same historical day across all its auctions and delivery quarters. The sampler excludes histories published at or after the decision gate and uses the current forecast to set the price and volume levels.
 
+The first fitted reviewer covered IDA2 and IDA3. The development archive contained 11 days with proposed IDA1 bids, below the 40-day minimum for its own model. Across the four-auction replay from May 1 through October 31, 2026, the reviewer earned €1,053,806.25 after costs, €70.14 less than the current strategy. Average profit across the worst tenth of days, including carried charge, fell from €2,866.04 to €2,864.68. On November 1–23, net profit improved by €23.40 and the worst-day average was €972.93 for both strategies. The reviewer remains experimental. Open **Auction bidding models** in the dashboard's **Profit gap** tab to compare the dates, shared hindsight bounds and monthly results.
+
 ### Replay coordination
 
 Create the November paired comparison with `python -m bess_optimizer.stack_study --test-start 2026-11-01 --output runs/day_ahead_stack_november --solver highs`, then run:
