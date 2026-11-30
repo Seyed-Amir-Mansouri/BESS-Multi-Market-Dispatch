@@ -112,6 +112,7 @@ class AuctionContinuation:
     hours: np.ndarray
     prices_eur_mwh: np.ndarray
     final_soc_mwh: float
+    revision_buffer_eur: float | None = None
 
 
 def bid_limits(median, side, assumptions):
@@ -205,6 +206,7 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
     target = battery.target_soc_mwh
     model = battery_model(hours, battery, costs=costs)
     future_profit = 0.
+    revision_cost = 0.
     if continuation is not None:
         low, high = continuation.overnight_bounds_mwh
         future_hours = np.asarray(continuation.hours, dtype=float)
@@ -219,6 +221,16 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
         model.overnight_soc = pyo.Var(bounds=(low, high))
         model.target_limits = pyo.ConstraintList()
         target = model.overnight_soc
+        buffer = continuation.revision_buffer_eur
+        if buffer is not None:
+            if not isfinite(buffer) or buffer <= 0:
+                raise ValueError("The overnight revision buffer must be positive")
+            previous = battery.target_soc_mwh
+            model.revise_target = pyo.Var(domain=pyo.Binary)
+            model.target_limits.add(target - previous <= (high - previous) * model.revise_target)
+            model.target_limits.add(previous - target <= (previous - low) * model.revise_target)
+            # Both branches use the same present bids, recovery costs and forward forecast.
+            revision_cost = buffer * model.revise_target
         next_asset = replace(battery, terminal_soc_mwh=continuation.final_soc_mwh)
         next_costs = replace(costs, import_eur_mwh=costs.import_eur_mwh + assumptions.final_import_fee_eur_mwh)
         model.tomorrow = pyo.Block(concrete=True)
@@ -388,7 +400,7 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
         )
         expected_cash -= economics.minimum_margin_eur_mwh * expected_volume
     model.objective = pyo.Objective(expr=expected_cash - physical_cost(model, costs, assumptions.final_import_fee_eur_mwh)
-                                    + future_profit,
+                                    + future_profit - revision_cost,
                                     sense=pyo.maximize)
     if quote_options:
         name, backend = solver
@@ -408,6 +420,14 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
         model.solutions.load_from(result)
     else:
         load_solution(model, solver)
+    if (continuation is not None and continuation.revision_buffer_eur is not None
+            and pyo.value(model.revise_target) < .5):
+        # Use the original bid tie-break at the retained target.
+        if quote_audit is not None:
+            quote_audit["closing_target_mwh"] = battery.target_soc_mwh
+        return make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, economics, risk_weight,
+                         max_terminal_error_mwh, recovery_start=recovery_start, reserve=reserve,
+                         quote_options=quote_options, quote_audit=quote_audit, quote_seconds=quote_seconds)
     if continuation is not None and quote_audit is not None:
         quote_audit["closing_target_mwh"] = float(np.clip(pyo.value(target), low, high))
     net = np.array([pyo.value(model.sell[t] - model.buy[t]) for t in model.period])

@@ -46,6 +46,26 @@ class OvernightTargetStudyTest(unittest.TestCase):
         physical = dispatch_after_fills(schedule, hours, replace(battery, terminal_soc_mwh=5.), solver, first_period=3)
         np.testing.assert_allclose(physical.soc_mwh, [4., 4., 4., 5.])
 
+    def test_revision_requires_the_buffer_after_forecast_recovery_cost(self):
+        battery = Battery(4., 4., 8., 4., 1., 1.)
+        solver = make_solver("highs")
+        costs, assumptions = TradingCosts(wear_eur_mwh_discharged=0.), AuctionAssumptions()
+        hours = np.full(4, .25)
+        quantiles = np.full((4, 9), 5.)
+        baseline = scheduled_dispatch(np.zeros(4), hours, battery, solver)
+        economics = estimate_bid_economics(np.full(4, 5.), quantiles, quantiles[:, 4][None, :], np.zeros((4, 2)),
+                                          (0., 0.), battery, costs, assumptions)
+        # Charging one MWh today has a forecast value of €100 tomorrow and a €5 recovery cost.
+        future = AuctionContinuation((0., 8.), hours, np.full(4, 100.), 4.)
+        for buffer, target in ((94., 5.), (96., 4.)):
+            with self.subTest(buffer=buffer):
+                audit = {}
+                bids, _ = make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, economics,
+                                   max_terminal_error_mwh=2., recovery_start=3, quote_audit=audit,
+                                   continuation=replace(future, revision_buffer_eur=buffer))
+                np.testing.assert_equal(bids, 0.)
+                self.assertAlmostEqual(audit["closing_target_mwh"], target)
+
     def test_hindsight_can_change_the_target_at_an_auction_even_with_no_executable_lots(self):
         battery = Battery(4., 4., 8., 4., 1., 1.)
         costs = TradingCosts(wear_eur_mwh_discharged=0.)

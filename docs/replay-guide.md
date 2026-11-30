@@ -169,6 +169,8 @@ Run `python -m bess_optimizer.overnight_target_study` with the day-ahead baselin
 
 At each eligible gate, the optimizer chooses the target and bids together. It values the target using a forecast of next-day energy prices. The forecast uses earlier day-ahead and intraday prices with verified publication before that gate. The battery must be able to restore the selected charge after any combination of partial fills. The final delivery day uses the common closing charge. The ledger shows each target change, realized net profit, and daily profit after valuing the energy carried overnight.
 
+Add `--revision-buffer-eur 25` to also test selective updates. The optimizer uses the same forward forecast in both choices and changes the target only if the expected improvement after fees, wear and recovery covers the buffer. Reported profit uses the replay's realized settlement and costs. Use `--replay-window FIRST LAST` for a development period and `--strategies selective_target` to test one buffer at a time. Choose the buffer on earlier dates and use it in the later replay.
+
 Run the study with `--benchmark FIRST LAST` to bound perfect foresight on any contiguous part of the reference replay. The default solves two-day blocks under the same overnight range and allows target changes at the same eligible gates. Add the feasible and upper bounds across the blocks before computing the gap. For a split run, cover each date once and confirm that both the charge and the value assigned at each split carry through to the following block.
 
 ## Profit gap and coordination tests
