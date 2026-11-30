@@ -251,7 +251,7 @@ def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, c
                risk, tolerance, mode, slippage, *, reserve=None, reserve_known_at=None, ida1_snapshot=None,
                recovery_start=None, activation_observer=None, quote_quantiles=(), quote_seconds=5., price_model=None,
                continuous_quote_seconds=2., eligible_auctions=AUCTIONS, auction_economics_policy=None,
-               auction_scenario_policy=None):
+               auction_scenario_policy=None, auction_continuations=None):
     timeline = pd.DatetimeIndex(rows["delivery_utc"])
     if not timeline.equals(pd.DatetimeIndex(Market.DAY_AHEAD.periods(day.date()))):
         raise ValueError(f"Incomplete delivery schedule for {day:%Y-%m-%d}")
@@ -275,6 +275,8 @@ def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, c
             raise ValueError("The charge observer requires the cleared reserve used by the replay")
     if (mode == CALIBRATED) != (price_model is not None):
         raise ValueError("Calibrated continuous replay requires its fitted price model")
+    if auction_continuations and (mode or reserve is not None or activation_observer is not None):
+        raise ValueError("Overnight target revisions are available for the energy auction replay")
     if reserve is not None:
         recovery_start = max(recovery_start, reserve.recovery_start)
         if reserve_known_at is None:
@@ -318,7 +320,11 @@ def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, c
                 quote_quantiles=quote_quantiles,
                 quote_seconds=quote_seconds,
                 economics_policy=auction_economics_policy,
+                continuation=None if auction_continuations is None else auction_continuations.get(market),
             )
+        target = new_ledger.get(f"{market.lower()}_target_soc_mwh")
+        if target is not None:
+            battery = replace(battery, terminal_soc_mwh=target)
         schedule += fill
         cash += value
         auction_ledger.update(new_ledger)
@@ -344,6 +350,8 @@ def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, c
     labels = {"bid_mw": "continuous_bid_mw", "filled_mwh": "continuous_filled_mwh", "trade_eur": "continuous_trade_eur",
               "fee_eur": "continuous_fee_eur", "revenue_tax_eur": "continuous_revenue_tax_eur"}
     data = rows.assign(**physical, **auction_ledger, strategy=mode or STACK_LABELS[-1])
+    if auction_continuations is not None:
+        data["closing_target_mwh"] = battery.target_soc_mwh
     if entries:
         grouped = pd.DataFrame(entries).groupby("delivery_utc")
         data = data.assign(**{label: grouped[key].sum().reindex(timeline, fill_value=0).to_numpy() for key, label in labels.items()},

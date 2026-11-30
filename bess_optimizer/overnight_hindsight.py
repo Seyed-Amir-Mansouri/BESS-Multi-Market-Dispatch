@@ -34,6 +34,7 @@ class DeliveryDay:
     opening_mwh: float
     closing_mwh: float
     net_eur: float
+    revisable_overnight_bounds: tuple[float, float] | None = None
 
 
 def linked_model(days, bounds, battery, costs, fee, tolerance, solver, *, fractional_lots=False,
@@ -49,6 +50,7 @@ def linked_model(days, bounds, battery, costs, fee, tolerance, solver, *, fracti
             tolerance, asset, costs, fee, solver, fractional_lots=fractional_lots,
             opening_bounds=bounds if i or opening_mark is not None else None,
             closing_bounds=bounds if i < len(days) - 1 or closing_mark is not None else None,
+            revisable_overnight_bounds=day.revisable_overnight_bounds,
         )
         model.day[i].transfer_attributes_from(block)
         if i:
@@ -63,10 +65,12 @@ def linked_model(days, bounds, battery, costs, fee, tolerance, solver, *, fracti
     return model
 
 
-def compare(days, block_days, bounds, battery, costs, fee, tolerance, solver, *, fractional_lots=False):
+def compare(days, block_days, bounds, battery, costs, fee, tolerance, solver, *, fractional_lots=False,
+            opening_mark=None, closing_mark=None):
     """Join feasible blocks and sum dual bounds with canceling boundary charges."""
     cuts = {i: float(np.median(days[i].prices[:16])) * battery.discharge_efficiency
             for i in range(block_days, len(days), block_days)}
+    cuts[0], cuts[len(days)] = opening_mark, closing_mark
     records = []
     shared = (bounds, battery, costs, fee, tolerance, solver)
     for start in range(0, len(days), block_days):

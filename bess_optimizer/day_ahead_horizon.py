@@ -11,6 +11,7 @@ import pandas as pd
 import pyomo.environ as pyo
 
 from .auction_calibration import WINDOW_DAYS
+from .auction_history import confirmed_issues, gate_times
 from .day_ahead_recourse import paired_history, solve_recourse
 from .day_ahead_study import (
     DAY_AHEAD_RISK, PUBLISHED_SHAPE, RECENT_SHAPE, SCENARIOS, confirmed_prices, fitted_shape, published_history,
@@ -41,10 +42,32 @@ REFERENCE = "Perfect foresight"
 FORWARD_FEATURES = ("quarter", "weekday", "year_sin", "year_cos", "lag_2d", "lag_7d", "lag_14d", "previous_week_mean")
 
 
-def forward_forecast(inputs, settings, timeline):
+def previous_intraday_spread(history, auctions, decision):
+    preceding = Market.IDA1 if decision == Market.IDA2 else Market.IDA2
+    earlier = auctions.loc[auctions["market"].eq(preceding) & auctions["status"].eq("cleared")].copy()
+    local = pd.to_datetime(earlier["delivery_utc"], utc=True, format="mixed").dt.tz_convert(MADRID)
+    earlier["date"] = local.dt.tz_localize(None).dt.normalize()
+    earlier["quarter"] = local.dt.hour * 4 + local.dt.minute // 15
+    earlier["issued"] = confirmed_issues(earlier["volume_report_issued_at"], gate_times(earlier["date"], preceding))
+    prices = earlier.dropna(subset=["issued"]).groupby(["date", "quarter"]).agg(
+        price=("price_eur_mwh", "mean"), issued=("issued", "max")
+    )
+    yesterday = history["date"] - pd.Timedelta(days=1)
+    matching = prices.reindex(pd.MultiIndex.from_arrays([yesterday, history["quarter"]])).reset_index(drop=True)
+    known_price = matching["price"].where(matching["issued"].lt(gate_times(yesterday, decision)))
+    return known_price.to_numpy() - history["lag_1d"].to_numpy()
+
+
+def forward_forecast(inputs, settings, timeline, *, as_of=Market.DAY_AHEAD):
     history = feature_frame(*inputs, as_of=Market.DAY_AHEAD)
-    history = history.assign(**verified_day_ahead_lags(history, Market.DAY_AHEAD, lead_days=1),
+    history = history.assign(**verified_day_ahead_lags(history, as_of, lead_days=1),
                              known_at=confirmed_prices(history))
+    features = list(FORWARD_FEATURES)
+    if as_of != Market.DAY_AHEAD:
+        if as_of not in (Market.IDA2, Market.IDA3):
+            raise ValueError("Intraday forward forecasts support the second and third auctions")
+        history["previous_intraday_spread"] = previous_intraday_spread(history, inputs[0], as_of)
+        features.extend(("lag_1d", "previous_intraday_spread"))
     history["anchor"] = history["previous_week_mean"].fillna(0.)
     next_day = pd.Timedelta(days=1)
     train_end, calibration_end = (pd.Timestamp(settings[key]) for key in ("train_end", "calibration_end"))
@@ -52,11 +75,11 @@ def forward_forecast(inputs, settings, timeline):
     model = lgb.train({"objective": "quantile", "alpha": 0.5, "verbosity": -1, "learning_rate": 0.045,
                        "num_leaves": 31, "min_data_in_leaf": 60, "num_threads": 2, "seed": 2026,
                        "deterministic": True, "force_col_wise": True},
-                      lgb.Dataset(train[list(FORWARD_FEATURES)], label=train["price_eur_mwh"] - train["anchor"]),
+                      lgb.Dataset(train[features], label=train["price_eur_mwh"] - train["anchor"]),
                       num_boost_round=220)
-    error = calibration["price_eur_mwh"] - calibration["anchor"] - model.predict(calibration[list(FORWARD_FEATURES)], num_threads=2)
+    error = calibration["price_eur_mwh"] - calibration["anchor"] - model.predict(calibration[features], num_threads=2)
     rows = history.set_index("delivery_utc").loc[timeline]
-    prices = rows["anchor"].to_numpy() + model.predict(rows[list(FORWARD_FEATURES)], num_threads=2) + error.median()
+    prices = rows["anchor"].to_numpy() + model.predict(rows[features], num_threads=2) + error.median()
     return prices, rows["price_eur_mwh"].to_numpy(), audit
 
 

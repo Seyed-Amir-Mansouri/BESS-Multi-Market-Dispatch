@@ -145,7 +145,7 @@ def fit_auction(auctions, esios, gas, market, archive, settings, *, weather=None
 def auction_order(stage, timeline, schedule, battery, costs, assumptions, solver, risk_weight,
                   max_terminal_error_mwh=None, *, acceptance_quantile=None, recovery_start=None, reserve=None,
                   correction=None, quote_quantiles=(), quote_audit=None, quote_seconds=5., market="IDA1",
-                  economics_policy=None):
+                  economics_policy=None, continuation=None):
     rows, estimate, (volume, premium, paths) = stage
     positions = timeline.get_indexer(rows.index)
     if (positions < 0).any():
@@ -176,12 +176,12 @@ def auction_order(stage, timeline, schedule, battery, costs, assumptions, solver
         quotes = tuple(economics_policy(market, option, base_risk_weight)[0] for option in quotes)
     return make_bids(current, hours, full_estimate, battery, costs, assumptions, solver,
                      economics, risk_weight, max_terminal_error_mwh, recovery_start=recovery_start, reserve=reserve,
-                     quote_options=quotes, quote_audit=quote_audit, quote_seconds=quote_seconds)
+                     quote_options=quotes, quote_audit=quote_audit, quote_seconds=quote_seconds, continuation=continuation)
 
 
 def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, solver, risk_weight, prior_issue,
                 max_terminal_error_mwh=None, *, acceptance_quantile=None, order_policy=None, recovery_start=None, reserve=None,
-                activation_observer=None, quote_quantiles=(), quote_seconds=5., economics_policy=None):
+                activation_observer=None, quote_quantiles=(), quote_seconds=5., economics_policy=None, continuation=None):
     rows, _, inputs = stage
     positions = timeline.get_indexer(rows.index)
     if (positions < 0).any():
@@ -210,7 +210,7 @@ def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, 
                                             recovery_start=recovery_start, reserve=reserve,
                                             correction=activation_observer if corrective else None,
                                             quote_quantiles=quote_quantiles, quote_audit=quote_audit, quote_seconds=quote_seconds,
-                                            market=market, economics_policy=economics_policy)
+                                            market=market, economics_policy=economics_policy, continuation=continuation)
             if order_policy is not None:
                 proposed, limits = order_policy(market, timeline, schedule, offered, limits)
                 if reserve is not None:
@@ -245,6 +245,8 @@ def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, 
               f"{prefix}_position_known_at": prior_issue}
     if quote_quantiles:
         ledger[f"{prefix}_quote_solver_status"] = quote_audit.get("status", "no quote solve")
+    if continuation is not None:
+        ledger[f"{prefix}_target_soc_mwh"] = quote_audit.get("closing_target_mwh", battery.target_soc_mwh)
     return fills, trade - fees - tax, ledger, prior_issue
 
 

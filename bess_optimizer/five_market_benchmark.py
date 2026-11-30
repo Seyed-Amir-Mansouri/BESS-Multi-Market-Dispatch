@@ -226,7 +226,8 @@ def reserve_meter(model, t, scheduled, fractions, calls, export_first, battery, 
 
 def build_benchmark(prices, up, down, batches, recovery_start, tolerance, battery, costs, import_fee, solver,
                     *, fixed_day_ahead=None, fractional_lots=False, fixed_reserve=None, joint_reserve=None,
-                    opening_bounds=None, closing_bounds=None, minimum_day_ahead_fill=1., day_ahead_recovery_periods=None):
+                    opening_bounds=None, closing_bounds=None, minimum_day_ahead_fill=1., day_ahead_recovery_periods=None,
+                    revisable_overnight_bounds=None):
     """Build one day of realized trading and expose its charge endpoints for linking."""
     if (opening_bounds is not None or closing_bounds is not None) and (fixed_day_ahead is not None or fixed_reserve is not None):
         raise ValueError("Variable charge endpoints require a free day-ahead schedule")
@@ -234,6 +235,12 @@ def build_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
             or any(t >= recovery_start for t, _ in joint_reserve.menus)
             or opening_bounds is not None or closing_bounds is not None):
         raise ValueError("Joint capacity hindsight needs free energy bids, known charge endpoints and reserve-free recovery")
+    if revisable_overnight_bounds is not None:
+        low_soc, high_soc = revisable_overnight_bounds
+        if (any(stage is not None for stage in (fixed_day_ahead, fixed_reserve, joint_reserve))
+                or minimum_day_ahead_fill != 1. or not 0 <= low_soc <= high_soc <= battery.usable_mwh
+                or any(batch.market not in (Market.IDA1, Market.IDA2, Market.IDA3) for batch in batches)):
+            raise ValueError("Overnight target revisions require a free energy auction benchmark")
     periods = len(prices)
     hours = np.full(periods, 0.25)
     model = pyo.ConcreteModel()
@@ -248,6 +255,7 @@ def build_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
         target = model.soc[periods - 1]
     else:
         target = battery.target_soc_mwh
+    stage_target = target
     max_buy, max_sell = battery.import_mw / 4, battery.export_mw / 4
     if fixed_reserve is not None:
         if fixed_day_ahead is not None or fixed_reserve.award_mw[recovery_start:].any():
@@ -260,8 +268,11 @@ def build_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
     elif fixed_day_ahead is None:
         model.da = pyo.Block(concrete=True)
         model.da.transfer_attributes_from(battery_model(hours, battery, opening_soc=opening,
-                                                        fix_terminal=closing_bounds is None))
-        if closing_bounds is not None:
+                                                        fix_terminal=closing_bounds is None and revisable_overnight_bounds is None))
+        if revisable_overnight_bounds is not None:
+            stage_target = model.da.soc[periods - 1]
+            stage_target.bounds = revisable_overnight_bounds
+        elif closing_bounds is not None:
             model.da.closing_soc = pyo.Constraint(expr=model.da.soc[periods - 1] == target)
         add_day_ahead_fill_guard(model.da, hours, battery, minimum_day_ahead_fill, day_ahead_recovery_periods,
                                 start=opening, target=target)
@@ -353,10 +364,18 @@ def build_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
                 trading_profit += LOT_MWH * unit_cash * block.tier_lots[key]
         total_lots = sum(block.buy.values()) + sum(block.sell.values())
         max_lots = sum(block.buy[t].ub + block.sell[t].ub for t in orders)
+        if revisable_overnight_bounds is not None:
+            block.target_soc = pyo.Var(bounds=revisable_overnight_bounds)
+            expected_target = stage_target
+            stage_target = block.target_soc
         for release, submitted in pending_auctions:
             if pd.isna(release) or release >= batch.time:
                 block.choice.add(total_lots <= max_lots * (1 - submitted))
-        if batch.result_at is not None:
+                if revisable_overnight_bounds is not None:
+                    allowed_change = (high_soc - low_soc) * (1 - submitted)
+                    block.choice.add(stage_target - expected_target <= allowed_change)
+                    block.choice.add(expected_target - stage_target <= allowed_change)
+        if batch.result_at is not None and orders:
             block.submitted = pyo.Var(domain=pyo.Binary)
             block.choice.add(total_lots <= max_lots * block.submitted)
             pending_auctions.append((batch.result_at, block.submitted))
@@ -402,7 +421,7 @@ def build_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
             guard_capacity(block, model.capacity, {t: exports[t] - imports[t] for t in affected_reserve}, affected_reserve,
                            max_buy, max_sell, availability="award", allow_mode_switch=joint_reserve.allow_mode_switch)
 
-        first = min(orders)
+        first = min(orders, default=periods)
         affected = range(first, periods)
         block.soc = pyo.Var(affected, bounds=(0, battery.usable_mwh))
         block.inventory = pyo.ConstraintList()
@@ -412,16 +431,18 @@ def build_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
             block.inventory.add(block.soc[t] == previous_soc + delta)
             previous_soc = block.soc[t]
             inventory[t] = previous_soc
-        end = block.soc[periods - 1]
+        end = inventory[-1]
         block.end_margin = pyo.ConstraintList()
-        block.end_margin.add(end >= target - tolerance)
-        block.end_margin.add(end <= target + tolerance)
-        if recovery_start > first:
+        block.end_margin.add(end >= stage_target - tolerance)
+        block.end_margin.add(end <= stage_target + tolerance)
+        if recovery_start > first or (recovery_start and revisable_overnight_bounds is not None):
             remaining = hours[recovery_start:].sum()
-            checkpoint = block.soc[recovery_start - 1]
-            block.end_margin.add(checkpoint >= target - remaining * battery.import_mw * battery.charge_efficiency)
-            block.end_margin.add(checkpoint <= target + remaining * battery.export_mw / battery.discharge_efficiency)
+            checkpoint = inventory[recovery_start - 1]
+            block.end_margin.add(checkpoint >= stage_target - remaining * battery.import_mw * battery.charge_efficiency)
+            block.end_margin.add(checkpoint <= stage_target + remaining * battery.export_mw / battery.discharge_efficiency)
 
+    if revisable_overnight_bounds is not None:
+        model.target_delivery = pyo.Constraint(expr=stage_target == target)
     if joint_reserve is not None:
         if not reserve_ready:
             before_awards()

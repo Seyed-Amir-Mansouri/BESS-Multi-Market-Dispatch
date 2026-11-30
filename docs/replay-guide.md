@@ -163,6 +163,14 @@ Run `python -m bess_optimizer.overnight_hindsight --replay runs/overnight_cash_a
 
 For the August 1–16 comparison, generate a horizon report ending August 16 and use `--recovery-quarters 8` when preparing both reserve plans. This matches the energy replay's late recovery window. After running both reserve replays with `--soc-feedback`, use `python -m bess_optimizer.overnight_reserve --reset runs/overnight_reserve_august_reset --carry runs/overnight_reserve_august_carry --output runs/overnight_replay_august`. The report pairs the same delivery date, historical utilization profile and within-quarter activation order. It tests whether each policy delivers and reaches its target. Cash uses days where both policies pass under both activation orders. The comparison measures incremental reserve cash against each policy's energy-only cash on the same dates, with the same charge endpoints. This accounts for energy carried across days when only a subset of reserve cases can be compared.
 
+### Revise the overnight target in intraday auctions
+
+Run `python -m bess_optimizer.overnight_target_study` with the day-ahead baseline, market archives and a two-day replay daily CSV supplied through `--reference`. The reference needs the `two_day` policy and its opening charge, closing charge and net profit for every delivery day. The replay first verifies the saved fixed-target policy, then compares it with a policy that can revise the overnight target at IDA2 and IDA3.
+
+At each eligible gate, the optimizer chooses the target and bids together. It values the target using a forecast of next-day energy prices. The forecast uses earlier day-ahead and intraday prices with verified publication before that gate. The battery must be able to restore the selected charge after any combination of partial fills. The final delivery day uses the common closing charge. The ledger shows each target change, realized net profit, and daily profit after valuing the energy carried overnight.
+
+Run the study with `--benchmark FIRST LAST` to bound perfect foresight on any contiguous part of the reference replay. The default solves two-day blocks under the same overnight range and allows target changes at the same eligible gates. Add the feasible and upper bounds across the blocks before computing the gap. For a split run, cover each date once and confirm that both the charge and the value assigned at each split carry through to the following block.
+
 ## Profit gap and coordination tests
 
 ### Full-year comparison for the four auctions

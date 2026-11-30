@@ -2,7 +2,7 @@
 
 import argparse
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from math import isfinite
 from pathlib import Path
 
@@ -11,7 +11,10 @@ import pandas as pd
 import pyomo.environ as pyo
 
 from .auction_history import confirmed_issues, gate_times, intraday_fit_history
-from .dispatch import Battery, Dispatch, TradingCosts, battery_model, load_solution, make_solver, power_wear_at
+from .dispatch import (
+    Battery, Dispatch, TradingCosts, battery_model, load_solution, make_solver, power_wear_at,
+    relax_unprofitable_cycles, trade_profit,
+)
 from .forecast import QUANTILES, feature_frame, fit_forecast
 from .fundamental_history import saved_archive
 from .market import Market
@@ -103,6 +106,14 @@ class BidEconomics:
     minimum_margin_eur_mwh: float = 0.
 
 
+@dataclass(frozen=True)
+class AuctionContinuation:
+    overnight_bounds_mwh: tuple[float, float]
+    hours: np.ndarray
+    prices_eur_mwh: np.ndarray
+    final_soc_mwh: float
+
+
 def bid_limits(median, side, assumptions):
     quote = median - side * assumptions.quote_buffer_eur_mwh
     return np.clip(np.round(quote, 2), PRICE_FLOOR, PRICE_CEILING)
@@ -187,18 +198,44 @@ def add_quote_options(model, hours, base_net, battery, choices):
 
 def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, economics=None, risk_weight=0.0,
               max_terminal_error_mwh=None, *, recovery_start=None, reserve=None, quote_options=(), quote_audit=None,
-              quote_seconds=5.):
+              quote_seconds=5., continuation=None):
     """Choose incremental positions using the forecast, with feasible power and SOC under any fills."""
     hours = np.asarray(hours, dtype=float)
     base_net = baseline.exported_mwh - baseline.imported_mwh
     target = battery.target_soc_mwh
     model = battery_model(hours, battery, costs=costs)
+    future_profit = 0.
+    if continuation is not None:
+        low, high = continuation.overnight_bounds_mwh
+        future_hours = np.asarray(continuation.hours, dtype=float)
+        future_prices = np.asarray(continuation.prices_eur_mwh, dtype=float)
+        if (economics is None or reserve is not None or not recovery_start or max_terminal_error_mwh is None
+                or not 0 <= low <= target <= high <= battery.usable_mwh
+                or not 0 <= continuation.final_soc_mwh <= battery.usable_mwh
+                or future_hours.ndim != 1 or future_prices.shape != future_hours.shape or not len(future_hours)
+                or not np.isfinite(future_prices).all() or not np.isfinite(future_hours).all()
+                or np.any(future_hours <= 0)):
+            raise ValueError("Overnight revision needs a valid forward forecast and protected auction recovery")
+        model.overnight_soc = pyo.Var(bounds=(low, high))
+        model.target_limits = pyo.ConstraintList()
+        target = model.overnight_soc
+        next_asset = replace(battery, terminal_soc_mwh=continuation.final_soc_mwh)
+        next_costs = replace(costs, import_eur_mwh=costs.import_eur_mwh + assumptions.final_import_fee_eur_mwh)
+        model.tomorrow = pyo.Block(concrete=True)
+        model.tomorrow.transfer_attributes_from(
+            battery_model(future_hours, next_asset, opening_soc=target, costs=next_costs)
+        )
+        relax_unprofitable_cycles(model.tomorrow, future_prices, next_asset, next_costs)
+        future_profit = trade_profit(model.tomorrow, future_prices, next_costs)
     model.buy = pyo.Var(model.period, domain=pyo.NonNegativeReals, bounds=lambda m, t: (0, battery.import_mw * hours[t]))
     model.sell = pyo.Var(model.period, domain=pyo.NonNegativeReals, bounds=lambda m, t: (0, battery.export_mw * hours[t]))
     if economics is not None:
         model.soc[len(hours) - 1].unfix()
         if economics.balance_expected_soc:
-            model.soc[len(hours) - 1].fix(target)
+            if continuation is None:
+                model.soc[len(hours) - 1].fix(target)
+            else:
+                model.target_limits.add(model.soc[len(hours) - 1] == target)
         for t in model.period:
             model.buy[t].setub(min(model.buy[t].ub, economics.buy_cap[t] * hours[t]))
             model.sell[t].setub(min(model.sell[t].ub, economics.sell_cap[t] * hours[t]))
@@ -245,17 +282,23 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
     if max_terminal_error_mwh is not None:
         last = len(hours) - 1
         # Satisfy the terminal tolerance even if every buy or every sell clears independently.
-        model.soc_low[last].setlb(max(0, target - max_terminal_error_mwh))
-        model.soc_high[last].setub(min(battery.usable_mwh, target + max_terminal_error_mwh))
+        if continuation is None:
+            model.soc_low[last].setlb(max(0, target - max_terminal_error_mwh))
+            model.soc_high[last].setub(min(battery.usable_mwh, target + max_terminal_error_mwh))
+        else:
+            model.target_limits.add(model.soc_low[last] >= target - max_terminal_error_mwh)
+            model.target_limits.add(model.soc_high[last] <= target + max_terminal_error_mwh)
     if recovery_start:
         # Reserve enough physical time after the final trading close to reach the daily target.
         remaining = hours[recovery_start:].sum()
-        model.soc_low[recovery_start - 1].setlb(max(
-            0, target - remaining * battery.import_mw * battery.charge_efficiency,
-        ))
-        model.soc_high[recovery_start - 1].setub(min(
-            battery.usable_mwh, target + remaining * battery.export_mw / battery.discharge_efficiency,
-        ))
+        charge_room = remaining * battery.import_mw * battery.charge_efficiency
+        discharge_room = remaining * battery.export_mw / battery.discharge_efficiency
+        if continuation is None:
+            model.soc_low[recovery_start - 1].setlb(max(0, target - charge_room))
+            model.soc_high[recovery_start - 1].setub(min(battery.usable_mwh, target + discharge_room))
+        else:
+            model.target_limits.add(model.soc_low[recovery_start - 1] >= target - charge_room)
+            model.target_limits.add(model.soc_high[recovery_start - 1] <= target + discharge_room)
     model.buy_power = pyo.Constraint(
         model.period, rule=lambda m, t: m.buy[t] <= max(0, base_net[t] + battery.import_mw * hours[t])
     )
@@ -344,7 +387,8 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
             else sum(buy_fill[t] * model.buy[t] + sell_fill[t] * model.sell[t] for t in model.period)
         )
         expected_cash -= economics.minimum_margin_eur_mwh * expected_volume
-    model.objective = pyo.Objective(expr=expected_cash - physical_cost(model, costs, assumptions.final_import_fee_eur_mwh),
+    model.objective = pyo.Objective(expr=expected_cash - physical_cost(model, costs, assumptions.final_import_fee_eur_mwh)
+                                    + future_profit,
                                     sense=pyo.maximize)
     if quote_options:
         name, backend = solver
@@ -359,10 +403,13 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
                 "time limit with a feasible bid" if timeout else "optimal")
         if timeout and not len(result.solution):
             return make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, economics, risk_weight,
-                             max_terminal_error_mwh, recovery_start=recovery_start, reserve=reserve)
+                             max_terminal_error_mwh, recovery_start=recovery_start, reserve=reserve,
+                             continuation=continuation, quote_audit=quote_audit)
         model.solutions.load_from(result)
     else:
         load_solution(model, solver)
+    if continuation is not None and quote_audit is not None:
+        quote_audit["closing_target_mwh"] = float(np.clip(pyo.value(target), low, high))
     net = np.array([pyo.value(model.sell[t] - model.buy[t]) for t in model.period])
     offered_mw = np.sign(net) * (np.floor(np.abs(net) / hours * 10 + 1e-7) / 10)
     limit = (bid_limits(median, np.sign(offered_mw), assumptions) if economics is None

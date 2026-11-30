@@ -1,0 +1,212 @@
+"""Compare fixed and revisable overnight charge through IDA2 and IDA3."""
+
+import argparse
+import json
+from dataclasses import replace
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+from .auction_stack import AUCTIONS, fit_auction
+from .day_ahead_horizon import OVERNIGHT_MARGIN_FRACTION, forward_forecast
+from .dispatch import Battery, TradingCosts, make_solver, solve_dispatch
+from .five_market_benchmark import TradingBatch, auction_opportunities
+from .ida1 import AuctionAssumptions, AuctionContinuation
+from .intraday_quarter_study import verify_dispatch
+from .intraday_rule_study import MARKETS
+from .market import Market, continuous_gate
+from .market_inputs import MARKET_INPUT_DEFAULTS, market_input_paths, read_market_inputs
+from .omie import atomic_write
+from .overnight_hindsight import DeliveryDay, compare
+from .overnight_replay import value_overnight_inventory
+from .rolling_continuous import replay_day
+
+FIXED = "fixed_target"
+UPDATED = "updated_target"
+TOLERANCE_MWH = 2.
+
+
+def baseline_rows(args):
+    metadata = json.loads((args.baseline / "run.json").read_text(encoding="utf-8"))
+    reference = pd.read_csv(args.reference, parse_dates=["date"])
+    reference = reference.loc[reference["policy"].eq("two_day")].set_index("date")
+    if (len(reference) < 2 or not reference.index.equals(pd.date_range(reference.index[0], reference.index[-1], name="date"))
+            or not np.allclose(reference["opening_mwh"].to_numpy()[1:], reference["closing_mwh"].to_numpy()[:-1], atol=1e-6, rtol=0)):
+        raise ValueError("Use a saved, contiguous two-day replay with linked charge")
+    inputs, hashes = read_market_inputs(**market_input_paths(args), expected=metadata["day_ahead_market_inputs_sha256"],
+                                       reference="day-ahead run")
+    for frame in inputs[:2]:
+        frame["delivery_utc"] = pd.to_datetime(frame["delivery_utc"], utc=True, format="mixed")
+    imbalance = inputs[1].set_index("delivery_utc")[["imbalance_up", "imbalance_down"]]
+    rows = pd.read_csv(args.baseline / "dispatch.csv", parse_dates=["date"], low_memory=False)
+    rows = rows.loc[rows["strategy"].eq("Median forecast") & rows["date"].isin(reference.index)].copy()
+    rows["delivery_utc"] = pd.to_datetime(rows["delivery_utc"], utc=True, format="mixed")
+    rows = rows.sort_values("delivery_utc").join(imbalance, on="delivery_utc", validate="many_to_one")
+    if not pd.DatetimeIndex(rows["date"].unique()).equals(reference.index):
+        raise ValueError("The day-ahead forecast must cover every reference delivery day")
+    return metadata, reference, inputs, hashes, imbalance, rows
+
+
+def stages_for_days(inputs, imbalance, metadata, first, last):
+    settings = {**metadata, "test_start": first.strftime("%Y-%m-%d"), "test_end": last.strftime("%Y-%m-%d")}
+    return {market: fit_auction(*inputs, market, imbalance, settings)[0] for market in AUCTIONS}
+
+
+def asset_settings(metadata, reference):
+    battery, costs = Battery(**metadata["battery"]), TradingCosts(**metadata["costs"])
+    auction = AuctionAssumptions(**metadata["auction_assumptions"])
+    margin = battery.usable_mwh * OVERNIGHT_MARGIN_FRACTION
+    bounds = (max(0., battery.initial_soc_mwh - margin), min(battery.usable_mwh, battery.initial_soc_mwh + margin))
+    if (not np.isclose(reference["opening_mwh"].iat[0], battery.initial_soc_mwh, atol=1e-6, rtol=0)
+            or not np.isclose(reference["closing_mwh"].iat[-1], battery.target_soc_mwh, atol=1e-6, rtol=0)
+            or not reference["closing_mwh"].between(bounds[0] - 1e-6, bounds[1] + 1e-6).all()):
+        raise ValueError("Match the reference overnight range and opening and final charge")
+    return battery, costs, auction, bounds
+
+
+def auction_paths(market, timeline, schedule, anchor, estimates, depth, paths):
+    return estimates[:, 4][None, :] if market == Market.IDA2 else paths
+
+
+def run_replay(args, metadata, reference, inputs, hashes, imbalance, rows, battery, costs, auction, bounds, solver):
+    stages = stages_for_days(inputs, imbalance, metadata, reference.index[0], reference.index[-1])
+    timeline = pd.DatetimeIndex(rows["delivery_utc"])
+    forecasts, audits = {}, {}
+    for market in (Market.DAY_AHEAD, *MARKETS):
+        estimates, actual, audit = forward_forecast(inputs, metadata, timeline, as_of=market)
+        if not np.isfinite(estimates).all() or not np.allclose(rows["price_eur_mwh"], actual, atol=1e-8, rtol=0):
+            raise ValueError("Forward forecasts must match the archived delivery days")
+        forecasts[market] = pd.Series(estimates, index=timeline)
+        audits[market] = audit
+    print("Prepared the day-ahead, IDA2 and IDA3 forecasts for the following day", flush=True)
+    da_costs = replace(costs, import_eur_mwh=costs.import_eur_mwh + auction.final_import_fee_eur_mwh)
+    closing = {FIXED: battery.initial_soc_mwh, UPDATED: battery.initial_soc_mwh}
+    days = list(rows.groupby("date", sort=True))
+    data, marks = [], []
+    for i, (day, opening) in enumerate(days):
+        opening = opening.reset_index(drop=True)
+        timeline = pd.DatetimeIndex(opening["delivery_utc"])
+        hours = opening["duration_minutes"].to_numpy() / 60.
+        current = opening["q50"].to_numpy()
+        day_duration, day_prices, overnight_bound = hours, current, None
+        continuations = {}
+        shift = 0.
+        if i + 1 < len(days):
+            following = days[i + 1][1]
+            following_times = pd.DatetimeIndex(following["delivery_utc"])
+            following_hours = following["duration_minutes"].to_numpy() / 60.
+            shift = float(np.median(current) - np.median(forecasts[Market.DAY_AHEAD].loc[timeline]))
+            prices = forecasts[Market.DAY_AHEAD].loc[following_times].to_numpy() + shift
+            day_duration, day_prices = np.r_[hours, following_hours], np.r_[current, prices]
+            overnight_bound = (len(hours) - 1, *bounds)
+            continuations = {market: AuctionContinuation(bounds, following_hours,
+                                                        forecasts[market].loc[following_times].to_numpy(),
+                                                        battery.target_soc_mwh) for market in MARKETS}
+        marks.append({"date": day, "strategy": FIXED,
+                      "forward_price_eur_mwh": float(forecasts[Market.DAY_AHEAD].loc[timeline].median()),
+                      "second_day_level_correction_eur_mwh": shift})
+        opportunities = {market: {item.period: item for item in auction_opportunities(
+            stages[market][day], timeline, battery, auction)} for market in MARKETS}
+        for name in closing:
+            pre_auction = replace(battery, initial_soc_mwh=closing[name], terminal_soc_mwh=battery.target_soc_mwh)
+            plan = solve_dispatch(day_prices, day_duration, pre_auction, da_costs, solver, interim_soc_bounds=overnight_bound)
+            target = float(np.clip(plan.soc_mwh[len(hours) - 1], *bounds))
+            asset = replace(pre_auction, terminal_soc_mwh=target)
+            scheduled = opening.assign(imported_mwh=plan.imported_mwh[:len(hours)], exported_mwh=plan.exported_mwh[:len(hours)])
+            replay, _ = replay_day(scheduled, day, stages, {}, np.zeros(2), asset, costs, auction, auction, solver,
+                                   metadata["risk_weight"], TOLERANCE_MWH, None, 0., eligible_auctions=MARKETS,
+                                   auction_scenario_policy=auction_paths,
+                                   auction_continuations=continuations if name == UPDATED else None)
+            final_target = float(replay["closing_target_mwh"].iat[0]) if name == UPDATED else target
+            closing[name] = float(replay["soc_mwh"].iat[-1])
+            verify_dispatch(replay, day, opportunities, replace(asset, terminal_soc_mwh=final_target))
+            recovery = timeline.searchsorted(pd.Timestamp(continuous_gate(timeline[-1])))
+            if not np.isclose(closing[name], final_target, atol=1e-6, rtol=0) or replay["deviation_mwh"].iloc[:recovery].abs().gt(1e-7).any():
+                raise RuntimeError(f"{day:%Y-%m-%d}: unable to reach the approved overnight target")
+            pnl = float(replay["net_eur"].sum())
+            if name == FIXED and (abs(pnl - reference.at[day, "net_eur"]) >= .02
+                                  or abs(target - reference.at[day, "closing_mwh"]) >= 1e-6):
+                raise RuntimeError(f"{day:%Y-%m-%d}: the fixed-target strategy differs from the saved replay")
+            data.append({"date": day.date().isoformat(), "strategy": name, "net_eur": pnl,
+                         "opening_soc_mwh": pre_auction.initial_soc_mwh, "closing_soc_mwh": closing[name],
+                         "da_target_mwh": target,
+                         "ida2_target_mwh": replay["ida2_target_soc_mwh"].iat[0] if "ida2_target_soc_mwh" in replay else target,
+                         "ida3_target_mwh": final_target,
+                         "recovery_mwh": float(replay["deviation_mwh"].abs().sum()),
+                         "imbalance_eur": float(replay["imbalance_eur"].sum())})
+        if (i + 1) % 10 == 0 or i + 1 == len(days):
+            print(f"Replayed {i + 1}/{len(days)} delivery days through {day:%Y-%m-%d}", flush=True)
+    if any(abs(value - battery.target_soc_mwh) >= 1e-6 for value in closing.values()):
+        raise RuntimeError("Both strategies must finish at the same battery charge")
+    daily = value_overnight_inventory(pd.DataFrame(data), pd.DataFrame(marks), battery, costs, carry_policy=FIXED)
+    report = {"dates": reference.index.strftime("%Y-%m-%d").tolist(), "markets": ["DA", *MARKETS],
+              "overnight_bounds_mwh": bounds, "market_inputs_sha256": hashes, "forward_forecasts": audits, "solver": solver[0]}
+    atomic_write(args.output / "daily.csv", daily.to_csv(index=False).encode())
+    atomic_write(args.output / "replay.json", json.dumps(report, indent=2, allow_nan=False).encode())
+
+
+def run_benchmark(args, metadata, reference, inputs, hashes, imbalance, rows, battery, costs, auction, bounds, solver):
+    first, last = (pd.Timestamp(day) for day in args.benchmark)
+    if not reference.index[0] <= first <= last <= reference.index[-1]:
+        raise ValueError("The benchmark block must fall within the saved replay")
+    stages = stages_for_days(inputs, imbalance, metadata, first, last)
+    days = []
+    for day, schedule in rows.loc[rows["date"].between(first, last)].groupby("date", sort=True):
+        timeline = pd.DatetimeIndex(schedule["delivery_utc"])
+        prices, up, down = schedule[["price_eur_mwh", "imbalance_up", "imbalance_down"]].to_numpy().T
+        batches = []
+        can_revise = day < reference.index[-1]
+        for market in MARKETS:
+            stage = stages[market][day]
+            if stage[2] is None:
+                continue
+            offers = auction_opportunities(stage, timeline, battery, auction)
+            if offers or can_revise:
+                issued = stage[0]["ida_published_at"]
+                batches.append(TradingBatch(stage[0]["gate"].iat[0], offers, market.value,
+                                            issued.max() if issued.notna().all() else pd.NaT))
+        recovery = timeline.searchsorted(pd.Timestamp(continuous_gate(timeline[-1])))
+        known = reference.loc[day]
+        days.append(DeliveryDay(day, prices, up, down, tuple(batches), recovery,
+                                known["opening_mwh"], known["closing_mwh"], known["net_eur"],
+                                bounds if can_revise else None))
+    shift = pd.Timedelta(days=1)
+    first_mark = None
+    last_mark = None
+    if first > reference.index[0]:
+        first_mark = float(np.median(days[0].prices[:16])) * battery.discharge_efficiency
+    if last < reference.index[-1]:
+        next_prices = rows.loc[rows["date"].eq(last + shift), "price_eur_mwh"].to_numpy()
+        last_mark = float(np.median(next_prices[:16])) * battery.discharge_efficiency
+    solver[1].options["TimeLimit" if solver[0] == "gurobi" else "time_limit"] = args.time_limit
+    blocks = compare(days, args.block_days, bounds, battery, costs, auction.final_import_fee_eur_mwh, TOLERANCE_MWH, solver,
+                     opening_mark=first_mark, closing_mark=last_mark)
+    report = {"first": days[0].date.date().isoformat(), "last": days[-1].date.date().isoformat(),
+              "bounds_mwh": bounds, "market_inputs_sha256": hashes, "block_days": args.block_days,
+              "time_limit_seconds": args.time_limit, "solver": solver[0]}
+    atomic_write(args.output / "blocks.csv", blocks.to_csv(index=False).encode())
+    atomic_write(args.output / "benchmark.json", json.dumps(report, indent=2, allow_nan=False).encode())
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    for key in ("baseline", "reference", "output"):
+        parser.add_argument(f"--{key}", type=Path, required=True)
+    for key in MARKET_INPUT_DEFAULTS:
+        parser.add_argument(f"--{key}", type=Path)
+    parser.add_argument("--solver", choices=("gurobi", "highs"), default="gurobi")
+    parser.add_argument("--benchmark", nargs=2, metavar=("FIRST", "LAST"))
+    parser.add_argument("--block-days", type=int, default=2)
+    parser.add_argument("--time-limit", type=float, default=4.)
+    args = parser.parse_args()
+    if args.block_days < 1 or not np.isfinite(args.time_limit) or args.time_limit <= 0:
+        parser.error("Use a positive block size and time limit")
+    metadata, reference, inputs, hashes, imbalance, rows = baseline_rows(args)
+    battery, costs, auction, bounds = asset_settings(metadata, reference)
+    run = run_benchmark if args.benchmark else run_replay
+    run(args, metadata, reference, inputs, hashes, imbalance, rows, battery, costs, auction, bounds, make_solver(args.solver))
+
+
+if __name__ == "__main__":
+    main()
