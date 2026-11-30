@@ -1,0 +1,53 @@
+{
+  "policies": [
+    "print_neighbors",
+    "print_four_hour"
+  ],
+  "code_sha256": "e3c414c91971ab2e99509144c2ced56b607be89cbbaa48bebe967f47e058fbc8",
+  "development_dates": [
+    "2026-03-01",
+    "2026-04-27"
+  ],
+  "development_report_sha256": "00e8a0381eb0cb4b2b6ead53d007767ffbdcdbca5c528c847b0448c1d1ee4d5e",
+  "training_sha256": {
+    "hindsight": [],
+    "trim": [],
+    "prints": [
+      "96c4455f9f6f9b0270f1a09a380a2b0ff859b17728c18af01ec2431f60f918c2",
+      "7fb900d3c94dcd74065b8f899dddec07b8600433ac037de0fc4a13a8e6b5aff2",
+      "560355c6616f366ca9219b3bcf682b0cc143087c97e44fd8a431264ce2c3a59e",
+      "2e700acea18ebf94399ba70b00d374677eea49f3d3b5f6a00086d3793dc19ece",
+      "7aea370f1d4d6c44ebd47d04c30dd891c2a2b2397f1eaf63a4330c66a7e1e126",
+      "21f001b2cdd41444fb08e6da36770fe9c0c01140ac99b6b52cf217a943bc2f0a",
+      "df977773a8fe730c835048e8f48f976dd1cc58e3f77fc646ad10cdacbb26c3e7"
+    ]
+  },
+  "archive_months": [
+    "trades_202603.zip",
+    "trades_202604.zip",
+    "trades_202605.zip",
+    "trades_202606.zip",
+    "trades_202607.zip",
+    "trades_202608.zip",
+    "trades_202609.zip"
+  ],
+  "development_results": {
+    "print_neighbors": {
+      "gain_vs_fixed_eur": 238.1112705678679,
+      "monthly_gain_vs_fixed_eur": {
+        "2026-03": 253.0172631855985,
+        "2026-04": -14.90599261772877
+      },
+      "worst_days_change_vs_fixed_eur": 9.947837500000105
+    },
+    "print_four_hour": {
+      "gain_vs_fixed_eur": 207.5378780332103,
+      "monthly_gain_vs_fixed_eur": {
+        "2026-03": 156.2521496675912,
+        "2026-04": 51.2857283656532
+      },
+      "worst_days_change_vs_fixed_eur": 10.101904764473147
+    }
+  },
+  "reason": "Compare the highest development gain with the four-hour signal that gained in both months."
+}

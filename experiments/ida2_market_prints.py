@@ -8,11 +8,13 @@ import pandas as pd
 
 from bess_optimizer.market import Market
 from bess_optimizer.overnight_target_study import auction_paths
-from bess_optimizer.rolling_continuous import archive_days, price_snapshot, read_tape
+from bess_optimizer.rolling_continuous import STEP, archive_days, price_snapshot, read_tape
 
 
-PRINT_RULES = ("print_median", "print_neighbors")
+LONG_RULES = ("print_four_hour", "print_four_hour_risk")
+PRINT_RULES = ("print_median", "print_neighbors", *LONG_RULES)
 ARRIVAL_BUFFER = pd.Timedelta(minutes=5)
+WIDE_WINDOW = pd.Timedelta(hours=4)
 
 
 def merge_tapes(tapes):
@@ -22,6 +24,24 @@ def merge_tapes(tapes):
         order = np.argsort(stamps, kind="stable")
         combined[period] = stamps[order], prices[order], volumes[order]
     return combined
+
+
+def wide_price_snapshot(tape, timeline, cutoff):
+    observed = np.zeros(len(timeline))
+    depth = np.zeros(len(timeline))
+    timestamps = {}
+    for period, (stamps, prices, volumes) in tape.items():
+        start, stop = np.searchsorted(stamps, [(cutoff - WIDE_WINDOW).value, cutoff.value], side="left")
+        if stop - start < 2:
+            continue
+        prices = prices[start:stop]
+        weights = volumes[start:stop]
+        order = np.argsort(prices)
+        midpoint = (np.cumsum(weights[order]) - .5 * weights[order]) / weights.sum()
+        observed[period] = np.interp(.5, midpoint, prices[order])
+        depth[period] = weights.sum() * (STEP / WIDE_WINDOW)
+        timestamps[period] = pd.Timestamp(stamps[stop - 1], unit="ns", tz="UTC")
+    return observed, depth, timestamps
 
 
 def earlier_prints(study, paths):
@@ -41,7 +61,7 @@ def earlier_prints(study, paths):
             earlier = day - pd.Timedelta(days=1)
             sources = [sessions[d] for d in (earlier, day) if d in sessions]
             row = {"date": day.strftime("%Y-%m-%d"), "gate_utc": gate.isoformat(), "cutoff_utc": cut.isoformat(),
-                   "known_quarters": 0}
+                   "known_quarters": 0, "four_hour_known_quarters": 0}
             audits.append(row)
             if not sources:
                 continue
@@ -51,12 +71,18 @@ def earlier_prints(study, paths):
                 tape = merge_tapes([read_tape(book, member, timeline)[0] for book, member in sources])
             estimates, depth, times = price_snapshot(tape, np.zeros(len(timeline)), np.ones(len(timeline), dtype=bool),
                                                      cut, use_recent=True)
-            if times:
-                latest = max(times.values())
+            wide, wide_depth, wide_times = wide_price_snapshot(tape, timeline, cut)
+            for name, prices, traded, visible in (("short", estimates[:, 4], depth[:, 0], times), ("wide", wide, wide_depth, wide_times)):
+                if not visible:
+                    continue
+                latest = max(visible.values())
                 if not latest < cut:
                     raise ValueError(f"{day:%Y-%m-%d}: a trade timestamp is too late for the IDA2 price snapshot")
-                row.update(known_quarters=len(times), latest_trade_utc=latest.isoformat())
-                forecasts[day] = timeline, estimates[:, 4], depth[:, 0], np.array(sorted(times))
+                if name == "wide":
+                    row.update(four_hour_known_quarters=len(visible), four_hour_latest_trade_utc=latest.isoformat())
+                else:
+                    row.update(known_quarters=len(visible), latest_trade_utc=latest.isoformat())
+                forecasts.setdefault(day, {})[name] = timeline, prices, traded, np.array(sorted(visible))
             if (day - study.dates[0]).days % 14 == 0:
                 print(f"Checked earlier IDA2 price signals through {day:%Y-%m-%d}", flush=True)
     return forecasts, audits
@@ -78,7 +104,8 @@ def price_change(median, printed, depth, known, smooth):
 
 
 def print_hooks(policy, study, day, forecast):
-    signal = forecast.get(day)
+    window = "wide" if policy in LONG_RULES else "short"
+    signal = forecast.get(day, {}).get(window)
     rows = study.stages[Market.IDA2][day][0]
 
     def paths(market, timeline, position, anchor, estimates, volume, scenarios):
@@ -91,7 +118,7 @@ def print_hooks(policy, study, day, forecast):
             raise ValueError(f"{day:%Y-%m-%d}: continuous price signal does not align with IDA2 delivery")
         local = np.flatnonzero(np.isin(location, index))
         median = estimates[:, 4]
-        smooth = policy == "print_neighbors"
+        smooth = policy in ("print_neighbors", "print_four_hour_risk")
         shift = price_change(median, observed[location], depth[location], local, smooth)
         recomputed = median + shift
         return recomputed + .25 * (scenarios - median) * (shift != 0.) if smooth else recomputed[None, :]
