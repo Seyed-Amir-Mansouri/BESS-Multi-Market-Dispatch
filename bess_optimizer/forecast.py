@@ -20,7 +20,7 @@ GAS_FEATURES = ["gas_eur_mwh", "gas_change"]
 ROLLING_WINDOW_DAYS = 21
 
 
-def verified_day_ahead_lags(frame, decision, *, lead_days=0):
+def verified_day_ahead_lags(frame, decision, *, lead_days=0, lag_days=(1, 2, 7, 14)):
     gate = gate_times(frame["date"] - pd.Timedelta(days=lead_days), decision).reset_index(drop=True)
     settled = frame.loc[frame["status"].eq("cleared"), ["date", "quarter", "price_eur_mwh", "volume_report_issued_at"]].copy()
     settled["published"] = confirmed_issues(settled["volume_report_issued_at"], gate_times(settled["date"], Market.DAY_AHEAD))
@@ -35,7 +35,7 @@ def verified_day_ahead_lags(frame, decision, *, lead_days=0):
     dates = frame["date"]
     lags = {f"lag_{days}d": published_values(per_period, pd.MultiIndex.from_arrays(
         [dates - pd.Timedelta(days=days), frame["quarter"]],
-    )).to_numpy() for days in (1, 2, 7, 14)}
+    )).to_numpy() for days in lag_days}
     week = pd.concat([published_values(per_day, dates - pd.Timedelta(days=days)) for days in range(1, 8)], axis=1)
     return {**lags, "previous_daily_mean": week.iloc[:, 0].to_numpy(), "previous_week_mean": week.mean(axis=1).to_numpy()}
 

@@ -91,6 +91,13 @@ class DispatchTest(unittest.TestCase):
         self.assertGreater(risk_neutral.exported_mwh.sum(), 1)
         np.testing.assert_allclose(defensive.exported_mwh, 0, atol=1e-8)
 
+    def test_three_day_dispatch_enforces_bounds_at_both_midnights(self):
+        battery = Battery(10., 10., 10., 5., 1., 1.)
+        prices = np.array([80., 80., 0., 0., 100., 100.])
+        plan = solve_dispatch(prices, np.ones(6), battery, TradingCosts(wear_eur_mwh_discharged=0.), self.solver,
+                              interim_soc_bounds=((1, 2., 3.), (3, 6., 7.)))
+        np.testing.assert_allclose(plan.soc_mwh[[1, 3, 5]], [2., 7., 5.], atol=1e-8)
+
     def test_day_ahead_fill_guard_protects_every_independent_fill_path(self):
         battery = Battery(5, 5, 2, 1, .9, .95)
         prices, hours, costs = np.array([0., 100., 0., 100.]), np.ones(4), TradingCosts()

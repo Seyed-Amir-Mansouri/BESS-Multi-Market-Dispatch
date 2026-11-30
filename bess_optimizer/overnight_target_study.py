@@ -1,4 +1,4 @@
-"""Compare fixed and revisable overnight charge through IDA2 and IDA3."""
+"""Compare planning horizons and overnight charge policies through IDA2 and IDA3."""
 
 import argparse
 import json
@@ -25,6 +25,7 @@ from .rolling_continuous import replay_day
 FIXED = "fixed_target"
 UPDATED = "updated_target"
 SELECTIVE = "selective_target"
+THREE_DAY = "three_day_target"
 TOLERANCE_MWH = 2.
 
 
@@ -86,13 +87,21 @@ def run_replay(args, metadata, reference, inputs, hashes, imbalance, rows, batte
     stages = stages_for_days(inputs, imbalance, metadata, dates[0], dates[-1])
     timeline = pd.DatetimeIndex(rows["delivery_utc"])
     forecasts, audits = {}, {}
-    for market in ((Market.DAY_AHEAD,) if args.strategies == [FIXED] else (Market.DAY_AHEAD, *MARKETS)):
+    gates = (Market.DAY_AHEAD, *MARKETS) if any(name in (UPDATED, SELECTIVE) for name in args.strategies) else (Market.DAY_AHEAD,)
+    for market in gates:
         estimates, actual, audit = forward_forecast(inputs, metadata, timeline, as_of=market)
         if not np.isfinite(estimates).all() or not np.allclose(rows["price_eur_mwh"], actual, atol=1e-8, rtol=0):
             raise ValueError("Forward forecasts must match the archived delivery days")
         forecasts[market] = pd.Series(estimates, index=timeline)
         audits[market] = audit
-    print("Prepared forecast prices for the next delivery day", flush=True)
+    longer = None
+    if THREE_DAY in args.strategies:
+        estimates, actual, audit = forward_forecast(inputs, metadata, timeline, lead_days=2)
+        if not np.isfinite(estimates).all() or not np.allclose(rows["price_eur_mwh"], actual, atol=1e-8, rtol=0):
+            raise ValueError("Third-day forecasts must match the archived delivery days")
+        longer = pd.Series(estimates, index=timeline)
+        audits["third_delivery_day"] = audit
+    print("Prepared price forecasts for the requested delivery days", flush=True)
     da_costs = replace(costs, import_eur_mwh=costs.import_eur_mwh + auction.final_import_fee_eur_mwh)
     closing = dict.fromkeys(args.strategies, battery.initial_soc_mwh)
     days = list(rows.groupby("date", sort=True))
@@ -103,6 +112,7 @@ def run_replay(args, metadata, reference, inputs, hashes, imbalance, rows, batte
         hours = opening["duration_minutes"].to_numpy() / 60.
         current = opening["q50"].to_numpy()
         day_duration, day_prices, overnight_bound = hours, current, None
+        third_day_plan = None
         continuations = {}
         shift = 0.
         if i + 1 < len(days):
@@ -116,18 +126,28 @@ def run_replay(args, metadata, reference, inputs, hashes, imbalance, rows, batte
             continuations = {market: AuctionContinuation(bounds, following_hours,
                                                         forecasts[market].loc[following_times].to_numpy(),
                                                         battery.target_soc_mwh) for market in MARKETS if market in forecasts}
+            if longer is not None and i + 2 < len(days):
+                third = days[i + 2][1]
+                # Keep both nearer forecasts and align the long-lead forecast to day two.
+                third_shift = float(np.median(prices) - np.median(longer.loc[following_times]))
+                third_prices = longer.loc[third["delivery_utc"]].to_numpy() + third_shift
+                third_hours = third["duration_minutes"].to_numpy() / 60.
+                third_day_plan = (np.r_[day_prices, third_prices], np.r_[day_duration, third_hours],
+                                  (overnight_bound, (len(day_duration) - 1, *bounds)))
         marks.append({"date": day, "strategy": FIXED,
                       "forward_price_eur_mwh": float(forecasts[Market.DAY_AHEAD].loc[timeline].median()),
                       "second_day_level_correction_eur_mwh": shift})
         opportunities = {market: {item.period: item for item in auction_opportunities(
             stages[market][day], timeline, battery, auction)} for market in MARKETS}
         for name in closing:
-            revisions = continuations if name != FIXED else None
+            revisions = continuations if name in (UPDATED, SELECTIVE) else None
             if name == SELECTIVE:
                 revisions = {market: replace(forecast, revision_buffer_eur=args.revision_buffer_eur)
                              for market, forecast in continuations.items()}
             pre_auction = replace(battery, initial_soc_mwh=closing[name], terminal_soc_mwh=battery.target_soc_mwh)
-            plan = solve_dispatch(day_prices, day_duration, pre_auction, da_costs, solver, interim_soc_bounds=overnight_bound)
+            horizon = third_day_plan if name == THREE_DAY and third_day_plan is not None else (day_prices, day_duration, overnight_bound)
+            prices, durations, midnights = horizon
+            plan = solve_dispatch(prices, durations, pre_auction, da_costs, solver, interim_soc_bounds=midnights)
             target = float(np.clip(plan.soc_mwh[len(hours) - 1], *bounds))
             asset = replace(pre_auction, terminal_soc_mwh=target)
             scheduled = opening.assign(imported_mwh=plan.imported_mwh[:len(hours)], exported_mwh=plan.exported_mwh[:len(hours)])
@@ -220,7 +240,7 @@ def main():
     parser.add_argument("--benchmark", nargs=2, metavar=("FIRST", "LAST"))
     parser.add_argument("--block-days", type=int, default=2)
     parser.add_argument("--time-limit", type=float, default=4.)
-    parser.add_argument("--strategies", choices=(FIXED, UPDATED, SELECTIVE), nargs="+")
+    parser.add_argument("--strategies", choices=(FIXED, UPDATED, SELECTIVE, THREE_DAY), nargs="+")
     parser.add_argument("--revision-buffer-eur", type=float)
     args = parser.parse_args()
     if args.block_days < 1 or not np.isfinite(args.time_limit) or args.time_limit <= 0:

@@ -58,11 +58,16 @@ def previous_intraday_spread(history, auctions, decision):
     return known_price.to_numpy() - history["lag_1d"].to_numpy()
 
 
-def forward_forecast(inputs, settings, timeline, *, as_of=Market.DAY_AHEAD):
+def forward_forecast(inputs, settings, timeline, *, as_of=Market.DAY_AHEAD, lead_days=1):
+    if lead_days not in (1, 2) or (lead_days == 2 and as_of != Market.DAY_AHEAD):
+        raise ValueError("The third delivery day forecast requires the day-ahead gate")
     history = feature_frame(*inputs, as_of=Market.DAY_AHEAD)
-    history = history.assign(**verified_day_ahead_lags(history, as_of, lead_days=1),
+    nearest_lag = lead_days + 1
+    history = history.assign(**verified_day_ahead_lags(history, as_of, lead_days=lead_days,
+                                                       lag_days=(1, nearest_lag, 7, 14)),
                              known_at=confirmed_prices(history))
     features = list(FORWARD_FEATURES)
+    features[features.index("lag_2d")] = f"lag_{nearest_lag}d"
     if as_of != Market.DAY_AHEAD:
         if as_of not in (Market.IDA2, Market.IDA3):
             raise ValueError("Intraday forward forecasts support the second and third auctions")

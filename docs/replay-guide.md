@@ -171,6 +171,8 @@ At each eligible gate, the optimizer chooses the target and bids together. It va
 
 Add `--revision-buffer-eur 25` to also test selective updates. The optimizer uses the same forward forecast in both choices and changes the target only if the expected improvement after fees, wear and recovery covers the buffer. Reported profit uses the replay's realized settlement and costs. Use `--replay-window FIRST LAST` for a development period and `--strategies selective_target` to test one buffer at a time. Choose the buffer on earlier dates and use it in the later replay.
 
+Use `--strategies fixed_target three_day_target` to compare two-day and three-day planning. Both use the same forecasts for the first two days. The third-day model uses prices published before the first day-ahead gate. Its predicted change in daily price level is measured against day two, and the optimizer enforces the same charge range at both midnights. Both plans commit the first delivery day and settle charge at the target agreed in day-ahead. They use the same daily inventory valuation and finish at the common closing charge.
+
 Run the study with `--benchmark FIRST LAST` to bound perfect foresight on any contiguous part of the reference replay. The default solves two-day blocks under the same overnight range and allows target changes at the same eligible gates. Add the feasible and upper bounds across the blocks before computing the gap. For a split run, cover each date once and confirm that both the charge and the value assigned at each split carry through to the following block.
 
 ## Profit gap and coordination tests

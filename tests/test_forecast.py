@@ -144,3 +144,15 @@ class ForecastTest(unittest.TestCase):
         self.assertEqual(day_ahead["lag_1d"][2], 20.)
         self.assertTrue(np.isnan(forward["lag_1d"][2]))
         self.assertEqual(forward["lag_2d"][2], 10.)
+
+    def test_third_delivery_day_uses_the_first_gate_and_the_three_day_lag(self):
+        days = pd.date_range("2026-08-01", periods=4)
+        gates = pd.to_datetime([Market.DAY_AHEAD.auction_gate(day.date()) for day in days], utc=True)
+        frame = pd.DataFrame({"date": days, "quarter": 0, "status": "cleared", "price_eur_mwh": [10., 20., 30., 40.],
+                              "volume_report_issued_at": (gates + pd.Timedelta(hours=1)).astype(str)})
+        forecast = verified_day_ahead_lags(frame, Market.DAY_AHEAD, lead_days=2, lag_days=(2, 3))
+        self.assertTrue(np.isnan(forecast["lag_2d"][3]))
+        self.assertEqual(forecast["lag_3d"][3], 10.)
+        frame.loc[0, "volume_report_issued_at"] = str(gates[1])
+        delayed = verified_day_ahead_lags(frame, Market.DAY_AHEAD, lead_days=2, lag_days=(3,))
+        self.assertTrue(np.isnan(delayed["lag_3d"][3]))

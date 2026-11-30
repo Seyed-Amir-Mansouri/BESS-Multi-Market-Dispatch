@@ -1,5 +1,6 @@
 """Day-ahead battery dispatch with a lower-tail profit objective."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from math import isfinite
 
@@ -293,7 +294,7 @@ def solve_dispatch(
     max_discharge_mwh: float | None = None,
     risk_reference: Dispatch | None = None,
     terminal_soc_mwh: float | None = None,
-    interim_soc_bounds: tuple[int, float, float] | None = None,
+    interim_soc_bounds: tuple[int, float, float] | Sequence[tuple[int, float, float]] | None = None,
     cash_limit: PrefixCashLimit | None = None,
     minimum_day_ahead_fill: float = 1.,
     day_ahead_recovery_periods: int | None = None,
@@ -313,11 +314,14 @@ def solve_dispatch(
             raise ValueError("Terminal charge must be within usable capacity")
         model.soc[len(hours) - 1].fix(terminal_soc_mwh)
     if interim_soc_bounds is not None:
-        period, lower, upper = interim_soc_bounds
-        if period not in range(len(hours) - 1) or not 0 <= lower <= upper <= battery.usable_mwh:
-            raise ValueError("Invalid charge bounds at an intermediate period")
-        model.soc[period].setlb(lower)
-        model.soc[period].setub(upper)
+        limits = (interim_soc_bounds,) if len(interim_soc_bounds) == 3 and np.isscalar(interim_soc_bounds[0]) else interim_soc_bounds
+        periods = set()
+        for period, lower, upper in limits:
+            if period in periods or period not in range(len(hours) - 1) or not 0 <= lower <= upper <= battery.usable_mwh:
+                raise ValueError("Invalid or repeated charge bounds at an intermediate period")
+            periods.add(period)
+            model.soc[period].setlb(lower)
+            model.soc[period].setub(upper)
     if max_discharge_mwh is not None:
         if not isfinite(max_discharge_mwh) or max_discharge_mwh < 0:
             raise ValueError("Maximum discharge energy must be finite and nonnegative")
