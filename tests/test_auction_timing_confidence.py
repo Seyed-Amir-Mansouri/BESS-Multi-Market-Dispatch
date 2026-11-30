@@ -9,6 +9,7 @@ from experiments.auction_timing_fallback import CONTROL, PERIOD, choose_settleme
 from experiments.auction_timing_error_boost import amplify_nearest as boost_error
 from experiments.auction_timing_feedback import amplify_nearest, eligible_rows, shift_shape
 from experiments.auction_timing_neighborhood import neighbor_paths
+from experiments.auction_timing_rank import reorder_curve
 from experiments.auction_timing_scenarios import scenario_curves
 
 
@@ -140,3 +141,10 @@ class AuctionTimingConfidenceTest(unittest.TestCase):
         weighted = base + weight * (closest[0] - base[0]) / .40
         self.assertAlmostEqual(np.median(revised["reliable_error"].mean(axis=0)), np.median(weighted.mean(axis=0)))
         self.assertFalse(np.allclose(revised["reliable_error"], revised["reliable_stronger_error"]))
+
+    def test_rank_reordering_retains_expected_prices_and_scenario_deviations(self):
+        base = np.array([[10., 20., 25., 10.], [12., 22., 14., 18.]])
+        revised = reorder_curve(base, np.array([3., 1., 4., 2.]))
+        np.testing.assert_allclose(np.sort(revised.mean(axis=0)), np.sort(base.mean(axis=0)))
+        np.testing.assert_allclose(revised[0] - revised[1], base[0] - base[1])
+        self.assertFalse(np.allclose(revised, base))

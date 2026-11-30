@@ -1,0 +1,19 @@
+{
+  "policy": "rank_guard",
+  "code_sha256": "ede84710fef389f4b0797fbb12d89fe3b0f2c7337a97f93bf5dbe671e874706f",
+  "development_dates": [
+    "2026-03-01",
+    "2026-04-27"
+  ],
+  "width_cutoff_eur_mwh": 44.83417253142179,
+  "cutoff_training_dates": [
+    "2026-03-01",
+    "2026-03-31"
+  ],
+  "development_gain_eur": 1724.4246879487182,
+  "development_weakest_day_change_eur": 42.72906856307304,
+  "development_ledger_sha256": {
+    "dev_feedback_boost": "2b068af1ac477d5cc500a9240fd07941f091bb489003de7936e91eb0aa8cc439",
+    "dev_rank": "e9cbbead7e5cb04de80e56afbba924745f5b99f28122c5bb203e67a4dfbbdbb3"
+  }
+}
