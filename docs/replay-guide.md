@@ -257,6 +257,12 @@ To replay both frozen rules together, add `--strategies fixed_target --auction-i
 
 The reference tests used a 20 MW / 40 MWh battery in day-ahead, IDA2 and IDA3. Development ran from November 1, 2025 through April 27, 2026. On the 184 evaluation days from May 1 through October 31, 2026, both rules together earned €1,054,620.89 after costs, up €212.05 from the current strategy. They improved four of six months. The average profit on the worst tenth of days, including the value of carried charge, fell from €2,869.04 to €2,867.16. The gap to the shared perfect-foresight range moved from 31.58%–33.86% to 31.57%–33.85%. On November 1–23, the same settings earned €34.63 less than the current strategy. The rules are opt-in.
 
+### Build the linked four-auction comparison
+
+Add `--include-ida1 --replay-window FIRST LAST --strategies fixed_target` to `overnight_target_study` to replay day-ahead and all three intraday auctions. Supply the frozen day-ahead baseline and its matching archives. The replay saves daily after-cost profit, each intraday auction's filled MWh and the battery's opening and closing charge.
+
+To build its linked perfect-foresight benchmark, run the same command with `--include-ida1 --replay-control CONTROL_DIR --benchmark FIRST LAST` in place of the replay window and strategy. Save the benchmark in its own folder. It verifies the saved control's markets, asset settings, dates and market archives. It can choose its own day-ahead position and overnight target, then trades through the same three intraday auction opportunities with that target fixed for the delivery day.
+
 ### Replay coordination
 
 Create the November paired comparison with `python -m bess_optimizer.stack_study --test-start 2026-11-01 --output runs/day_ahead_stack_november --solver highs`, then run:

@@ -112,10 +112,10 @@ def fill_forecast_scores(stage, paths, assumptions):
             "sell_fill_squared_error": errors[1]}
 
 
-def verify_dispatch(plan, day, opportunities, battery):
+def verify_dispatch(plan, day, opportunities, battery, *, eligible_auctions=MARKETS):
     for market in AUCTIONS:
         tag = market.lower()
-        if market not in MARKETS:
+        if market not in eligible_auctions:
             for field in ("trade_eur", "fee_eur", "revenue_tax_eur"):
                 plan[f"{tag}_{field}"] = 0.
             continue

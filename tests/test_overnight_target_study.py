@@ -1,5 +1,8 @@
+import json
+import tempfile
 import unittest
 from dataclasses import replace
+from pathlib import Path
 
 import numpy as np
 import pandas as pd
@@ -12,9 +15,24 @@ from bess_optimizer.ida1 import (
     AuctionAssumptions, AuctionContinuation, dispatch_after_fills, estimate_bid_economics, make_bids, scheduled_dispatch,
 )
 from bess_optimizer.market import Market
+from bess_optimizer.overnight_target_study import FIXED, replay_contract, verify_reference
 
 
 class OvernightTargetStudyTest(unittest.TestCase):
+    def test_linked_benchmark_rejects_a_control_with_different_market_access(self):
+        dates = pd.date_range("2026-11-01", "2026-11-02")
+        reference = pd.DataFrame(index=dates)
+        contract = replay_contract({}, {"auctions": "archive"}, (10., 30.), (Market.IDA1, Market.IDA2, Market.IDA3))
+        settings = {**contract, "dates": dates.strftime("%Y-%m-%d").to_list(), "strategies": [FIXED]}
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "replay.json"
+            path.write_text(json.dumps(settings), encoding="utf-8")
+            verify_reference(path.parent, reference, contract)
+            settings["markets"] = ["DA", "IDA2", "IDA3"]
+            path.write_text(json.dumps(settings), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "match the benchmark"):
+                verify_reference(path.parent, reference, contract)
+
     def test_forward_spread_requires_publication_before_the_decision(self):
         tomorrow = pd.Timestamp("2026-05-03")
         day = (tomorrow - pd.Timedelta(days=1)).date()
