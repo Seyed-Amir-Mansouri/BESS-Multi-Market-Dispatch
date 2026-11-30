@@ -36,6 +36,7 @@ from .rolling_continuous import replay_day
 
 IDA1_FIXED_ADJUSTMENT = "ida1_fixed_adjustment"
 IDA1_CHARGE_GUARD = "ida1_charge_guard"
+IDA1_SIZED_GUARD = "ida1_sized_guard"
 
 
 @dataclass
@@ -402,8 +403,9 @@ def replay(args):
             guard, guard_hash = read_review_model(args.ida1_guard, IDA1_ACTIONS, study.contract, cutoff)
             if guard["development_dates"] != development_dates:
                 raise ValueError("Match the fixed rule and charge guard development dates")
-            reviewers[IDA1_CHARGE_GUARD] = None
-            ida1_policies[IDA1_CHARGE_GUARD] = ida1_reviewer(guard["model"], observe=actions_at_gate.__setitem__, charge_guard=True)
+            for policy, mode in ((IDA1_CHARGE_GUARD, "screen"), (IDA1_SIZED_GUARD, "resize")):
+                reviewers[policy] = None
+                ida1_policies[policy] = ida1_reviewer(guard["model"], observe=actions_at_gate.__setitem__, guard_mode=mode)
             provenance["ida1_guard_model_sha256"] = guard_hash
     else:
         frozen, review_sha = read_review_model(args.model, ACTIONS, study.contract, cutoff)

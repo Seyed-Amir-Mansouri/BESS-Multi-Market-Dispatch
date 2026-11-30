@@ -9,7 +9,7 @@ import pandas as pd
 from .auction_bid_review import KEEP, proposal_features, review_action
 from .auction_lsmc import recovery_index
 from .auction_stack import AuctionBidReview, auction_order
-from .ida1_fill_guard import charge_risks, guarded_action
+from .ida1_fill_guard import charge_risks, guarded_action, resize_portfolios
 from .market import Market
 from .overnight_target_study import TOLERANCE_MWH
 
@@ -61,20 +61,24 @@ def ida1_candidates(study, day, timeline, position, battery, proposed, limits):
     return alternatives, pd.DataFrame(records), base
 
 
-def ida1_reviewer(model, observe=None, *, simple=False, charge_guard=False):
-    estimators = None if simple or charge_guard else tuple(lgb.Booster(model_str=value) for value in model["boosters"])
+def ida1_reviewer(model, observe=None, *, simple=False, guard_mode=None):
+    estimators = None if simple or guard_mode else tuple(lgb.Booster(model_str=value) for value in model["boosters"])
 
     def policy(study, day, battery):
         def review(_market, timeline, position, offered, limits):
             alternatives, features, context = ida1_candidates(study, day, timeline, position, battery, offered, limits)
-            if charge_guard:
+            if guard_mode == "resize":
+                orders, action = resize_portfolios(context, alternatives, model, study.costs, study.auction)
+            elif guard_mode == "screen":
                 risk = charge_risks(context, alternatives, study.costs, study.auction)
                 action = guarded_action(features.join(risk, on="action"), model)
+                orders = alternatives[action]
             else:
                 action = review_action(features, model, estimators, IDA1_ACTIONS)
+                orders = alternatives[action]
             if observe is not None:
                 observe(Market.IDA1, action)
-            return alternatives[action]
+            return orders
 
         return {Market.IDA1: review}
 

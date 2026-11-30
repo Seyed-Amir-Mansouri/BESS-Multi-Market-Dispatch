@@ -10,7 +10,7 @@ from bess_optimizer.day_ahead_bid_review import DA_ACTIONS, day_ahead_candidates
 from bess_optimizer.dispatch import Battery, TradingCosts, make_solver, solve_dispatch
 from bess_optimizer.ida1 import AuctionAssumptions, scheduled_dispatch
 from bess_optimizer.ida1_bid_review import IDA1_ACTIONS, ida1_candidates
-from bess_optimizer.ida1_fill_guard import charge_risks, guarded_action
+from bess_optimizer.ida1_fill_guard import charge_risks, guarded_action, resize_orders
 from bess_optimizer.market import Market
 
 
@@ -35,6 +35,13 @@ class EarlyAuctionReviewTest(unittest.TestCase):
         model = {"partial_limit_mwh": 1., "path_limit_mwh": .75, "simple_values": {"keep": 0., "change": 10.}}
         self.assertEqual(guarded_action(features, model), "keep")
         self.assertEqual(guarded_action(features, {**model, "path_limit_mwh": 1.}), "change")
+
+    def test_resizing_rounds_toward_the_original_and_keeps_the_right_quote(self):
+        original = np.array([-1.5, 1.2, 0., 1.]), np.array([55., 42., np.nan, 40.])
+        proposal = np.array([2., -1.5, 1.4, 0.]), np.array([45., 55., 46., np.nan])
+        bids, limits = resize_orders(original, proposal, .5)
+        np.testing.assert_allclose(bids, [.2, -.1, .7, .5])
+        np.testing.assert_allclose(limits, [45., 55., 46., 40.])
 
     def test_day_ahead_revisions_have_the_same_charge_endpoints_and_ignore_realized_price(self):
         timeline = pd.date_range("2026-08-04 00:00", periods=96, freq="15min", tz="Europe/Madrid").tz_convert("UTC")

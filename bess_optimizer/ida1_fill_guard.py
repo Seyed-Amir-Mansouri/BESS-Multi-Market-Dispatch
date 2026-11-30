@@ -4,10 +4,18 @@ import numpy as np
 import pandas as pd
 
 from .auction_bid_review import CALIBRATION_LAG_DAYS, KEEP, chosen_indices
+from .auction_lsmc import recovery_index, robust_portfolio
 from .auction_scenario_paths import project_joint_fills
 from .ida1 import AuctionScenarios
 from .market import Market
 from .reserve_commitment import charge_change
+
+
+def partial_charge_bound(old, offered, battery):
+    # Fixed quotes and the same volume cap make accepted MW monotone in offered MW.
+    # Include both extremes of extra purchases and sales under independent partial fills.
+    delta = (offered - old) / (4. * battery.discharge_efficiency)
+    return float(max(np.maximum(delta, 0.).sum(), np.maximum(-delta, 0.).sum()))
 
 
 def charge_risks(context, portfolios, costs, assumptions):
@@ -26,11 +34,7 @@ def charge_risks(context, portfolios, costs, assumptions):
             reference_charge = miss
         if reference_charge is None:
             raise ValueError("Score the original IDA1 portfolio before reviewing alternatives")
-        # Fixed quotes and the same volume cap make accepted MW monotone in offered MW.
-        # Take either extreme of extra purchases and sales under independent partial fills.
-        delta = (offered - old) / (4. * battery.discharge_efficiency)
-        partial = max(np.maximum(delta, 0.).sum(), np.maximum(-delta, 0.).sum())
-        risks.append({"action": action, "partial_drawdown_mwh": float(partial),
+        risks.append({"action": action, "partial_drawdown_mwh": partial_charge_bound(old, offered, battery),
                       "path_drawdown_mwh": float(np.quantile(np.maximum(miss - reference_charge, 0.), .9))})
     return pd.DataFrame(risks).set_index("action")
 
@@ -46,6 +50,42 @@ def guarded_action(rows, model):
     values = scores(rows, model)
     selected = int(np.argmax(values))
     return rows["action"].iat[selected] if values[selected] > 0. else KEEP
+
+
+def resize_orders(reference, proposal, fraction):
+    original, original_limits = reference
+    offered, limits = proposal
+    change = offered - original
+    adjustment = np.sign(change) * np.floor(np.abs(change) * fraction * 10 + 1e-8) / 10.
+    revised = np.round(original + adjustment, 1)
+    revised_limits = np.where(revised * original > 0., original_limits, limits)
+    return revised, np.where(revised != 0., revised_limits, np.nan)
+
+
+def resize_portfolios(context, portfolios, model, costs, assumptions):
+    """Keep the largest tested fraction that fits both charge limits and the original safeguards."""
+    reference = portfolios[KEEP]
+    subset, fractions = {KEEP: reference}, {KEEP: 0.}
+    battery = context.battery
+    recovery = recovery_index(context.timeline)
+    for action, proposal in portfolios.items():
+        if action == KEEP or model["simple_values"][action] <= 0.:
+            continue
+        maximum = partial_charge_bound(reference[0], proposal[0], battery)
+        if maximum <= 1e-8:
+            continue
+        size = min(1., model["partial_limit_mwh"] / maximum)
+        all_sizes = {f: resize_orders(reference, proposal, f) for f in (size, .75 * size, .5 * size, .25 * size)}
+        risks = charge_risks(context, {KEEP: reference, **all_sizes}, costs, assumptions)
+        for fraction, planned in all_sizes.items():
+            delta = np.abs(planned[0] - reference[0]).sum()
+            if (delta > 1e-8 and risks.at[fraction, "partial_drawdown_mwh"] <= model["partial_limit_mwh"] + 1e-8
+                    and risks.at[fraction, "path_drawdown_mwh"] <= model["path_limit_mwh"] + 1e-8
+                    and robust_portfolio(context.committed_mwh, planned[0], battery, recovery)):
+                subset[action], fractions[action] = planned, delta / np.abs(proposal[0] - reference[0]).sum()
+                break
+    action = max(fractions, key=lambda name: fractions[name] * model["simple_values"][name])
+    return subset[action], action
 
 
 def calibrate_charge_guard(rows):
