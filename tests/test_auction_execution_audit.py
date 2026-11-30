@@ -5,7 +5,7 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
-from bess_optimizer.auction_execution_audit import verify_auction_execution
+from bess_optimizer.auction_execution_audit import auction_profit_breakdown, verify_auction_execution
 from bess_optimizer.auction_stack import AUCTIONS
 from bess_optimizer.dispatch import Battery, TradingCosts, make_solver
 from bess_optimizer.ida1 import AuctionAssumptions
@@ -13,6 +13,28 @@ from bess_optimizer.market import Market
 
 
 class AuctionExecutionAuditTest(unittest.TestCase):
+    def test_profit_breakdown_uses_physical_charge_change_and_net_cash(self):
+        schedule = pd.DataFrame({"exported_mwh": [1., 0.], "imported_mwh": [0., 1.]})
+        result = pd.DataFrame({"delivery_utc": pd.date_range("2026-08-01", periods=2, freq="15min", tz="UTC"),
+                               "da_trade_eur": [20., -10.], "da_revenue_tax_eur": [2., 0.],
+                               "imbalance_eur": [3., -4.], "final_import_fee_eur": [.2, .4],
+                               "grid_charge_eur": [1., 1.], "energy_tax_eur": [.1, .3], "wear_eur": [2., 0.],
+                               "ida1_bid_mw": [-1., 1.], "ida1_limit_eur_mwh": [18., 12.],
+                               "ida1_price_eur_mwh": [16., 12.], "deviation_mwh": [.1, -.2]})
+        for market in AUCTIONS:
+            for field in ("filled_mwh", "trade_eur", "fee_eur", "revenue_tax_eur"):
+                result[f"{market.lower()}_{field}"] = 0.
+        result["ida1_filled_mwh"] = [-.25, .25]
+        result["ida1_trade_eur"] = [-4., 3.]
+        result["ida1_fee_eur"] = [.1, .1]
+        result["ida1_revenue_tax_eur"] = [0., .2]
+        result["net_eur"] = [13.6, -13.]
+        battery = Battery()
+        ledger = auction_profit_breakdown(schedule, result, battery)
+        np.testing.assert_allclose(ledger["net_eur"], result["net_eur"])
+        np.testing.assert_allclose(ledger["ida1_charge_change_mwh"], [.25 / battery.discharge_efficiency,
+                                                                      -.25 * battery.charge_efficiency])
+
     def test_rejected_bids_still_require_volume_and_publication_checks(self):
         day = pd.Timestamp("2026-08-01")
         timeline = pd.DatetimeIndex(Market.DAY_AHEAD.periods(day.date()))

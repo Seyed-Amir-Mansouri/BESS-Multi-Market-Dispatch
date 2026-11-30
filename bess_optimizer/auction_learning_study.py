@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 
 from .auction_bid_review import ACTIONS, CALIBRATION_LAG_DAYS, bid_candidates, calibrate_market, review_policy
-from .auction_execution_audit import verify_auction_execution
+from .auction_execution_audit import auction_profit_breakdown, verify_auction_execution
 from .auction_gate_diagnosis import control_day_plan, load_control
 from .auction_rule_report import benchmark_bounds, summarize
 from .auction_scenario_paths import GATES, collect_history, day_ahead_horizon, intraday_horizons, load_history, save_history
@@ -411,6 +411,7 @@ def replay(args):
             raise ValueError("A joint scenario archive must cover all four auction gates")
         reviewers.update(joint_scenarios=None, lsmc=None, combined=reviewers["reviewer"])
     records = []
+    settlement = []
     for day in study.dates:
         schedule, battery = study.plan(day)
         typical = study.control.loc[day]
@@ -441,6 +442,8 @@ def replay(args):
             net = float(result["net_eur"].sum())
             if policy == "current" and abs(net - typical["net_eur"]) >= .02:
                 raise ValueError(f"{day:%Y-%m-%d}: cannot reproduce the control on evaluation dates")
+            if args.profit_breakdown:
+                settlement.append(auction_profit_breakdown(adjusted, result, battery).assign(date=day.date().isoformat(), policy=policy))
             records.append({"date": day.date().isoformat(), "policy": policy, "net_eur": net,
                             "net_with_inventory_eur": net + typical["inventory_value_change_eur"],
                             "recovery_mwh": float(result["deviation_mwh"].abs().sum()), "runtime_seconds": runtime,
@@ -451,6 +454,8 @@ def replay(args):
                                for market in AUCTIONS}})
         print(f"{day:%Y-%m-%d}: compared {len(reviewers)} auction policies", flush=True)
     atomic_write(args.output / "daily.csv", pd.DataFrame(records).to_csv(index=False).encode())
+    if settlement:
+        atomic_write(args.output / "settlement.csv", pd.concat(settlement, ignore_index=True).to_csv(index=False).encode())
     audit = {**study.contract, "dates": study.dates.strftime("%Y-%m-%d").tolist(), "policies": list(reviewers),
              "development_dates": development_dates, "solver": study.solver[0],
              "submission_audit": "partial_fill_extrema", **provenance}
@@ -527,6 +532,7 @@ def main():
     evaluation.add_argument("--ida1-review", type=Path)
     evaluation.add_argument("--fixed-ida1-only", action="store_true",
                             help="Replay the control and an IDA1-only fixed review with only --ida1-review")
+    evaluation.add_argument("--profit-breakdown", action="store_true", help="Save quarter-hour cash, fills and charge corrections")
     continuation.add_argument("--stride", type=int, default=1)
     continuation_validation.add_argument("--fitted", type=Path, required=True)
     scoring.add_argument("--replays", nargs="+", type=Path, required=True)

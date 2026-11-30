@@ -7,6 +7,25 @@ from .auction_lsmc import recovery_index, robust_portfolio
 from .auction_stack import AUCTIONS, clear_auction_at_gate
 from .ida1 import auction_quote_limits, scheduled_dispatch
 from .intraday_quarter_study import verify_dispatch
+from .reserve_commitment import charge_change
+
+
+def auction_profit_breakdown(schedule, result, battery):
+    """Separate auction cash from the costs of delivering the resulting position."""
+    ledger = pd.DataFrame({"day_ahead_eur": result["da_trade_eur"] - result["da_revenue_tax_eur"]})
+    for market in AUCTIONS:
+        tag = market.lower()
+        ledger[f"{tag}_eur"] = result[f"{tag}_trade_eur"] - result[f"{tag}_fee_eur"] - result[f"{tag}_revenue_tax_eur"]
+    ledger["imbalance_eur"] = result["imbalance_eur"]
+    ledger["delivery_cost_eur"] = -result[["final_import_fee_eur", "grid_charge_eur", "energy_tax_eur", "wear_eur"]].sum(axis=1)
+    ledger["net_eur"] = ledger.sum(axis=1)
+    np.testing.assert_allclose(ledger["net_eur"], result["net_eur"], atol=1e-7, rtol=0.)
+    da = schedule["exported_mwh"].to_numpy() - schedule["imported_mwh"].to_numpy()
+    after_ida1 = da + result["ida1_filled_mwh"].to_numpy()
+    return ledger.assign(delivery_utc=result["delivery_utc"], da_position_mwh=da,
+                         ida1_charge_change_mwh=charge_change(after_ida1, battery) - charge_change(da, battery),
+                         **result[["ida1_bid_mw", "ida1_limit_eur_mwh", "ida1_price_eur_mwh", "ida1_filled_mwh",
+                                   "ida2_filled_mwh", "ida3_filled_mwh", "deviation_mwh"]])
 
 
 def verify_auction_execution(study, day, schedule, result, battery, opportunities):
