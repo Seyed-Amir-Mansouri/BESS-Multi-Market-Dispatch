@@ -1,0 +1,14 @@
+{
+  "policies": [
+    "timing_analog"
+  ],
+  "development_dates": [
+    "2026-03-01",
+    "2026-04-27"
+  ],
+  "code_sha256": "0eec95390f3f4cf32aeb42553070214205ed53f137c78b2394afe3a51e1367fb",
+  "development_report_sha256": "2a2dfb7a27addeec4d4c27bf58fc8342ce945ff3e2c551de834408f71468dad3",
+  "development_gain_vs_adaptive_eur": 1169.1902324300318,
+  "development_positive_months": 2,
+  "development_worst_days_change_eur": 16.925688199389583
+}
