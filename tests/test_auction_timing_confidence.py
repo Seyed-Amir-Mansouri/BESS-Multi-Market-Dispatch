@@ -6,6 +6,7 @@ import pandas as pd
 from bess_optimizer.market import Market
 from experiments.auction_timing_confidence import GATED, Match, blend_weights, match_quality, published_skill, target_checks
 from experiments.auction_timing_fallback import CONTROL, PERIOD, choose_settlements
+from experiments.auction_timing_feedback import eligible_rows, shift_shape
 from experiments.auction_timing_neighborhood import neighbor_paths
 
 
@@ -89,3 +90,14 @@ class AuctionTimingConfidenceTest(unittest.TestCase):
         self.assertLess(pd.Timestamp(audit["latest_issue_utc"]), gate)
         self.assertFalse(np.allclose(seen["local_neighbors"], paths))
         np.testing.assert_allclose(seen["local_neighbors"], new["local_neighbors"])
+
+    def test_feedback_requires_verified_prior_results_and_preserves_level(self):
+        day = pd.Timestamp("2026-04-15")
+        gate = pd.Timestamp(Market.DAY_AHEAD.auction_gate(day.date())).tz_convert("UTC")
+        old = {"day": day - pd.Timedelta(days=2), "issued": gate - pd.Timedelta(minutes=1)}
+        on_gate = {"day": old["day"], "issued": gate}
+        self.assertEqual(eligible_rows(day, [old, on_gate]), [old])
+        paths = np.array([[10., 20., 25., 10.], [12., 22., 14., 18.]])
+        revised = shift_shape(paths, [0., 4., -3., 1.])
+        self.assertEqual(np.median(revised.mean(axis=0)), np.median(paths.mean(axis=0)))
+        np.testing.assert_allclose(revised[0] - revised[1], paths[0] - paths[1])
