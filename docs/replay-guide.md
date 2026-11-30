@@ -304,6 +304,19 @@ Cached weather covered seven or eight hours of the second delivery day on all 57
 
 After the separate tests, the combination of similar-day timing and the two-curve overnight rule lost €299.62 in development. Combining the timing rule with the move toward 20 MWh lost €622.47. The overnight variants offered no reason to replace the adaptive control's night targets. The [weekend selection](auction-timing-weekend-selection.json) records a second timing candidate, chosen before scoring May–October. It uses the similar-day schedule on Saturdays and Sundays and the adaptive schedule on other days. This raised March–April profit by €810.20 and the weakest-day average by €43.52. Run `python -m experiments.auction_timing_weekends --replay REPLAY_DIR --selection docs/auction-timing-weekend-selection.json --output OUTPUT_DIR` on a completed similar-day comparison. It verifies both policies' identical charge endpoints before reusing the audited daily settlements.
 
+Over the 184 delivery days from May 1–October 31, 2026, the similar-day rule earned €1,088,538.72 after modeled costs. It gained €5,584.60 (0.516%) against the adaptive control and €34,662.33 (3.29%) against the original strategy. The gains against adaptive were €951 in May, €161 in June, €904 in July, €589 in August, €801 in September and €2,179 in October. Average net profit on the weakest 10% of days rose from €2,943.76 to €2,987.41. The gap to the same linked perfect-foresight benchmark fell from 28.06%–34.92% to 27.69%–34.59%. Average Gurobi replay time per delivery day was 1.90 seconds for the similar-day rule and 1.85 seconds for adaptive, excluding the common forecast preparation and later execution audit. The weekend-only rule gained €611.70 (0.056%) and missed the profit target. The all-days rule remains experimental pending independent evidence.
+
+Reproduce the six-month comparison with the same `$study` and `$archive` paths from the development command.
+
+```powershell
+.\.venv\Scripts\python.exe -m experiments.auction_timing_carry --baseline runs/_verification/auction_evening_rules/november_day_ahead `
+  --control "$study/evaluation/control" --benchmark "$study/evaluation/benchmarks" --auctions "$archive/omie_combined.csv" `
+  --esios "$archive/esios_combined.csv" --gas "$archive/mibgas_combined.csv" `
+  --adaptive-reference "$study/da_adaptive_errors/holdout/may-to-october-2026/paired_daily.csv" `
+  --start 2026-05-01 --end 2026-10-31 --selection docs/auction-timing-selection.json `
+  --output "$study/timing_carry/evaluation_analog" --policies timing_analog
+```
+
 ### Test late-evening rules for each auction
 
 Run `python -m bess_optimizer.auction_evening_rule_study` with the same baseline, archives and two-day `--control`. The default compares corrections to late prices in IDA2 and corrections or narrower scenarios in IDA3. At each gate the rolling correction uses cleared prices published before the decision from the previous 21 delivery dates. It needs at least seven days and clips the shift to €10/MWh. An hourly rule blends the overall evening error with the error for each local hour. The correction and scenario weights apply only from 20:00 Madrid time. The bids still use the original limits, volumes and charge protection.
