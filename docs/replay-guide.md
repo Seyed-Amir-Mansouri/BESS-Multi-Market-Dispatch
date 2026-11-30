@@ -302,6 +302,10 @@ Pass `--profit-breakdown` to `auction_learning_study replay` to record the quart
 
 Use `ida1-review-train --charge-guard` with the original development inputs to fit a separate guard. It checks each proposed change against the original bid under the same forecast paths. One limit covers the maximum additional charge change under independent partial fills. A second limit covers the 90th percentile of extra deviation from the closing target in the price paths. One version screens whole portfolios and keeps the original bid when none qualify. The other tests smaller changes, rounds trades toward the original bid, checks each portfolio for physical feasibility, and ranks them by historical average profit scaled by the share of the change that remains. Add `--ida1-guard PATH_TO_GUARD_JSON` to the `auction_holdout --fixed-ida1-only` command to compare these versions with the current and fixed-rule strategies. Use a separate output folder.
 
+The development period selected 1 MWh for both charge limits. In the May–October 2026 comparison, screening earned €1,053,941.02, €64.63 above the current strategy. It brought the combined July and August loss from €1,271.16 under the original rule down to €6.51. Its average profit on the weakest tenth of days was €2,867.29 and the gap to linked perfect foresight was 29.99%–36.67%. Resizing earned €1,053,540.23, €336.15 below current. On November 1–23, screening gained €34.58 and resizing gained €328.02.
+
+The July and August losses helped shape the new policy. A separate November 24–28 replay used five later delivery days, adding records after the frozen archive and reusing the original policy settings. Screening gained €0.23, resizing lost €6.54, and the original fixed adjustment lost €23.79. These are simulated fills with the same battery and settlement assumptions. The charge guard is an optional experiment. Select **IDA1 charge guard** in the **Auction bidding models** section for all three comparisons.
+
 ### Replay coordination
 
 Create the November paired comparison with `python -m bess_optimizer.stack_study --test-start 2026-11-01 --output runs/day_ahead_stack_november --solver highs`, then run:
