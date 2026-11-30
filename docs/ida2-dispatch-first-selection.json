@@ -1,0 +1,31 @@
+{
+  "policies": [
+    "quarter_width",
+    "recent_planning_median"
+  ],
+  "code_sha256": "45b003a2b471a771105ed3e22d5d54440cbb49bf1984a883a8feaff5d0feec0d",
+  "development_dates": [
+    "2026-03-01",
+    "2026-04-27"
+  ],
+  "development_report_sha256": "3027ef616b59cf38cd5a2721a740af2f44b28bab0eae8b2061c136027f6579d3",
+  "development_results": {
+    "quarter_width": {
+      "gain_vs_fixed_eur": 137.00156133656856,
+      "monthly_gain_vs_fixed_eur": {
+        "2026-03": 342.94957594182995,
+        "2026-04": -205.9480146052582
+      },
+      "worst_days_change_vs_fixed_eur": 23.702225971369558
+    },
+    "recent_planning_median": {
+      "gain_vs_fixed_eur": 66.04402472294169,
+      "monthly_gain_vs_fixed_eur": {
+        "2026-03": 60.52452828947469,
+        "2026-04": 5.519496433521908
+      },
+      "worst_days_change_vs_fixed_eur": 9.159935344827659
+    }
+  },
+  "reason": "Compare the largest net gain and the rule that improved both development months."
+}
