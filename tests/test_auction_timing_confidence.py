@@ -5,6 +5,7 @@ import pandas as pd
 
 from bess_optimizer.market import Market
 from experiments.auction_timing_confidence import GATED, Match, blend_weights, match_quality, published_skill, target_checks
+from experiments.auction_timing_fallback import CONTROL, PERIOD, choose_settlements
 
 
 class AuctionTimingConfidenceTest(unittest.TestCase):
@@ -57,3 +58,15 @@ class AuctionTimingConfidenceTest(unittest.TestCase):
         self.assertTrue(all(target_checks(metrics).values()))
         metrics["worst_days_change_vs_fixed_eur"] = -.01
         self.assertFalse(all(target_checks(metrics).values()))
+
+    def test_fallback_matches_daily_settlements_without_changing_overnight_charge(self):
+        dates = ["2026-03-05", "2026-03-06"]
+        daily = pd.DataFrame({"date": dates * 3, "policy": [CONTROL] * 2 + [PERIOD] * 2 + [GATED] * 2,
+                              "opening_soc_mwh": 20., "closing_soc_mwh": 20.,
+                              "net_eur": [100, 100, 80, 120, 110, 105]})
+        strength = pd.Series([.20, .30], index=dates)
+        chosen = choose_settlements(daily, strength, .25)
+        self.assertEqual(chosen["net_eur"].tolist(), [80, 105])
+        daily.loc[5, "opening_soc_mwh"] = 25.
+        with self.assertRaises(AssertionError):
+            choose_settlements(daily, strength, .25)

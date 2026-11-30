@@ -1,0 +1,20 @@
+{
+  "policy": "confidence_fallback",
+  "development_dates": [
+    "2026-03-01",
+    "2026-04-27"
+  ],
+  "code_sha256": "49c1d561b99031b7547d547bf2ebf26b963f1f6875783d7452e5434027a79c82",
+  "component_settings_sha256": "17e0f8e128b8e1d16fb3debc062b60c575d5564c0566836f3810378debaba376",
+  "training_dates": [
+    "2026-03-01",
+    "2026-03-31"
+  ],
+  "cutoff": 0.24112244835411226,
+  "development_gain_eur": 1200.8670565365173,
+  "monthly_gain_eur": {
+    "2026-03": 848.9429903066492,
+    "2026-04": 351.9240662298881
+  },
+  "development_worst_days_change_eur": 25.17087619329652
+}
