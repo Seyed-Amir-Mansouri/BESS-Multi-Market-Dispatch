@@ -183,3 +183,21 @@ class IntradayReplayTest(unittest.TestCase):
                     for fraction in (0., .25, .5, .75, 1.):
                         applied = scheduled_dispatch(position + fraction * offered * hours, hours, battery, self.solver)
                         self.assertGreaterEqual(applied.soc_mwh[-1] + 1e-8, battery.target_soc_mwh - tolerance)
+
+    def test_incremental_future_value_changes_bid_sizing_within_the_original_limits(self):
+        battery = Battery(1., 1., 2., 1., 1., 1.)
+        costs, assumptions = TradingCosts(wear_eur_mwh_discharged=0.), AuctionAssumptions()
+        hours = np.ones(2)
+        estimates = np.zeros((2, 9))
+        baseline = scheduled_dispatch(np.zeros(2), hours, battery, self.solver)
+        values = estimate_bid_economics(np.full(2, 100.), estimates, np.array([[30., 0.]]),
+                                       np.array([[0., 100.], [0., 0.]]), [0., 0.], battery, costs, assumptions)
+        original, _ = make_bids(baseline, hours, estimates, battery, costs, assumptions, self.solver, values,
+                                max_terminal_error_mwh=.5)
+        advised = replace(values, continuation_eur_per_mwh=np.array([150., 0.]))
+        reviewed, limit = make_bids(baseline, hours, estimates, battery, costs, assumptions, self.solver, advised,
+                                    max_terminal_error_mwh=.5)
+        np.testing.assert_allclose(original, [0., 0.])
+        np.testing.assert_allclose(reviewed, [.5, 0.])
+        self.assertEqual(limit[0], values.sell_limit[0])
+        self.assertTrue(np.isnan(limit[1]))

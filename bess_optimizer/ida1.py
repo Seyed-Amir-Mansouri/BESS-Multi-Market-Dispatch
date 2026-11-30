@@ -105,6 +105,7 @@ class BidEconomics:
     balance_expected_soc: bool = False
     minimum_margin_eur_mwh: float = 0.
     exact_sell_soc: np.ndarray | None = None
+    continuation_eur_per_mwh: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -417,6 +418,14 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
             else sum(buy_fill[t] * model.buy[t] + sell_fill[t] * model.sell[t] for t in model.period)
         )
         expected_cash -= economics.minimum_margin_eur_mwh * expected_volume
+    if economics is not None and economics.continuation_eur_per_mwh is not None:
+        continuation_values = np.asarray(economics.continuation_eur_per_mwh, dtype=float)
+        if continuation_values.shape != hours.shape or not np.isfinite(continuation_values).all():
+            raise ValueError("Continuation values must be finite and match the delivery timeline")
+        # Price only the expected change from the committed position. The
+        # current recovery cost, wear and existing forward schedule remain in
+        # the objective separately.
+        expected_cash += sum(continuation_values[t] * expected_position[t] for t in model.period)
     model.objective = pyo.Objective(expr=expected_cash - physical_cost(model, costs, assumptions.final_import_fee_eur_mwh)
                                     + future_profit - revision_cost,
                                     sense=pyo.maximize)
