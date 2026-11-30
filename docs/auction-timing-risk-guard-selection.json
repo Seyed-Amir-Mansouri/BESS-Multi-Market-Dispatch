@@ -1,0 +1,22 @@
+{
+  "policy": "low_confidence_risk",
+  "code_sha256": "3490946e9835e1d529d0ea5a7daaf48945ff2dea9f3601615aae4ba624686e50",
+  "development_dates": [
+    "2026-03-01",
+    "2026-04-27"
+  ],
+  "match_weight_cutoff": 0.4250246900306334,
+  "cutoff_training_dates": [
+    "2026-03-01",
+    "2026-03-31"
+  ],
+  "evaluation_warmup_sha256": [
+    "6e731cacf4f429fdee1351e2084f6c216ae537d970fb81c4d70be9968b21d9a6"
+  ],
+  "development_gain_eur": 1850.957759742043,
+  "development_weakest_day_change_eur": 54.3050441315504,
+  "development_ledger_sha256": {
+    "dev_feedback_boost": "2b068af1ac477d5cc500a9240fd07941f091bb489003de7936e91eb0aa8cc439",
+    "dev_risk": "d2e2e93f196b92155be07b62afa9171815e059eb107ca30fcaeaa1d8386c3ca5"
+  }
+}

@@ -10,6 +10,7 @@ from experiments.auction_timing_error_boost import amplify_nearest as boost_erro
 from experiments.auction_timing_feedback import amplify_nearest, eligible_rows, shift_shape
 from experiments.auction_timing_neighborhood import neighbor_paths
 from experiments.auction_timing_rank import reorder_curve
+from experiments.auction_timing_risk_guard import cautious_weight
 from experiments.auction_timing_scenarios import scenario_curves
 
 
@@ -148,3 +149,8 @@ class AuctionTimingConfidenceTest(unittest.TestCase):
         np.testing.assert_allclose(np.sort(revised.mean(axis=0)), np.sort(base.mean(axis=0)))
         np.testing.assert_allclose(revised[0] - revised[1], base[0] - base[1])
         self.assertFalse(np.allclose(revised, base))
+
+    def test_downside_weight_increases_as_match_confidence_falls(self):
+        self.assertAlmostEqual(cautious_weight(.25), .32)
+        self.assertAlmostEqual(cautious_weight(.70), .08)
+        self.assertGreater(cautious_weight(.35), cautious_weight(.45))
