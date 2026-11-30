@@ -5,6 +5,7 @@ import pandas as pd
 
 from bess_optimizer.market import Market
 from experiments.auction_timing_carry import agreed_target, analog_timing, profit_targets, smooth_correction
+from experiments.auction_timing_weekends import ADAPTIVE, ANALOG, weekend_schedule
 from experiments.overnight_weather import eligible_training
 
 
@@ -51,3 +52,11 @@ class AuctionTimingCarryTest(unittest.TestCase):
         rows = pd.DataFrame({"date": pd.date_range("2026-03-29", periods=4),
                              "known_at": [gate - pd.Timedelta(days=1), gate, gate + pd.Timedelta(hours=1), gate]})
         self.assertEqual(eligible_training(rows, first).index.tolist(), [0])
+
+    def test_calendar_rule_uses_analog_on_weekends_with_the_same_charge_endpoints(self):
+        rows = pd.DataFrame({"date": ["2026-03-06", "2026-03-07"] * 2, "policy": [ADAPTIVE] * 2 + [ANALOG] * 2,
+                             "net_eur": [15., 20., 100., 40.], "opening_soc_mwh": 20., "closing_soc_mwh": 20.})
+        self.assertEqual(weekend_schedule(rows)["net_eur"].tolist(), [15., 40.])
+        rows.loc[3, "closing_soc_mwh"] = 25.
+        with self.assertRaises(AssertionError):
+            weekend_schedule(rows)

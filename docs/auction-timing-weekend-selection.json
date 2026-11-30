@@ -1,0 +1,11 @@
+{
+  "policy": "timing_analog_weekends",
+  "development_dates": [
+    "2026-03-01",
+    "2026-04-27"
+  ],
+  "code_sha256": "a7aec045b76dc130fe5a76577d084373b43bddeb92f19dc7cf0d0f634145065a",
+  "development_daily_sha256": "c75cccee2c3c34be644fcf6b2a558b969dd8c07f53f5bae4ea0d43a5bea03ac7",
+  "development_gain_eur": 810.1988169122487,
+  "development_worst_days_change_eur": 43.51778913430837
+}
