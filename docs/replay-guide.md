@@ -294,6 +294,10 @@ For the coordinated held-out comparison, `python -m bess_optimizer.auction_holdo
 
 The dashboard shows all six strategies, monthly gains and replay time for both windows. Over 184 days, the time spent replaying each strategy was 295 seconds for current, 711 for fixed adjustments, 745 for the learned reviewer, 397 for joint scenarios, 415 for LSMC and 851 for both models. These timings cover the strategy replay and exclude forecast setup, scoring and the submission audit. The current strategy remains the default. A follow-up can test fixed adjustments one market at a time and check whether calibrating price and available volume at the bid limit restores the intraday fills lost under the joint scenarios.
 
+To measure the preset rule's effect at IDA1, run `python -m bess_optimizer.auction_holdout --plan docs/four-auction-holdout.json --fixed-ida1-only --output runs/_verification/auction_policy_learning/ida1_fixed_check`. The replay compares the current strategy and the rule learned from earlier average outcomes at IDA1. Day-ahead uses the original plan. IDA2 and IDA3 use their usual bidding policy after incorporating any earlier fills. Both replays use the same linked perfect-foresight benchmark. Select **IDA1 fixed rule** in the dashboard's **Auction bidding models** section.
+
+From May 1 through October 31, 2026, the IDA1-only rule earned €1,053,116.81 after modeled costs, €759.58 less than the current strategy. It improved four months, with losses in July and August. Average profit on the weakest tenth of days rose from €2,866.04 to €2,872.38. The gap to perfect foresight moved from 29.99%–36.67% to 30.04%–36.72%. Simulated IDA1 fills rose from 57.93 MWh to 212.10 MWh. On November 1–23 the rule earned €302.08 more and raised the average for the weakest tenth of days from €972.93 to €992.30. The six-month profit result did not meet the condition for advancing this rule to paper trading.
+
 ### Replay coordination
 
 Create the November paired comparison with `python -m bess_optimizer.stack_study --test-start 2026-11-01 --output runs/day_ahead_stack_november --solver highs`, then run:
