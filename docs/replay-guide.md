@@ -239,6 +239,12 @@ Run `python -m bess_optimizer.auction_gate_diagnosis` with the day-ahead baselin
 
 Use `gate_inputs.csv` for features available at bidding time and `outcomes.csv` for historical labels. Compare the probe profit and fill changes in `daily.csv`. The profits include downstream trade and recovery costs. Each probe starts from the same control, so compare the gains individually when choosing which rule to test.
 
+### Test late-evening rules for each auction
+
+Run `python -m bess_optimizer.auction_evening_rule_study` with the same baseline, archives and two-day `--control`. The default compares corrections to late prices in IDA2 and corrections or narrower scenarios in IDA3. At each gate the rolling correction uses cleared prices published before the decision from the previous 21 delivery dates. It needs at least seven days and clips the shift to €10/MWh. An hourly rule blends the overall evening error with the error for each local hour. The correction and scenario weights apply only from 20:00 Madrid time. The bids still use the original limits, volumes and charge protection.
+
+Choose the rules on earlier dates and pass their settings to the later replay with `--rules`. The file maps each rule name to `IDA2` and/or `IDA3` settings. Each auction accepts three fields. `width` scales the spread of scenario prices around the median, `bias` scales the correction, and `hourly` chooses whether to use the hourly adjustment. The daily ledger includes settled cash, recovery volume and daily profit after valuing carried charge.
+
 ### Replay coordination
 
 Create the November paired comparison with `python -m bess_optimizer.stack_study --test-start 2026-11-01 --output runs/day_ahead_stack_november --solver highs`, then run:

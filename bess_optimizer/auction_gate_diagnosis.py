@@ -70,14 +70,40 @@ def gate_features(market, day, stage, timeline, opening, baseline, battery, rate
     })
 
 
-def run(args):
-    control = pd.read_csv(args.control, parse_dates=["date"])
+def load_control(path):
+    control = pd.read_csv(path, parse_dates=["date"])
     control = control.loc[control["strategy"].eq(FIXED)].set_index("date")
     if len(control) < 2:
         raise ValueError("The fixed two-day control needs at least two delivery dates")
     dates = pd.date_range(control.index.min(), control.index.max())
     if not control.index.equals(dates):
         raise ValueError("Use a complete fixed two-day overnight replay")
+    return control, dates
+
+
+def control_day_plan(day, sessions, forward, last, stored, battery, costs, bounds, solver):
+    day_rows = sessions[day].reset_index(drop=True)
+    hours = day_rows["duration_minutes"].to_numpy() / 60.
+    current = day_rows["q50"].to_numpy()
+    horizon_prices, horizon_hours, interim = current, hours, None
+    if day < last:
+        upcoming = sessions[day + pd.Timedelta(days=1)]
+        shift = np.median(current) - np.median(forward.loc[day_rows["delivery_utc"]])
+        horizon_prices = np.r_[current, forward.loc[upcoming["delivery_utc"]].to_numpy() + shift]
+        horizon_hours = np.r_[hours, upcoming["duration_minutes"].to_numpy() / 60.]
+        interim = (len(hours) - 1, *bounds)
+    asset = replace(battery, initial_soc_mwh=stored["opening_soc_mwh"], terminal_soc_mwh=battery.target_soc_mwh)
+    plan = solve_dispatch(horizon_prices, horizon_hours, asset, costs, solver, interim_soc_bounds=interim)
+    target = float(np.clip(plan.soc_mwh[len(hours) - 1], *bounds))
+    if abs(target - stored["closing_soc_mwh"]) > 1e-6:
+        raise ValueError(f"{day:%Y-%m-%d}: cannot reproduce the two-day charge target")
+    asset = replace(asset, terminal_soc_mwh=target)
+    scheduled = day_rows.assign(imported_mwh=plan.imported_mwh[:len(hours)], exported_mwh=plan.exported_mwh[:len(hours)])
+    return scheduled, asset
+
+
+def run(args):
+    control, dates = load_control(args.control)
     options = SimpleNamespace(**vars(args), reference=None,
                               replay_window=(dates[0].date().isoformat(), dates[-1].date().isoformat()))
     metadata, _, inputs, hashes, imbalance, rows = baseline_rows(options)
@@ -97,25 +123,9 @@ def run(args):
     data, features, outcomes = [], [], []
 
     for day in wanted:
-        day_rows = sessions[day].reset_index(drop=True)
-        timeline = pd.DatetimeIndex(day_rows["delivery_utc"])
-        hours = day_rows["duration_minutes"].to_numpy() / 60.
-        current = day_rows["q50"].to_numpy()
-        horizon_prices, horizon_hours, interim = current, hours, None
-        if day < dates[-1]:
-            upcoming = sessions[day + pd.Timedelta(days=1)]
-            shift = np.median(current) - np.median(forward.loc[timeline])
-            horizon_prices = np.r_[current, forward.loc[upcoming["delivery_utc"]].to_numpy() + shift]
-            horizon_hours = np.r_[hours, upcoming["duration_minutes"].to_numpy() / 60.]
-            interim = (len(hours) - 1, *bounds)
         stored = control.loc[day]
-        asset = replace(battery, initial_soc_mwh=stored["opening_soc_mwh"], terminal_soc_mwh=battery.target_soc_mwh)
-        plan = solve_dispatch(horizon_prices, horizon_hours, asset, da_costs, solver, interim_soc_bounds=interim)
-        target = float(np.clip(plan.soc_mwh[len(hours) - 1], *bounds))
-        if abs(target - stored["closing_soc_mwh"]) > 1e-6:
-            raise ValueError(f"{day:%Y-%m-%d}: cannot reproduce the two-day charge target")
-        asset = replace(asset, terminal_soc_mwh=target)
-        scheduled = day_rows.assign(imported_mwh=plan.imported_mwh[:len(hours)], exported_mwh=plan.exported_mwh[:len(hours)])
+        scheduled, asset = control_day_plan(day, sessions, forward, dates[-1], stored, battery, da_costs, bounds, solver)
+        timeline = pd.DatetimeIndex(scheduled["delivery_utc"])
         opportunities = {market: {item.period: item for item in auction_opportunities(
             stages[market][day], timeline, battery, auction)} for market in MARKETS}
 
@@ -148,7 +158,7 @@ def run(args):
         original_profit = float(baseline["net_eur"].sum())
         if abs(original_profit - stored["net_eur"]) >= .02:
             raise ValueError(f"{day:%Y-%m-%d}: cannot reproduce the current strategy's settled cash")
-        rates = directional_rates(recovery, day, timeline, day_rows["price_eur_mwh"].to_numpy(), asset, costs) or (np.nan, np.nan)
+        rates = directional_rates(recovery, day, timeline, scheduled["price_eur_mwh"].to_numpy(), asset, costs) or (np.nan, np.nan)
         for market in MARKETS:
             tag = market.lower()
             stage = stages[market][day]
