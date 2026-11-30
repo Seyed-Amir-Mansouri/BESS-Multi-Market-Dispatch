@@ -346,6 +346,21 @@ The [mixed rule](auction-timing-mix-selection.json) uses the quarter-hour confid
 
 The mixed rule added €1,199.26 from May through October and improved four months. Its weakest-day average fell €6.37, and it missed the profit target. In development, raising the closest-match weight to 60% gained €879.27 and lost money in April. Adjusting the weight by match quality gained €1,106.63. Adding the published error correction to the closest-match curve gained €1,562.37. Both improved March and April and raised the weakest-day average. The [frozen feedback selection](auction-timing-feedback-selection.json) records those two candidates and the exact forecast-error history used to start the six-month replay.
 
+Reproduce the feedback comparison using the archived `$study` and `$archive` paths from the previous examples.
+
+```powershell
+.\.venv\Scripts\python.exe -m experiments.auction_timing_feedback --baseline runs/_verification/auction_evening_rules/november_day_ahead `
+  --control "$study/evaluation/control" --benchmark "$study/evaluation/benchmarks" --control-replay "$study/timing_carry/evaluation_analog" `
+  --auctions "$archive/omie_combined.csv" --esios "$archive/esios_combined.csv" --gas "$archive/mibgas_combined.csv" `
+  --start 2026-05-01 --end 2026-10-31 --selection docs/auction-timing-feedback-selection.json `
+  --output "$study/timing_confidence/evaluation_feedback" --policies nearest_with_feedback nearest_reliable `
+  --warmup "$study/timing_confidence/dev_nearest_boost/published_feedback.json"
+```
+
+For November 1–23 use `published_feedback.json` from May–October. For November 24–29 append the November 1–23 file so the same rolling adjustment can use each price once its issue time precedes the gate.
+
+Run the same archive comparison with `experiments.auction_timing_scenarios` to test forecast uncertainty from entire similar-day price curves. The correlated version keeps the 32 scenarios and the closest-match expected price curve. It pairs the forecast scenarios with historical shape variations according to the spread between the predicted cheap and expensive periods. The rule earned €1,361.85 more in March–April and improved the weakest-day average by €26.96. A weighted median gained €103.03 and lost money in April. Use the [frozen scenario selection](auction-timing-scenario-selection.json) with `--policies correlated_neighbors` and the matching benchmark for the later replays.
+
 ### Test late-evening rules for each auction
 
 Run `python -m bess_optimizer.auction_evening_rule_study` with the same baseline, archives and two-day `--control`. The default compares corrections to late prices in IDA2 and corrections or narrower scenarios in IDA3. At each gate the rolling correction uses cleared prices published before the decision from the previous 21 delivery dates. It needs at least seven days and clips the shift to €10/MWh. An hourly rule blends the overall evening error with the error for each local hour. The correction and scenario weights apply only from 20:00 Madrid time. The bids still use the original limits, volumes and charge protection.

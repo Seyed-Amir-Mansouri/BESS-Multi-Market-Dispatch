@@ -8,6 +8,7 @@ from experiments.auction_timing_confidence import GATED, Match, blend_weights, m
 from experiments.auction_timing_fallback import CONTROL, PERIOD, choose_settlements
 from experiments.auction_timing_feedback import amplify_nearest, eligible_rows, shift_shape
 from experiments.auction_timing_neighborhood import neighbor_paths
+from experiments.auction_timing_scenarios import scenario_curves
 
 
 class AuctionTimingConfidenceTest(unittest.TestCase):
@@ -112,3 +113,20 @@ class AuctionTimingConfidenceTest(unittest.TestCase):
         output, fallback = amplify_nearest(paths, paths, paths, paths, 8., for_match)
         self.assertIs(output["nearest_reliable"], paths)
         self.assertEqual(fallback, .25)
+
+    def test_matched_scenarios_keep_count_and_closest_match_mean(self):
+        rng = np.random.default_rng(42)
+        day = pd.Timestamp("2026-04-15")
+        dates = pd.date_range("2026-03-16", day)
+        columns = pd.MultiIndex.from_product([["net_demand", "solar_d1", "wind_d1"], range(6)])
+        profiles = pd.DataFrame(rng.normal(5000, 100, size=(len(dates), len(columns))), index=dates, columns=columns)
+        prices = pd.DataFrame(rng.normal(50, 20, size=(len(dates), 96)), index=dates)
+        issued = pd.Series(pd.Timestamp("2026-03-01", tz="UTC"), index=dates)
+        issued.loc[day] = pd.Timestamp(Market.DAY_AHEAD.auction_gate(day.date()))
+        quarters = np.arange(96)
+        base = rng.normal(100, 25, size=(32, len(quarters)))
+        history = prices, issued, profiles
+        result, _ = scenario_curves(day, quarters, base, base, history)
+        closest, _ = neighbor_paths(day, quarters, base, base, history, ("nearest_neighbors",))
+        self.assertEqual(result["correlated_neighbors"].shape, base.shape)
+        np.testing.assert_allclose(result["correlated_neighbors"].mean(axis=0), closest["nearest_neighbors"].mean(axis=0))
