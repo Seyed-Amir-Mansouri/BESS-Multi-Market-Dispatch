@@ -285,6 +285,8 @@ Add `--lsmc LSMC_DIR/lsmc_model.json --da-review DA_DIR/da_reviewer.json --ida1-
 
 The replay checks each submitted price and quantity against eligible delivery periods, the shared quote limits and volume cap, and earlier publication times. It verifies the charge path when only purchases fill and when only sales fill, then settles the actual replayed orders and checks the resulting position and cash. The daily ledger records the number of submitted intervals and the reviewer action by market. If calibration is interrupted after training, use `lsmc-validate --fitted LSMC_DIR/lsmc_fitted.json` with the original baseline, control and development archive to finish selecting the continuation strength from the saved regressions.
 
+For the coordinated held-out comparison, `python -m bess_optimizer.auction_holdout --plan docs/four-auction-holdout.json --output runs/_verification/auction_policy_learning/final` uses the frozen models and paired references for May–October and November 2026. Its manifest records the code and policy fingerprints. It replays each benchmark slice, keeps a log and daily ledger per slice, and writes a scored comparison for each complete window. An interrupted run can reuse its completed slices with the same code, models and plan.
+
 ### Replay coordination
 
 Create the November paired comparison with `python -m bess_optimizer.stack_study --test-start 2026-11-01 --output runs/day_ahead_stack_november --solver highs`, then run:

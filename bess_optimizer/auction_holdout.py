@@ -1,0 +1,154 @@
+"""Run the frozen auction policies on complete, benchmarked holdout windows."""
+
+import argparse
+import json
+import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import file_digest, sha256
+from pathlib import Path
+
+import pandas as pd
+
+from .auction_scenario_paths import GATES
+from .auction_bid_review import CALIBRATION_LAG_DAYS
+from .omie import atomic_write
+
+SOURCE_FILES = ("baseline", "auctions", "esios", "gas")
+MODELS = {"model": "review_model_sha256", "da-review": "da_review_model_sha256",
+          "ida1-review": "ida1_review_model_sha256", "lsmc": "lsmc_model_sha256"}
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def benchmark_slices(control, benchmark):
+    replay = read_json(control / "replay.json")
+    summary = read_json(benchmark / "benchmark.json")
+    parts = summary.get("benchmark_audit", [summary])
+    dates = []
+    for part in parts:
+        if (part["markets"] != list(GATES) or not part["fixed_overnight_target"]
+                or any(part[key] != replay[key] for key in ("market_inputs_sha256", "control_settings"))
+                or part["bounds_mwh"] != replay["overnight_bounds_mwh"]):
+            raise ValueError("Each benchmark slice must use the original four-auction control and its charge limits")
+        dates.extend(pd.date_range(part["first"], part["last"]).strftime("%Y-%m-%d"))
+    if not dates or dates != replay["dates"] or dates != pd.date_range(dates[0], dates[-1]).strftime("%Y-%m-%d").tolist():
+        raise ValueError("Benchmark slices must cover the control's delivery dates once in chronological order")
+    return [(part["first"], part["last"]) for part in parts]
+
+
+def study_command(action, options):
+    argv = [sys.executable, "-m", "bess_optimizer.auction_learning_study", action]
+    for flag, value in options.items():
+        values = value if isinstance(value, list) else [value]
+        argv.extend([f"--{flag}", *map(str, values)])
+    return argv
+
+
+def durable_plan(path):
+    plan = read_json(path)
+    source = {key: (path.parent / plan["source"][key]).resolve() for key in SOURCE_FILES}
+    models = {key: (path.parent / plan["models"][key]).resolve() for key in MODELS}
+    windows = {}
+    for name, window in plan["windows"].items():
+        if not name.replace("-", "").isalnum():
+            raise ValueError("Window names must contain only letters, digits or hyphens")
+        control = (path.parent / window["control"]).resolve()
+        benchmark = (path.parent / window["benchmark"]).resolve()
+        windows[name] = control, benchmark, benchmark_slices(control, benchmark)
+    if not windows:
+        raise ValueError("Supply at least one complete benchmarked holdout window")
+    return source, models, windows, plan.get("solver", "gurobi")
+
+
+def code_fingerprint():
+    directory = Path(__file__).resolve().parent
+    digest = sha256()
+    for file in sorted(directory.glob("*.py")):
+        digest.update(file.name.encode())
+        digest.update(file.read_bytes())
+    return digest.hexdigest()
+
+
+def fingerprint(path):
+    with path.open("rb") as handle:
+        return file_digest(handle, "sha256").hexdigest()
+
+
+def execute_slice(options, actual_hashes):
+    target = options["output"]
+    metadata = target / "replay.json"
+    if metadata.exists() and (target / "daily.csv").exists():
+        completed = read_json(metadata)
+        dates = pd.date_range(options["start"], options["end"]).strftime("%Y-%m-%d").tolist()
+        if (completed["dates"] != dates or any(completed.get(key) != val for key, val in actual_hashes.items())
+                or completed.get("submission_audit") != "partial_fill_extrema"):
+            raise ValueError(f"The saved slice differs from the frozen holdout at {target}")
+        print(f"Verified saved slice {target.name}", flush=True)
+        return
+    target.mkdir(parents=True, exist_ok=True)
+    log = target / "replay.log"
+    print(f"Starting held-out slice {target.name}", flush=True)
+    with log.open("wb") as handle:
+        process = subprocess.run(study_command("replay", options), stdout=handle, stderr=subprocess.STDOUT, check=False)
+    if process.returncode:
+        raise RuntimeError(f"Replay exited with code {process.returncode}. Read {log}")
+    print(f"Completed held-out slice {target.name}", flush=True)
+
+
+def run(plan_path, output, workers):
+    source, models, windows, solver = durable_plan(plan_path)
+    model_settings = {key: read_json(path) for key, path in models.items()}
+    joint_paths = fingerprint(models["lsmc"].with_name("joint_paths.npz"))
+    if joint_paths != model_settings["lsmc"]["joint_paths_sha256"]:
+        raise ValueError("The frozen continuation model needs its own matching scenario archive")
+    reference_artifacts = {}
+    for name, (control, benchmark, parts) in windows.items():
+        base = read_json(control / "replay.json")
+        cutoff = pd.Timestamp(parts[0][0]) - pd.Timedelta(days=CALIBRATION_LAG_DAYS)
+        for key, model in model_settings.items():
+            if (pd.Timestamp(model["development_dates"][-1]) > cutoff
+                    or any(model[field] != base[field] for field in ("market_inputs_sha256", "markets", "control_settings"))):
+                raise ValueError(f"The {key} model must match the control and be frozen before {name}")
+        reference_artifacts[name] = {"control_manifest": fingerprint(control / "replay.json"),
+                                     "control_daily": fingerprint(control / "daily.csv"),
+                                     "benchmark_manifest": fingerprint(benchmark / "benchmark.json"),
+                                     "benchmark_blocks": fingerprint(benchmark / "blocks.csv")}
+    hashes = {field: fingerprint(models[key]) for key, field in MODELS.items()}
+    manifest = {"definition": read_json(plan_path), "models_sha256": hashes, "source_code_sha256": code_fingerprint(),
+                "joint_paths_sha256": joint_paths, "reference_artifacts_sha256": reference_artifacts,
+                "baseline_sha256": {file: fingerprint(source["baseline"] / file) for file in ("run.json", "dispatch.csv")}}
+    stamp = output / "holdout_manifest.json"
+    if stamp.exists() and read_json(stamp) != manifest:
+        raise ValueError("Choose a new output folder for changed policy files, code or a different holdout plan")
+    atomic_write(stamp, json.dumps(manifest, indent=2).encode())
+    by_window = {}
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        for name, (control, benchmark, slices) in windows.items():
+            runs = []
+            for first, last in slices:
+                target = output / name / f"{first}_to_{last}"
+                options = {**source, **models, "control": control, "solver": solver, "start": first,
+                           "end": last, "output": target}
+                runs.append((target, executor.submit(execute_slice, options, hashes)))
+            by_window[name] = runs, control, benchmark
+        for name, (runs, control, benchmark) in by_window.items():
+            for _, future in runs:
+                future.result()
+            subprocess.run(study_command("score", {"replays": [path for path, _ in runs], "control": control,
+                                                  "benchmark": benchmark, "output": output / name}), check=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--plan", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--workers", type=int, default=4)
+    args = parser.parse_args()
+    run(args.plan.resolve(), args.output.resolve(), args.workers)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,25 @@
+{
+  "solver": "gurobi",
+  "source": {
+    "baseline": "../runs/_verification/auction_evening_rules/november_day_ahead",
+    "auctions": "../runs/_verification/auction_evening_rules/november_inputs/omie_combined.csv",
+    "esios": "../runs/_verification/auction_evening_rules/november_inputs/esios_combined.csv",
+    "gas": "../runs/_verification/auction_evening_rules/november_inputs/mibgas_combined.csv"
+  },
+  "models": {
+    "model": "../runs/_verification/auction_policy_learning/development/reviewer/review_model.json",
+    "da-review": "../runs/_verification/auction_policy_learning/development/day_ahead_reviewer/da_reviewer.json",
+    "ida1-review": "../runs/_verification/auction_policy_learning/development/ida1_reviewer/ida1_reviewer.json",
+    "lsmc": "../runs/_verification/auction_policy_learning/development/lsmc/lsmc_model.json"
+  },
+  "windows": {
+    "may-to-october-2026": {
+      "control": "../runs/_verification/auction_policy_learning/evaluation/control",
+      "benchmark": "../runs/_verification/auction_policy_learning/evaluation/benchmarks"
+    },
+    "november-2026": {
+      "control": "../runs/_verification/auction_policy_learning/november/control",
+      "benchmark": "../runs/_verification/auction_policy_learning/november/benchmark"
+    }
+  }
+}
