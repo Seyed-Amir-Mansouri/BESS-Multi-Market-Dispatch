@@ -10,7 +10,7 @@ import pandas as pd
 from bess_optimizer.backtest import asset_settings
 from bess_optimizer.day_ahead_horizon import ALIGNED_CARRY, CARRY, GUARDED_CARRY, RESET, simulate
 from bess_optimizer.day_ahead_fill_study import cleared_position
-from bess_optimizer.dispatch import Battery, PrefixCashLimit, TradingCosts, battery_for_delivery, make_solver, solve_dispatch
+from bess_optimizer.dispatch import Battery, Dispatch, PrefixCashLimit, TradingCosts, battery_for_delivery, make_solver, solve_dispatch
 from bess_optimizer.ida1 import dispatch_after_fills
 from bess_optimizer.overnight_replay import value_overnight_inventory
 
@@ -90,6 +90,18 @@ class DispatchTest(unittest.TestCase):
         defensive = solve_dispatch(prices, np.ones(2), Battery(), costs, self.solver, risk_weight=1)
         self.assertGreater(risk_neutral.exported_mwh.sum(), 1)
         np.testing.assert_allclose(defensive.exported_mwh, 0, atol=1e-8)
+
+    def test_forecast_agreement_keeps_each_models_expected_cash_above_the_reference(self):
+        battery = Battery(1., 1., 1., 0., 1., 1.)
+        hours, costs = np.ones(2), TradingCosts(wear_eur_mwh_discharged=0.)
+        prices = np.array([[0., 1000.], [200., 0.]])
+        zero = np.zeros(2)
+        reference = Dispatch(zero, zero, zero, self.solver[0])
+        pooled = solve_dispatch(prices, hours, battery, costs, self.solver)
+        agreed = solve_dispatch(prices, hours, battery, costs, self.solver, risk_reference=reference, forecast_group_sizes=(1, 1))
+        self.assertGreater(pooled.exported_mwh.sum(), .5)
+        self.assertTrue(np.all(agreed.settle(prices, costs).sum(axis=1) >= -1e-7))
+        np.testing.assert_allclose(agreed.exported_mwh, 0., atol=1e-8)
 
     def test_three_day_dispatch_enforces_bounds_at_both_midnights(self):
         battery = Battery(10., 10., 10., 5., 1., 1.)

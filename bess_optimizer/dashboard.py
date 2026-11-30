@@ -1447,6 +1447,8 @@ def auction_policy_comparison(filename, title, names) -> None:
             dates = " to ".join(report["dates"])
             if filename == "auction_learning_comparison.json":
                 results = report["results"]
+                if "da_forecast_agreement" in results:
+                    return f"{dates} · Adaptive day-ahead forecasts"
                 if "da_trade_timing_risk" in results:
                     return f"{dates} · Day-ahead trade timing"
                 if "da_recent_fit" in results:
@@ -1537,7 +1539,9 @@ def profit_gap() -> None:
              "da_current_risk": "Original scenarios with downside control",
              "da_recent_risk": "Refreshed scenarios with downside control", "da_blended_risk": "Blended forecast with downside control",
              "da_plain_timing_risk": "Ordinary price shape with downside control", "da_trade_timing_median": "Trading-weighted price shape",
-             "da_trade_timing_risk": "Trading-weighted shape with downside control"}
+             "da_trade_timing_risk": "Trading-weighted shape with downside control",
+             "da_recent_error_risk": "Recent forecast-error correction", "da_context_error_risk": "Corrections from similar market days",
+             "da_forecast_agreement": "Agreement between forecasts"}
     auction_opportunity_diagnosis()
     auction_policy_comparison("auction_learning_comparison.json", "Auction bidding models", names)
     auction_inventory_comparison()

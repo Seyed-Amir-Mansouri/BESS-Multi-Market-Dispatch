@@ -103,11 +103,11 @@ def execute_slice(options, actual_hashes, *, day_ahead_refit=False):
 
 
 def run(plan_path, output, workers, *, fixed_ida1_only=False, ida1_guard=None, day_ahead_refit=False, design_end="2026-04-27",
-        trade_timing=False):
+        trade_timing=False, adaptive_errors=False):
     if ida1_guard is not None and not fixed_ida1_only:
         raise ValueError("Add the charge guard to the isolated IDA1 holdout")
-    if trade_timing and not day_ahead_refit:
-        raise ValueError("Compare the trade timing models with --day-ahead-refit")
+    if (trade_timing or adaptive_errors) and not day_ahead_refit:
+        raise ValueError("Use --day-ahead-refit to compare trade timing or adaptive forecasts")
     model_flags = ("ida1-review",) if fixed_ida1_only else MODELS
     if day_ahead_refit:
         model_flags = ()
@@ -135,7 +135,7 @@ def run(plan_path, output, workers, *, fixed_ida1_only=False, ida1_guard=None, d
                 "reference_artifacts_sha256": reference_artifacts,
                 "baseline_sha256": {file: fingerprint(source["baseline"] / file) for file in ("run.json", "dispatch.csv")}}
     if day_ahead_refit:
-        manifest["day_ahead_refit"] = {"design_end": design_end, "trade_timing": trade_timing}
+        manifest["day_ahead_refit"] = {"design_end": design_end, "trade_timing": trade_timing, "adaptive_errors": adaptive_errors}
     elif fixed_ida1_only:
         manifest["fixed_ida1_only"] = True
     else:
@@ -161,6 +161,8 @@ def run(plan_path, output, workers, *, fixed_ida1_only=False, ida1_guard=None, d
                     options["design-end"] = design_end
                 if trade_timing:
                     options["trade-timing"] = []
+                if adaptive_errors:
+                    options["adaptive-errors"] = []
                 runs.append((target, executor.submit(execute_slice, options, hashes, day_ahead_refit=day_ahead_refit)))
             by_window[name] = runs, control, benchmark
         for name, (runs, control, benchmark) in by_window.items():
@@ -180,10 +182,12 @@ def main():
     mode.add_argument("--day-ahead-refit", action="store_true", help="Compare monthly day-ahead refits with the stored auction control")
     parser.add_argument("--ida1-guard", type=Path, help="Add the frozen charge guard to the IDA1 comparison")
     parser.add_argument("--design-end", default="2026-04-27", help="Latest development date for the day-ahead refit experiment")
-    parser.add_argument("--trade-timing", action="store_true", help="Compare dispatch-weighted price shapes in the day-ahead refit")
+    comparison = parser.add_mutually_exclusive_group()
+    comparison.add_argument("--trade-timing", action="store_true", help="Compare dispatch-weighted price shapes in the day-ahead refit")
+    comparison.add_argument("--adaptive-errors", action="store_true", help="Compare updates using published price forecast errors")
     args = parser.parse_args()
     run(args.plan.resolve(), args.output.resolve(), args.workers, fixed_ida1_only=args.fixed_ida1_only, ida1_guard=args.ida1_guard,
-        day_ahead_refit=args.day_ahead_refit, design_end=args.design_end, trade_timing=args.trade_timing)
+        day_ahead_refit=args.day_ahead_refit, design_end=args.design_end, trade_timing=args.trade_timing, adaptive_errors=args.adaptive_errors)
 
 
 if __name__ == "__main__":

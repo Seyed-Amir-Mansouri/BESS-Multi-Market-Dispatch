@@ -299,6 +299,7 @@ def solve_dispatch(
     minimum_day_ahead_fill: float = 1.,
     day_ahead_recovery_periods: int | None = None,
     continuation_eur_per_mwh: np.ndarray | None = None,
+    forecast_group_sizes: tuple[int, ...] | None = None,
 ) -> Dispatch:
     prices = np.atleast_2d(np.asarray(scenarios, dtype=float))
     hours = np.asarray(hours, dtype=float)
@@ -331,7 +332,7 @@ def solve_dispatch(
         cash_prices = add_cash_limit(model, model, cash_limit, tail_probability, costs)
         if cash_prices.shape[1] >= len(hours):
             raise ValueError("Cash limit must cover less than the full horizon")
-    if risk_weight or cash_limit is not None:
+    if risk_weight or cash_limit is not None or forecast_group_sizes is not None:
         minimum = prices.min(axis=0)
         if cash_limit is not None:
             prefix = cash_prices.shape[1]
@@ -340,13 +341,24 @@ def solve_dispatch(
 
     mean_profit = trade_profit(model, prices, costs)
     objective = mean_profit
+    reference_profit = np.zeros(len(prices))
+    if (risk_weight or forecast_group_sizes is not None) and risk_reference is not None:
+        if (risk_reference.imported_mwh.shape != hours.shape or risk_reference.exported_mwh.shape != hours.shape
+                or not np.isfinite([risk_reference.imported_mwh, risk_reference.exported_mwh]).all()):
+            raise ValueError("Risk reference must cover the same delivery intervals")
+        reference_profit = risk_reference.settle(prices, costs, hours=hours).sum(axis=1)
+    if forecast_group_sizes is not None:
+        if (risk_reference is None or len(forecast_group_sizes) < 2
+                or any(not isinstance(size, (int, np.integer)) or size < 1 for size in forecast_group_sizes)
+                or sum(forecast_group_sizes) != len(prices)):
+            raise ValueError("Forecast agreement needs a reference and at least two complete scenario groups")
+        # Each forecast family must support the change in expected after-cost cash.
+        model.forecast_agreement = pyo.ConstraintList()
+        start = 0
+        for stop in np.cumsum(forecast_group_sizes):
+            model.forecast_agreement.add(trade_profit(model, prices[start:stop], costs) >= reference_profit[start:stop].mean())
+            start = stop
     if risk_weight:
-        reference_profit = np.zeros(len(prices))
-        if risk_reference is not None:
-            if (risk_reference.imported_mwh.shape != hours.shape or risk_reference.exported_mwh.shape != hours.shape
-                    or not np.isfinite([risk_reference.imported_mwh, risk_reference.exported_mwh]).all()):
-                raise ValueError("Risk reference must cover the same delivery intervals")
-            reference_profit = risk_reference.settle(prices, costs, hours=hours).sum(axis=1)
         model.scenario = pyo.RangeSet(0, len(prices) - 1)
         model.threshold = pyo.Var(domain=pyo.Reals)
         model.shortfall = pyo.Var(model.scenario, domain=pyo.NonNegativeReals)
