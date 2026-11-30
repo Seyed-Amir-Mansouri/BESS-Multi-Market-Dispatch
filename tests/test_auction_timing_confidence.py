@@ -9,6 +9,7 @@ from experiments.auction_timing_fallback import CONTROL, PERIOD, choose_settleme
 from experiments.auction_timing_dual_guard import choose as choose_guard
 from experiments.auction_timing_error_boost import amplify_nearest as boost_error
 from experiments.auction_timing_feedback import amplify_nearest, eligible_rows, shift_shape
+from experiments.auction_timing_market_lag import lag_market_profiles
 from experiments.auction_timing_neighborhood import neighbor_paths
 from experiments.auction_timing_rank import reorder_curve
 from experiments.auction_timing_risk_guard import cautious_weight
@@ -163,3 +164,21 @@ class AuctionTimingConfidenceTest(unittest.TestCase):
         risk = rank.assign(net_eur=[120, 110, 70])
         chosen = choose_guard(rank, risk, pd.Series([False, True, False], index=rank.index))
         self.assertEqual(chosen["net_eur"].tolist(), [80, 110, 70])
+
+    def test_lagged_ida_feature_requires_publication_before_the_next_day_ahead_gate(self):
+        delivery = pd.Timestamp("2026-03-16")
+        next_day = delivery + pd.Timedelta(days=1)
+        records = []
+        for market in (Market.DAY_AHEAD, Market.IDA3):
+            issue = (Market.DAY_AHEAD.auction_gate(delivery.date()) if market == Market.DAY_AHEAD
+                     else Market.IDA3.auction_gate(delivery.date())) + pd.Timedelta(minutes=40)
+            for number, period in market.eligible_periods(delivery.date()).items():
+                records.append({"market": market.value, "duration_minutes": 15, "delivery_date": delivery,
+                                "delivery_utc": period, "volume_report_issued_at": issue.isoformat(),
+                                "status": "cleared", "price_eur_mwh": 20. + number})
+        rows = pd.DataFrame(records)
+        _, spread, _, _ = lag_market_profiles(rows)
+        self.assertIn(next_day, spread.index)
+        rows.loc[rows["market"].eq("IDA3"), "volume_report_issued_at"] = Market.DAY_AHEAD.auction_gate(next_day.date()).isoformat()
+        _, late_spread, _, _ = lag_market_profiles(rows)
+        self.assertNotIn(next_day, late_spread.index)

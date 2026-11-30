@@ -1,0 +1,33 @@
+{
+  "policies": [
+    "lagged_da_match",
+    "lagged_ida_match"
+  ],
+  "development_dates": [
+    "2026-03-01",
+    "2026-04-27"
+  ],
+  "code_sha256": "839aa97889ee00a1e2988e15b913fda46a8d01132b466da264d4275ff54bc560",
+  "development_report_sha256": "5968ed844766409fa5dc700d637d6841aaa38e939f2a8f1f1b6ba59f8dae596a",
+  "evaluation_warmup_sha256": [
+    "6e731cacf4f429fdee1351e2084f6c216ae537d970fb81c4d70be9968b21d9a6"
+  ],
+  "development_results": {
+    "lagged_da_match": {
+      "gain_vs_fixed_eur": 1584.6253041148593,
+      "monthly_gain_vs_fixed_eur": {
+        "2026-03": 1009.7610336691562,
+        "2026-04": 574.864270445716
+      },
+      "worst_days_change_vs_fixed_eur": 29.572783645725963
+    },
+    "lagged_ida_match": {
+      "gain_vs_fixed_eur": 1506.8209641897993,
+      "monthly_gain_vs_fixed_eur": {
+        "2026-03": 879.2652793977966,
+        "2026-04": 627.5556847920213
+      },
+      "worst_days_change_vs_fixed_eur": 31.977282475908737
+    }
+  }
+}
