@@ -24,6 +24,7 @@ from .dispatch import Battery, TradingCosts, make_solver
 from .five_market_benchmark import auction_opportunities
 from .ida1 import AuctionAssumptions
 from .ida1_bid_review import IDA1_ACTIONS, ida1_candidates, ida1_reviewer
+from .ida1_fill_guard import calibrate_charge_guard, charge_risks
 from .intraday_quarter_study import verify_dispatch
 from .market import Market, continuous_gate
 from .market_inputs import MARKET_INPUT_DEFAULTS
@@ -34,6 +35,7 @@ from .overnight_target_study import (
 from .rolling_continuous import replay_day
 
 IDA1_FIXED_ADJUSTMENT = "ida1_fixed_adjustment"
+IDA1_CHARGE_GUARD = "ida1_charge_guard"
 
 
 @dataclass
@@ -266,6 +268,8 @@ def train_ida1(args):
         original = float(control["net_eur"].sum())
         proposals, features, context = ida1_candidates(study, day, timeline, position, battery,
                                                        control["ida1_bid_mw"].to_numpy(), control["ida1_limit_eur_mwh"].to_numpy())
+        if args.charge_guard:
+            features = features.join(charge_risks(context, proposals, study.costs, study.auction), on="action")
         opportunities = market_opportunities(study, day, schedule, battery)
         cache, gains = {}, []
         for action, orders in proposals.items():
@@ -277,10 +281,11 @@ def train_ida1(args):
         print(f"{day:%Y-%m-%d}: verified {len(cache)} executable first-auction portfolios", flush=True)
     outcomes = pd.concat(records, ignore_index=True)
     atomic_write(args.output / "ida1_counterfactuals.csv", outcomes.to_csv(index=False).encode())
-    model = calibrate_market(outcomes, IDA1_ACTIONS)
+    model = calibrate_charge_guard(outcomes) if args.charge_guard else calibrate_market(outcomes, IDA1_ACTIONS)
     report = {**study.contract, "development_dates": study.dates[[0, -1]].strftime("%Y-%m-%d").tolist(),
               "actions": IDA1_ACTIONS, "model": model}
-    atomic_write(args.output / "ida1_reviewer.json", json.dumps(report, indent=2, allow_nan=False).encode())
+    filename = "ida1_charge_guard.json" if args.charge_guard else "ida1_reviewer.json"
+    atomic_write(args.output / filename, json.dumps(report, indent=2, allow_nan=False).encode())
 
 
 def lsmc_replay(study, day, schedule, battery, histories, horizons, models, scale, reviewer=None, da_review=None, ida1_review=None):
@@ -373,6 +378,8 @@ def replay(args):
             raise ValueError("Supply only --ida1-review with --fixed-ida1-only")
     elif args.model is None:
         raise ValueError("Supply --model for the full auction review")
+    if args.ida1_guard is not None and not args.fixed_ida1_only:
+        raise ValueError("Replay the IDA1 charge guard alongside --fixed-ida1-only")
     study = load_study(args)
     cutoff = study.dates[0] - pd.Timedelta(days=CALIBRATION_LAG_DAYS)
     optional, provenance, actions_at_gate = {}, {}, {}
@@ -391,6 +398,13 @@ def replay(args):
     if args.fixed_ida1_only:
         reviewers[IDA1_FIXED_ADJUSTMENT] = None
         development_dates = provenance["ida1_review_development_dates"]
+        if args.ida1_guard is not None:
+            guard, guard_hash = read_review_model(args.ida1_guard, IDA1_ACTIONS, study.contract, cutoff)
+            if guard["development_dates"] != development_dates:
+                raise ValueError("Match the fixed rule and charge guard development dates")
+            reviewers[IDA1_CHARGE_GUARD] = None
+            ida1_policies[IDA1_CHARGE_GUARD] = ida1_reviewer(guard["model"], observe=actions_at_gate.__setitem__, charge_guard=True)
+            provenance["ida1_guard_model_sha256"] = guard_hash
     else:
         frozen, review_sha = read_review_model(args.model, ACTIONS, study.contract, cutoff)
         provenance["review_model_sha256"] = review_sha
@@ -530,10 +544,12 @@ def main():
     evaluation.add_argument("--lsmc", type=Path)
     evaluation.add_argument("--da-review", type=Path)
     evaluation.add_argument("--ida1-review", type=Path)
+    evaluation.add_argument("--ida1-guard", type=Path, help="Also replay the frozen IDA1 charge guard")
     evaluation.add_argument("--fixed-ida1-only", action="store_true",
                             help="Replay the control and an IDA1-only fixed review with only --ida1-review")
     evaluation.add_argument("--profit-breakdown", action="store_true", help="Save quarter-hour cash, fills and charge corrections")
     continuation.add_argument("--stride", type=int, default=1)
+    ida1_training.add_argument("--charge-guard", action="store_true", help="Calibrate limits on additional unmatched charge")
     continuation_validation.add_argument("--fitted", type=Path, required=True)
     scoring.add_argument("--replays", nargs="+", type=Path, required=True)
     scoring.add_argument("--control", type=Path, required=True)

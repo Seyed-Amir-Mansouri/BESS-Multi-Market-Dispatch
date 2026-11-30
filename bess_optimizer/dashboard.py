@@ -1447,6 +1447,8 @@ def auction_policy_comparison(filename, title, names) -> None:
             dates = " to ".join(report["dates"])
             if filename == "auction_learning_comparison.json":
                 results = report["results"]
+                if "ida1_charge_guard" in results:
+                    return f"{dates} · IDA1 charge guard"
                 if "ida1_fixed_adjustment" in results:
                     return f"{dates} · IDA1 fixed rule"
                 study = "Four-auction review and LSMC" if "lsmc" in results else "Earlier IDA2 and IDA3 review"
@@ -1494,7 +1496,8 @@ def auction_inventory_comparison() -> None:
 
 def profit_gap() -> None:
     names = {"current": "Current strategy", "fixed_adjustment": "Fixed adjustment", "reviewer": "Learned bid reviewer",
-             "ida1_fixed_adjustment": "IDA1 fixed adjustment", "joint_scenarios": "Joint scenarios only",
+             "ida1_fixed_adjustment": "IDA1 fixed adjustment", "ida1_charge_guard": "IDA1 charge guard",
+             "joint_scenarios": "Joint scenarios only",
              "lsmc": "LSMC", "combined": "LSMC and bid reviewer"}
     auction_policy_comparison("auction_learning_comparison.json", "Auction bidding models", names)
     auction_inventory_comparison()

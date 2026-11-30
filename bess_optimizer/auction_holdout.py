@@ -98,9 +98,13 @@ def execute_slice(options, actual_hashes):
     print(f"Completed held-out slice {target.name}", flush=True)
 
 
-def run(plan_path, output, workers, *, fixed_ida1_only=False):
+def run(plan_path, output, workers, *, fixed_ida1_only=False, ida1_guard=None):
+    if ida1_guard is not None and not fixed_ida1_only:
+        raise ValueError("Add the charge guard to the isolated IDA1 holdout")
     model_flags = ("ida1-review",) if fixed_ida1_only else MODELS
     source, models, windows, solver = durable_plan(plan_path, model_flags)
+    if ida1_guard is not None:
+        models["ida1-guard"] = ida1_guard.resolve()
     model_settings = {key: read_json(path) for key, path in models.items()}
     reference_artifacts = {}
     for name, (control, benchmark, parts) in windows.items():
@@ -114,7 +118,8 @@ def run(plan_path, output, workers, *, fixed_ida1_only=False):
                                      "control_daily": fingerprint(control / "daily.csv"),
                                      "benchmark_manifest": fingerprint(benchmark / "benchmark.json"),
                                      "benchmark_blocks": fingerprint(benchmark / "blocks.csv")}
-    hashes = {MODELS[key]: fingerprint(path) for key, path in models.items()}
+    fields = {**MODELS, "ida1-guard": "ida1_guard_model_sha256"}
+    hashes = {fields[key]: fingerprint(path) for key, path in models.items()}
     manifest = {"definition": read_json(plan_path), "models_sha256": hashes, "source_code_sha256": code_fingerprint(),
                 "reference_artifacts_sha256": reference_artifacts,
                 "baseline_sha256": {file: fingerprint(source["baseline"] / file) for file in ("run.json", "dispatch.csv")}}
@@ -154,8 +159,9 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--fixed-ida1-only", action="store_true", help="Compare the frozen IDA1 fixed rule with the control")
+    parser.add_argument("--ida1-guard", type=Path, help="Add the frozen charge guard to the IDA1 comparison")
     args = parser.parse_args()
-    run(args.plan.resolve(), args.output.resolve(), args.workers, fixed_ida1_only=args.fixed_ida1_only)
+    run(args.plan.resolve(), args.output.resolve(), args.workers, fixed_ida1_only=args.fixed_ida1_only, ida1_guard=args.ida1_guard)
 
 
 if __name__ == "__main__":

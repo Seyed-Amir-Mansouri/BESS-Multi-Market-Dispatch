@@ -5,10 +5,12 @@ import numpy as np
 import pandas as pd
 
 from bess_optimizer.auction_lsmc import recovery_index, robust_portfolio
+from bess_optimizer.auction_stack import AuctionBidReview
 from bess_optimizer.day_ahead_bid_review import DA_ACTIONS, day_ahead_candidates
 from bess_optimizer.dispatch import Battery, TradingCosts, make_solver, solve_dispatch
 from bess_optimizer.ida1 import AuctionAssumptions, scheduled_dispatch
 from bess_optimizer.ida1_bid_review import IDA1_ACTIONS, ida1_candidates
+from bess_optimizer.ida1_fill_guard import charge_risks, guarded_action
 from bess_optimizer.market import Market
 
 
@@ -16,6 +18,23 @@ class EarlyAuctionReviewTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.solver = make_solver("highs")
+
+    def test_charge_guard_sees_one_sided_fills_with_balanced_offers(self):
+        times = pd.date_range("2026-08-04", periods=2, freq="15min", tz="UTC")
+        battery = Battery()
+        old = np.zeros(2), np.full(2, np.nan)
+        new = np.array([-3.8, 3.8]), np.array([45., 55.])
+        prices = np.array([[40., 60.], [50., 60.], [40., 50.]])
+        context = AuctionBidReview(Market.IDA1, times[0], times, np.arange(2), np.zeros(2), np.full(2, 50.),
+                                   {}, np.full((2, 9), 50.), np.full((2, 2), 500.), np.zeros(2), prices,
+                                   battery, *old)
+        risk = charge_risks(context, {"keep": old, "change": new}, TradingCosts(), AuctionAssumptions())
+        self.assertAlmostEqual(risk.at["change", "partial_drawdown_mwh"], 1.)
+        self.assertGreater(risk.at["change", "path_drawdown_mwh"], .9)
+        features = pd.DataFrame({"action": ["keep", "change"], "removed_mwh": [0., 1.9]}).join(risk, on="action")
+        model = {"partial_limit_mwh": 1., "path_limit_mwh": .75, "simple_values": {"keep": 0., "change": 10.}}
+        self.assertEqual(guarded_action(features, model), "keep")
+        self.assertEqual(guarded_action(features, {**model, "path_limit_mwh": 1.}), "change")
 
     def test_day_ahead_revisions_have_the_same_charge_endpoints_and_ignore_realized_price(self):
         timeline = pd.date_range("2026-08-04 00:00", periods=96, freq="15min", tz="Europe/Madrid").tz_convert("UTC")

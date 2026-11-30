@@ -298,6 +298,10 @@ To measure the preset rule's effect at IDA1, run `python -m bess_optimizer.aucti
 
 From May 1 through October 31, 2026, the IDA1-only rule earned €1,053,116.81 after modeled costs, €759.58 less than the current strategy. It improved four months, with losses in July and August. Average profit on the weakest tenth of days rose from €2,866.04 to €2,872.38. The gap to perfect foresight moved from 29.99%–36.67% to 30.04%–36.72%. Simulated IDA1 fills rose from 57.93 MWh to 212.10 MWh. On November 1–23 the rule earned €302.08 more and raised the average for the weakest tenth of days from €972.93 to €992.30. The six-month profit result did not meet the condition for advancing this rule to paper trading.
 
+Pass `--profit-breakdown` to `auction_learning_study replay` to record the quarter-hour contributions to profit under `settlement.csv`. In July and August the extra IDA1 trades added €5,254.39 in auction cash. The later auctions lost €4,741.68 and imbalance cash fell by €1,793.46. The resulting after-cost loss was €1,271.16 across the two months. The breakdown counts the later cost of an early auction decision along with the money received at that auction.
+
+Use `ida1-review-train --charge-guard` with the original development inputs to fit a separate guard. It checks each proposed change against the original bid under the same forecast paths. One limit covers the maximum additional charge change under independent partial fills. A second limit covers the 90th percentile of extra deviation from the closing target in the price paths. The guard ranks the eligible bids by historical average profit and keeps the original bid when none qualify. Add `--ida1-guard PATH_TO_GUARD_JSON` to the `auction_holdout --fixed-ida1-only` command to compare all three policies. Use a separate output folder.
+
 ### Replay coordination
 
 Create the November paired comparison with `python -m bess_optimizer.stack_study --test-start 2026-11-01 --output runs/day_ahead_stack_november --solver highs`, then run:
