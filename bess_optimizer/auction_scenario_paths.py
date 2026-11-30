@@ -8,6 +8,7 @@ import pandas as pd
 
 from .auction_stack import AUCTIONS, make_auction_stages, prepare_auction_forecast
 from .forecast import QUANTILES
+from .ida1 import AuctionScenarios, clear_bids
 from .market import MADRID
 from .omie import atomic_write
 
@@ -17,12 +18,6 @@ class GateMarketForecast:
     quarter: np.ndarray
     prices: np.ndarray
     probabilities: np.ndarray
-    opposing_volume_mw: np.ndarray
-
-
-@dataclass(frozen=True)
-class GatePaths:
-    prices: np.ndarray
     opposing_volume_mw: np.ndarray
 
 
@@ -76,7 +71,7 @@ class JointAuctionHistory:
             prices = np.column_stack([np.interp(ranks[:, i], forecast.probabilities, forecast.prices[i])
                                       for i in range(len(q))])
             volumes = ratios * forecast.opposing_volume_mw[None, :, :]
-            result[market] = GatePaths(prices, volumes)
+            result[market] = AuctionScenarios(prices, volumes)
         return result
 
 
@@ -84,6 +79,17 @@ def gate_market_forecast(stage):
     rows, estimates, (volume, _, _) = stage
     times = rows.index.tz_convert(MADRID)
     return GateMarketForecast(np.asarray(times.hour * 4 + times.minute // 15), estimates, QUANTILES, volume)
+
+
+def project_joint_fills(market, eligible, offered_mw, limits, scenarios, costs, assumptions):
+    """Settle a single proposed portfolio against every sampled market outcome."""
+    prices, depth = scenarios.prices, scenarios.opposing_volume_mw
+    fills = np.zeros((len(prices), len(offered_mw)))
+    product_fills = clear_bids(offered_mw[eligible], limits[eligible], prices, depth[..., 1], depth[..., 0], .25, assumptions)
+    fills[:, eligible] = product_fills
+    tax = np.maximum(product_fills, 0.) * costs.sale_tax(prices, market)
+    net = product_fills * prices - np.abs(product_fills) * assumptions.fee_eur_mwh - tax
+    return fills, net.sum(axis=1)
 
 
 def gate_signals(stage):

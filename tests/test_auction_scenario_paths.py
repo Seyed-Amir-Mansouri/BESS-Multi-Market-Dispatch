@@ -3,11 +3,24 @@ import unittest
 import numpy as np
 import pandas as pd
 
-from bess_optimizer.auction_scenario_paths import GateMarketForecast, JointAuctionHistory
+from bess_optimizer.auction_scenario_paths import GateMarketForecast, JointAuctionHistory, project_joint_fills
+from bess_optimizer.dispatch import TradingCosts
+from bess_optimizer.ida1 import AuctionAssumptions, AuctionScenarios
 from bess_optimizer.market import Market
 
 
 class JointAuctionHistoryTest(unittest.TestCase):
+    def test_projection_applies_volume_price_marginal_fill_and_costs_on_the_same_path(self):
+        prices = np.array([[50., 100.], [70., 89.]])
+        depth = np.array([[[100., 500.], [100., 200.]], [[500., 500.], [100., 500.]]])
+        paths = AuctionScenarios(prices, depth)
+        costs = TradingCosts(revenue_tax_fraction=.049, revenue_tax_markets=("IDA2",))
+        assumptions = AuctionAssumptions()
+        fill, value = project_joint_fills(Market.IDA2, np.array([0, 2]), np.array([-4., 0., 3.]),
+                                         np.array([50., np.nan, 90.]), paths, costs, assumptions)
+        np.testing.assert_allclose(fill, [[-.25, 0., .5], [0., 0., 0.]])
+        np.testing.assert_allclose(value, [(-50. - .1) * .25 + (100. - 4.9 - .1) * .5, 0.])
+
     def test_draw_uses_the_same_published_row_for_prices_and_volume_across_markets(self):
         available = pd.date_range("2026-01-01", periods=12, freq="D", tz="UTC")
         ranks = np.repeat(np.linspace(.2, .7, 12)[:, None], 96, axis=1)

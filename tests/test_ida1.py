@@ -201,3 +201,16 @@ class IntradayReplayTest(unittest.TestCase):
         np.testing.assert_allclose(reviewed, [.5, 0.])
         self.assertEqual(limit[0], values.sell_limit[0])
         self.assertTrue(np.isnan(limit[1]))
+
+    def test_correlated_depth_limits_scenario_fills_without_raising_submission_caps(self):
+        battery, assumptions, costs = Battery(), AuctionAssumptions(), TradingCosts()
+        prices = np.array([[60.], [60.], [43.], [60.]])
+        depth = np.array([[[100., 0.]], [[100., 30.]], [[100., 200.]], [[100., 200.]]])
+        forecasts = np.full((1, 9), 50.)
+        original = estimate_bid_economics(np.array([50.]), forecasts, prices, np.array([[100., 100.]]),
+                                         [0., 0.], battery, costs, assumptions)
+        modeled = estimate_bid_economics(np.array([50.]), forecasts, prices, np.array([[100., 100.]]),
+                                        [0., 0.], battery, costs, assumptions, opposing_volume_paths=depth)
+        np.testing.assert_allclose(modeled.sell_cap, original.sell_cap)
+        np.testing.assert_allclose(modeled.sell_paths[:, 0], [0., .3, 0., 1.])
+        np.testing.assert_allclose(modeled.buy_paths[:, 0], [0., 0., 1., 0.])

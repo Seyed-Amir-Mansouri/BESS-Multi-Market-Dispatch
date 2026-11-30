@@ -17,7 +17,7 @@ from .dispatch import (
 from .forecast import QUANTILES, fit_forecast
 from .fundamental_history import coverage, saved_archive
 from .ida1 import (
-    ADAPTIVE_QUOTE_QUANTILES, BASELINE, SPREAD_FEATURES, AuctionAssumptions, clear_bids, dispatch_after_fills,
+    ADAPTIVE_QUOTE_QUANTILES, BASELINE, SPREAD_FEATURES, AuctionAssumptions, AuctionScenarios, clear_bids, dispatch_after_fills,
     estimate_bid_economics, make_bids, recovery_inputs, scheduled_dispatch, spread_frame,
 )
 from .market import Market
@@ -182,6 +182,11 @@ def auction_order(stage, timeline, schedule, battery, costs, assumptions, solver
     hours = np.full(len(timeline), 0.25)
     full_estimate = np.zeros((len(timeline), len(QUANTILES)))
     full_estimate[positions] = estimate
+    full_opposing_paths = None
+    if isinstance(paths, AuctionScenarios):
+        full_opposing_paths = np.zeros((len(paths.prices), len(timeline), 2))
+        full_opposing_paths[:, positions] = paths.opposing_volume_mw
+        paths = paths.prices
     full_paths = np.zeros((len(paths), len(timeline)))
     full_paths[:, positions] = paths
     full_volume = np.zeros((len(timeline), 2))
@@ -189,7 +194,8 @@ def auction_order(stage, timeline, schedule, battery, costs, assumptions, solver
     economics = estimate_bid_economics(rows["da_price"].to_numpy(), full_estimate, full_paths,
                                       full_volume, premium, battery, costs, assumptions,
                                       acceptance_quantile=acceptance_quantile, market=market,
-                                      quote_offset_eur_mwh=correction.corrective_price_offset_eur_mwh if correction else 0.)
+                                      quote_offset_eur_mwh=correction.corrective_price_offset_eur_mwh if correction else 0.,
+                                      opposing_volume_paths=full_opposing_paths)
     base_risk_weight = risk_weight
     if economics_policy is not None:
         economics, risk_weight = economics_policy(market, economics, risk_weight)
@@ -198,7 +204,8 @@ def auction_order(stage, timeline, schedule, battery, costs, assumptions, solver
                                            max_terminal_error_mwh, solver, costs, assumptions, risk_weight)
     current = scheduled_dispatch(schedule, hours, battery, solver)
     quotes = tuple(estimate_bid_economics(rows["da_price"].to_numpy(), full_estimate, full_paths,
-                                         full_volume, premium, battery, costs, assumptions, acceptance_quantile=q, market=market)
+                                         full_volume, premium, battery, costs, assumptions, acceptance_quantile=q, market=market,
+                                         opposing_volume_paths=full_opposing_paths)
                    for q in quote_quantiles)
     if economics_policy is not None:
         quotes = tuple(economics_policy(market, option, base_risk_weight)[0] for option in quotes)
@@ -264,11 +271,12 @@ def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, 
                 offered = proposed
             if bid_reviewer is not None and not corrective and np.any(offered):
                 volume, premium, paths = inputs
+                prices = paths.prices if isinstance(paths, AuctionScenarios) else paths
                 earlier = {m: rows[f"{m.lower()}_known_spread"].to_numpy(copy=True)
                            for m in AUCTIONS[:AUCTIONS.index(market)] if f"{m.lower()}_known_spread" in rows}
                 context = AuctionBidReview(market, gate, timeline, positions.copy(), position.copy(),
                                            rows["da_price"].to_numpy(copy=True), earlier, estimates.copy(), volume.copy(),
-                                           premium.copy(), paths.copy(), battery, offered.copy(), limits.copy())
+                                           premium.copy(), prices.copy(), battery, offered.copy(), limits.copy())
                 offered, limits = shrink_bids(offered, limits, bid_reviewer(context))
             if corrective:
                 reason = "Corrective bids submitted" if np.any(offered) else "No corrective bid available"

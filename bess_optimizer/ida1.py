@@ -86,6 +86,12 @@ def physical_cost(model, costs, final_import_fee):
 
 
 @dataclass(frozen=True)
+class AuctionScenarios:
+    prices: np.ndarray
+    opposing_volume_mw: np.ndarray
+
+
+@dataclass(frozen=True)
 class BidEconomics:
     buy_cap: np.ndarray
     sell_cap: np.ndarray
@@ -138,7 +144,7 @@ def price_fill_fraction(improvement, marginal_fill):
 
 def estimate_bid_economics(da_prices, quantiles, price_paths, volume, recovery_premiums, battery, costs, assumptions,
                            *, acceptance_quantile=None, settle_at_limit=False, execution_buffer=0.0, activity_paths=None,
-                           market="IDA1", quote_offset_eur_mwh=0.):
+                           market="IDA1", quote_offset_eur_mwh=0., opposing_volume_paths=None):
     buy_limit, sell_limit = auction_quote_limits(quantiles, assumptions, acceptance_quantile)
     if quote_offset_eur_mwh:
         buy_limit = np.clip(np.round(buy_limit + quote_offset_eur_mwh, 2), PRICE_FLOOR, PRICE_CEILING)
@@ -150,6 +156,17 @@ def estimate_bid_economics(da_prices, quantiles, price_paths, volume, recovery_p
         sells *= activity_paths
     # Cap orders using historical liquidity, before simulating price acceptance.
     caps = np.floor(volume * assumptions.opposing_volume_share * 10 + 1e-7) / 10
+    if opposing_volume_paths is not None:
+        realized = np.asarray(opposing_volume_paths, dtype=float)
+        if (realized.shape != (*price_paths.shape, 2) or not np.isfinite(realized).all() or (realized < 0.).any()):
+            raise ValueError("Auction depth paths must match each price and contain finite, nonnegative volumes")
+        submission = np.minimum(caps, [battery.import_mw, battery.export_mw])
+        volume_lots = np.floor(realized * assumptions.opposing_volume_share * 10 + 1e-7) / 10
+        ratios = np.divide(volume_lots, submission, out=np.zeros_like(volume_lots), where=submission > 0.)
+        # A fill fraction evaluated at the submission cap gives a conservative
+        # linear depth response for any smaller bid the optimizer selects.
+        buys = np.minimum(buys, ratios[..., 0])
+        sells = np.minimum(sells, ratios[..., 1])
     # Value a late correction using known DA prices and adverse historical imbalance premiums.
     late_price = float(np.abs(da_prices[-4:]).mean())
     deficit = (late_price + recovery_premiums[0] + costs.marginal_import_eur_mwh) / battery.charge_efficiency
