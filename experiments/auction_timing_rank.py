@@ -112,6 +112,7 @@ def run(args):
     costs = replace(study.costs, import_eur_mwh=study.costs.import_eur_mwh + study.auction.final_import_fee_eur_mwh)
     records, timing = [], []
     for day in study.dates:
+        label = day.strftime("%Y-%m-%d")
         saved = study.sessions[day]
         width = float((saved["q90"] - saved["q10"]).mean())
         if width < cutoff:
