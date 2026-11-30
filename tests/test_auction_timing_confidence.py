@@ -6,6 +6,7 @@ import pandas as pd
 from bess_optimizer.market import Market
 from experiments.auction_timing_confidence import GATED, Match, blend_weights, match_quality, published_skill, target_checks
 from experiments.auction_timing_fallback import CONTROL, PERIOD, choose_settlements
+from experiments.auction_timing_error_boost import amplify_nearest as boost_error
 from experiments.auction_timing_feedback import amplify_nearest, eligible_rows, shift_shape
 from experiments.auction_timing_neighborhood import neighbor_paths
 from experiments.auction_timing_scenarios import scenario_curves
@@ -130,3 +131,12 @@ class AuctionTimingConfidenceTest(unittest.TestCase):
         closest, _ = neighbor_paths(day, quarters, base, base, history, ("nearest_neighbors",))
         self.assertEqual(result["correlated_neighbors"].shape, base.shape)
         np.testing.assert_allclose(result["correlated_neighbors"].mean(axis=0), closest["nearest_neighbors"].mean(axis=0))
+
+    def test_quality_weighted_error_correction_preserves_the_price_level(self):
+        base = np.array([[10., 20., 25., 10.], [12., 22., 14., 18.]])
+        closest = base + np.array([-.10, .20, -.10, 0.])
+        feedback = base + np.array([0., 4., -3., 1.])
+        revised, weight = boost_error(base, closest, base, feedback, 12., Match(.2, 20., np.full(4, 8.)))
+        weighted = base + weight * (closest[0] - base[0]) / .40
+        self.assertAlmostEqual(np.median(revised["reliable_error"].mean(axis=0)), np.median(weighted.mean(axis=0)))
+        self.assertFalse(np.allclose(revised["reliable_error"], revised["reliable_stronger_error"]))

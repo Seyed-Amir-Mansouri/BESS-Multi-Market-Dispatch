@@ -365,6 +365,8 @@ On May–October, the closest-match forecast with feedback earned €1,092,341.1
 
 The correlated-scenario rule earned €2,304.18 more over May–October, up 0.212%. Four months improved and the weakest-day average rose by €11.39. It missed the 0.5% profit target. The two November windows gained €437.28 and lost €103.57, respectively.
 
+In development, combining the match-quality weight with the published error adjustment gained €1,656.95. A version with a stronger adjustment gained €1,495.20. Both improved March and April and lifted the weakest-day average by over €31. Use `experiments.auction_timing_error_boost` with `--policies reliable_error reliable_stronger_error`, the [frozen settings](auction-timing-error-boost-selection.json), and `--warmup "$study/timing_confidence/dev_feedback_boost/published_feedback.json"` for the six-month comparison. The November stress checks use the fixed forecast's earlier price errors saved by the feedback replays.
+
 ### Test late-evening rules for each auction
 
 Run `python -m bess_optimizer.auction_evening_rule_study` with the same baseline, archives and two-day `--control`. The default compares corrections to late prices in IDA2 and corrections or narrower scenarios in IDA3. At each gate the rolling correction uses cleared prices published before the decision from the previous 21 delivery dates. It needs at least seven days and clips the shift to €10/MWh. An hourly rule blends the overall evening error with the error for each local hour. The correction and scenario weights apply only from 20:00 Madrid time. The bids still use the original limits, volumes and charge protection.
