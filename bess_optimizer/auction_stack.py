@@ -2,7 +2,7 @@
 
 import argparse
 import json
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -29,6 +29,34 @@ from .weather import WEATHER_COLUMNS, weather_features
 AUCTIONS = (Market.IDA1, Market.IDA2, Market.IDA3)
 STACK_LABELS = tuple("Day-ahead + " + " + ".join(AUCTIONS[:i]) for i in range(1, 4))
 DEFAULT_INPUT = Path("data/fresh")
+
+
+@dataclass(frozen=True)
+class AuctionBidReview:
+    market: Market
+    gate: pd.Timestamp
+    timeline: pd.DatetimeIndex
+    eligible: np.ndarray
+    committed_mwh: np.ndarray
+    da_prices: np.ndarray
+    earlier_spreads: dict[Market, np.ndarray]
+    price_quantiles: np.ndarray
+    opposing_volume_mw: np.ndarray
+    recovery_premiums: np.ndarray
+    price_paths: np.ndarray
+    battery: Battery
+    proposed_mw: np.ndarray
+    limit_eur_mwh: np.ndarray
+
+
+def shrink_bids(offered, limits, multipliers):
+    """Keep a subset of the outcomes already protected by the optimizer."""
+    weights = np.asarray(multipliers, dtype=float)
+    if weights.shape != offered.shape or not (np.isfinite(weights) & (weights >= 0.) & (weights <= 1.)).all():
+        raise ValueError("A bid reviewer must supply one size multiplier between zero and one per delivery period")
+    size = np.floor(np.abs(offered) * weights * 10 + 1e-7) / 10
+    reviewed = np.sign(offered) * np.minimum(np.abs(offered), size)
+    return reviewed, np.where(reviewed != 0., limits, np.nan)
 
 
 def prepare_auction_forecast(auctions, esios, gas, market, archive, settings, *, weather=None,
@@ -181,8 +209,11 @@ def auction_order(stage, timeline, schedule, battery, costs, assumptions, solver
 
 def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, solver, risk_weight, prior_issue,
                 max_terminal_error_mwh=None, *, acceptance_quantile=None, order_policy=None, recovery_start=None, reserve=None,
-                activation_observer=None, quote_quantiles=(), quote_seconds=5., economics_policy=None, continuation=None):
-    rows, _, inputs = stage
+                activation_observer=None, quote_quantiles=(), quote_seconds=5., economics_policy=None, continuation=None,
+                bid_reviewer=None):
+    if bid_reviewer is not None and order_policy is not None:
+        raise ValueError("Choose one post-solve bid policy")
+    rows, estimates, inputs = stage
     positions = timeline.get_indexer(rows.index)
     if (positions < 0).any():
         raise ValueError(f"{market} does not align with the day-ahead delivery periods")
@@ -217,6 +248,14 @@ def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, 
                     proposed = np.where(proposed * offered > 0, np.sign(offered) * np.minimum(np.abs(proposed), np.abs(offered)), 0)
                     limits = np.where(proposed != 0, limits, np.nan)
                 offered = proposed
+            if bid_reviewer is not None and not corrective and np.any(offered):
+                volume, premium, paths = inputs
+                earlier = {m: rows[f"{m.lower()}_known_spread"].to_numpy(copy=True)
+                           for m in AUCTIONS[:AUCTIONS.index(market)] if f"{m.lower()}_known_spread" in rows}
+                context = AuctionBidReview(market, gate, timeline, positions.copy(), position.copy(),
+                                           rows["da_price"].to_numpy(copy=True), earlier, estimates.copy(), volume.copy(),
+                                           premium.copy(), paths.copy(), battery, offered.copy(), limits.copy())
+                offered, limits = shrink_bids(offered, limits, bid_reviewer(context))
             if corrective:
                 reason = "Corrective bids submitted" if np.any(offered) else "No corrective bid available"
             else:

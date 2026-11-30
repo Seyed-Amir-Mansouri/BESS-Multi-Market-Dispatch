@@ -251,7 +251,7 @@ def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, c
                risk, tolerance, mode, slippage, *, reserve=None, reserve_known_at=None, ida1_snapshot=None,
                recovery_start=None, activation_observer=None, quote_quantiles=(), quote_seconds=5., price_model=None,
                continuous_quote_seconds=2., eligible_auctions=AUCTIONS, auction_economics_policy=None,
-               auction_scenario_policy=None, auction_continuations=None):
+               auction_scenario_policy=None, auction_continuations=None, auction_bid_reviewer=None):
     timeline = pd.DatetimeIndex(rows["delivery_utc"])
     if not timeline.equals(pd.DatetimeIndex(Market.DAY_AHEAD.periods(day.date()))):
         raise ValueError(f"Incomplete delivery schedule for {day:%Y-%m-%d}")
@@ -321,6 +321,7 @@ def replay_day(rows, day, stages, tape, premiums, battery, costs, assumptions, c
                 quote_seconds=quote_seconds,
                 economics_policy=auction_economics_policy,
                 continuation=None if auction_continuations is None else auction_continuations.get(market),
+                bid_reviewer=auction_bid_reviewer,
             )
         target = new_ledger.get(f"{market.lower()}_target_soc_mwh")
         if target is not None:

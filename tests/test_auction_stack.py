@@ -1,11 +1,11 @@
 import unittest
 from datetime import UTC, date, datetime
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 import pandas as pd
 
-from bess_optimizer.auction_stack import bid_at_gate, prepare_auction_forecast, score_auction_forecast, solve_auction_plan
+from bess_optimizer.auction_stack import bid_at_gate, prepare_auction_forecast, score_auction_forecast, shrink_bids, solve_auction_plan
 from bess_optimizer.balancing import reserve_headroom
 from bess_optimizer.continuous import execute_order, recovery_windows
 from bess_optimizer.dispatch import Battery, TradingCosts, make_solver, solve_dispatch
@@ -16,6 +16,44 @@ from bess_optimizer.reserve_commitment import ReserveCommitment
 
 
 class MarketExecutionTest(unittest.TestCase):
+    def test_bid_review_uses_only_gate_information_and_cannot_expand_an_order(self):
+        timeline = pd.date_range("2026-08-02T10:00:00Z", periods=3, freq="15min")
+        gate = pd.Timestamp(Market.IDA3.intraday_gate(date(2026, 8, 2)))
+        rows = pd.DataFrame({"gate": gate, "ida_status": "cleared", "ida_price": [49., 85.], "da_price": [51., 71.],
+                             "ida_buy_volume": 300., "ida_sell_volume": 300., "ida2_known_spread": [2., np.nan],
+                             "ida_published_at": gate + pd.Timedelta(minutes=5)}, index=timeline[:2])
+        estimates = np.full((2, 9), 60.)
+        paths = np.full((1, 2), 60.)
+        stage = rows, estimates, (np.full((2, 2), 30.), np.zeros(2), paths)
+        proposed, limits = np.array([-1.3, 2.4, 0.]), np.array([50., 80., np.nan])
+        position = np.zeros(3)
+        battery, assumptions = Battery(), AuctionAssumptions()
+
+        def adjust(context):
+            self.assertEqual(context.market, Market.IDA3)
+            self.assertFalse(hasattr(context, "rows"))
+            self.assertFalse(hasattr(context, "clearing_price"))
+            np.testing.assert_allclose(context.da_prices, [51., 71.])
+            np.testing.assert_allclose(context.earlier_spreads[Market.IDA2], [2., np.nan])
+            np.testing.assert_allclose(context.price_paths, paths)
+            context.proposed_mw[:] = 100.
+            context.committed_mwh[:] = 100.
+            return [.6, .5, 1.]
+
+        review = Mock(side_effect=adjust)
+        with patch("bess_optimizer.auction_stack.auction_order", return_value=(proposed, limits)):
+            filled, _, ledger, _ = bid_at_gate(Market.IDA3, stage, timeline, position, battery, TradingCosts(),
+                                              assumptions, None, .1, None, bid_reviewer=review)
+            np.testing.assert_allclose(ledger["ida3_bid_mw"], [-.7, 1.2, 0.])
+            np.testing.assert_allclose(ledger["ida3_limit_eur_mwh"], limits)
+            np.testing.assert_allclose(filled, [-.175, .3, 0.])
+            np.testing.assert_allclose(position, np.zeros(3))
+            bid_at_gate(Market.IDA3, stage, timeline, position, battery, TradingCosts(), assumptions, None, .1, gate,
+                        bid_reviewer=review)
+        review.assert_called_once()
+        with self.assertRaisesRegex(ValueError, "between zero and one"):
+            shrink_bids(proposed, limits, [1.1, 0., 1.])
+
     def test_sparse_benchmark_requires_results_only_on_the_selected_dates(self):
         dates = pd.date_range("2026-08-01", periods=3)
         spread = pd.DataFrame({"date": dates, "delivery_utc": dates.tz_localize("UTC"), "quarter": 0,
