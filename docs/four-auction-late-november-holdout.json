@@ -1,0 +1,15 @@
+{
+  "solver": "gurobi",
+  "source": {
+    "baseline": "../runs/_verification/auction_policy_learning/da_forecast_refresh/latest/day_ahead",
+    "auctions": "../runs/_verification/auction_policy_learning/da_forecast_refresh/latest/inputs/omie_combined.csv",
+    "esios": "../runs/_verification/auction_policy_learning/da_forecast_refresh/latest/inputs/esios_combined.csv",
+    "gas": "../runs/_verification/auction_policy_learning/da_forecast_refresh/latest/inputs/mibgas_combined.csv"
+  },
+  "windows": {
+    "late-november-2026": {
+      "control": "../runs/_verification/auction_policy_learning/da_forecast_refresh/latest/control",
+      "benchmark": "../runs/_verification/auction_policy_learning/da_forecast_refresh/latest/benchmark"
+    }
+  }
+}
