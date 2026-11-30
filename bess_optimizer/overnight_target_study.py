@@ -8,24 +8,26 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from .auction_inventory import check_inventory_rules, inventory_policy
 from .auction_stack import AUCTIONS, fit_auction
 from .day_ahead_horizon import OVERNIGHT_MARGIN_FRACTION, forward_forecast
 from .dispatch import Battery, TradingCosts, make_solver, solve_dispatch
 from .five_market_benchmark import TradingBatch, auction_opportunities
 from .ida1 import AuctionAssumptions, AuctionContinuation
 from .intraday_quarter_study import verify_dispatch
-from .intraday_rule_study import MARKETS
+from .intraday_rule_study import MARKETS, directional_rates
 from .market import Market, continuous_gate
 from .market_inputs import MARKET_INPUT_DEFAULTS, market_input_paths, read_market_inputs
 from .omie import atomic_write
 from .overnight_hindsight import DeliveryDay, compare
 from .overnight_replay import value_overnight_inventory
-from .rolling_continuous import replay_day
+from .rolling_continuous import recovery_history, replay_day
 
 FIXED = "fixed_target"
 UPDATED = "updated_target"
 SELECTIVE = "selective_target"
 THREE_DAY = "three_day_target"
+INVENTORY_RULE = "inventory_rule"
 TOLERANCE_MWH = 2.
 
 
@@ -103,6 +105,7 @@ def run_replay(args, metadata, reference, inputs, hashes, imbalance, rows, batte
         audits["third_delivery_day"] = audit
     print("Prepared price forecasts for the requested delivery days", flush=True)
     da_costs = replace(costs, import_eur_mwh=costs.import_eur_mwh + auction.final_import_fee_eur_mwh)
+    history = recovery_history(imbalance, inputs[0]) if args.inventory_rules else None
     closing = dict.fromkeys(args.strategies, battery.initial_soc_mwh)
     days = list(rows.groupby("date", sort=True))
     data, marks = [], []
@@ -151,9 +154,13 @@ def run_replay(args, metadata, reference, inputs, hashes, imbalance, rows, batte
             target = float(np.clip(plan.soc_mwh[len(hours) - 1], *bounds))
             asset = replace(pre_auction, terminal_soc_mwh=target)
             scheduled = opening.assign(imported_mwh=plan.imported_mwh[:len(hours)], exported_mwh=plan.exported_mwh[:len(hours)])
+            economics = None
+            if name == INVENTORY_RULE:
+                rates = directional_rates(history, day, timeline, scheduled["price_eur_mwh"].to_numpy(), asset, costs)
+                economics = inventory_policy(timeline, args.inventory_rules, rates)
             replay, _ = replay_day(scheduled, day, stages, {}, np.zeros(2), asset, costs, auction, auction, solver,
                                    metadata["risk_weight"], TOLERANCE_MWH, None, 0., eligible_auctions=MARKETS,
-                                   auction_scenario_policy=auction_paths,
+                                   auction_scenario_policy=auction_paths, auction_economics_policy=economics,
                                    auction_continuations=revisions)
             final_target = float(replay["closing_target_mwh"].iat[0]) if revisions is not None else target
             closing[name] = float(replay["soc_mwh"].iat[-1])
@@ -180,6 +187,8 @@ def run_replay(args, metadata, reference, inputs, hashes, imbalance, rows, batte
     report = {"dates": dates.strftime("%Y-%m-%d").tolist(), "markets": ["DA", *MARKETS],
               "overnight_bounds_mwh": bounds, "market_inputs_sha256": hashes, "forward_forecasts": audits, "solver": solver[0],
               "strategies": args.strategies, "revision_buffer_eur": args.revision_buffer_eur}
+    if args.inventory_rules:
+        report["inventory_rule"] = {"name": args.auction_inventory_rule[1], "markets": args.inventory_rules}
     atomic_write(args.output / "daily.csv", daily.to_csv(index=False).encode())
     atomic_write(args.output / "replay.json", json.dumps(report, indent=2, allow_nan=False).encode())
 
@@ -242,10 +251,12 @@ def main():
     parser.add_argument("--time-limit", type=float, default=4.)
     parser.add_argument("--strategies", choices=(FIXED, UPDATED, SELECTIVE, THREE_DAY), nargs="+")
     parser.add_argument("--revision-buffer-eur", type=float)
+    parser.add_argument("--auction-inventory-rule", nargs=2, metavar=("FILE", "NAME"))
     args = parser.parse_args()
     if args.block_days < 1 or not np.isfinite(args.time_limit) or args.time_limit <= 0:
         parser.error("Use a positive block size and time limit")
-    if args.benchmark and (args.reference is None or args.strategies or args.revision_buffer_eur is not None):
+    if args.benchmark and (args.reference is None or args.strategies or args.revision_buffer_eur is not None
+                           or args.auction_inventory_rule):
         parser.error("The benchmark requires --reference and a replay-free configuration")
     if args.strategies is None:
         args.strategies = [FIXED, UPDATED] if args.revision_buffer_eur is None else [FIXED, UPDATED, SELECTIVE]
@@ -255,6 +266,16 @@ def main():
     if ((SELECTIVE in args.strategies) != (buffer is not None)
             or (buffer is not None and (not np.isfinite(buffer) or buffer <= 0))):
         parser.error("Supply a positive --revision-buffer-eur for selective target updates")
+    args.inventory_rules = None
+    if args.auction_inventory_rule:
+        path, name = args.auction_inventory_rule
+        try:
+            rules = json.loads(Path(path).read_text(encoding="utf-8"))
+            args.inventory_rules = rules[name]
+            check_inventory_rules(args.inventory_rules)
+        except (OSError, KeyError, ValueError, TypeError, AttributeError) as error:
+            parser.error(f"Cannot load inventory rule {name!r}: {error}")
+        args.strategies.append(INVENTORY_RULE)
     metadata, reference, inputs, hashes, imbalance, rows = baseline_rows(args)
     battery, costs, auction, bounds = asset_settings(metadata, reference)
     run = run_benchmark if args.benchmark else run_replay

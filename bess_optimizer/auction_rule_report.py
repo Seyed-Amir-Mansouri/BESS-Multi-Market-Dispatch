@@ -118,8 +118,9 @@ def score(args):
     if any(row["net_profit_eur"] > benchmark[1] + .02 for row in results.values()):
         raise ValueError("The benchmark excludes at least one evaluated policy")
     report = {"dates": [days[0], days[-1]], "days": len(days), "primary": selection["primary"],
+              "development_dates": selection["dates"],
               "perfect_foresight_eur": benchmark, "results": results, **audit}
-    atomic_write(args.output / "comparison.json", json.dumps(report, indent=2, allow_nan=False).encode())
+    atomic_write(args.output / "auction_rule_comparison.json", json.dumps(report, indent=2, allow_nan=False).encode())
     atomic_write(args.output / "evaluation_daily.csv", data.to_csv(index=False).encode())
 
 

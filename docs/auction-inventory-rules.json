@@ -1,0 +1,24 @@
+{
+  "ida2-import-offsets": {
+    "IDA2": {
+      "exact_from_hour": 0
+    }
+  },
+  "ida3-evening-offsets-directional": {
+    "IDA3": {
+      "exact_from_hour": 20,
+      "deficit_weight": 0.5,
+      "surplus_weight": 0.5
+    }
+  },
+  "combined": {
+    "IDA2": {
+      "exact_from_hour": 0
+    },
+    "IDA3": {
+      "exact_from_hour": 20,
+      "deficit_weight": 0.5,
+      "surplus_weight": 0.5
+    }
+  }
+}

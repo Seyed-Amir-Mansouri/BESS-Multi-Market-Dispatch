@@ -3,7 +3,7 @@ import unittest
 import numpy as np
 import pandas as pd
 
-from bess_optimizer.auction_inventory_rule_study import inventory_policy
+from bess_optimizer.auction_inventory import inventory_policy
 from bess_optimizer.dispatch import Battery, TradingCosts
 from bess_optimizer.ida1 import AuctionAssumptions, estimate_bid_economics
 from bess_optimizer.market import Market
