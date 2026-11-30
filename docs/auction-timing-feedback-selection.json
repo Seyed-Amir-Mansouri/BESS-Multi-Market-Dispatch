@@ -1,0 +1,33 @@
+{
+  "policies": [
+    "nearest_with_feedback",
+    "nearest_reliable"
+  ],
+  "development_dates": [
+    "2026-03-01",
+    "2026-04-27"
+  ],
+  "code_sha256": "64167054f27ec400d4164170c53e64d557046c5945b96cd99be910369a68a86a",
+  "development_report_sha256": "bee99e226063b60d88e492bf4f1cf3a0a5f4fb7b47b734fbdb936d2de003d941",
+  "evaluation_warmup_sha256": [
+    "6e731cacf4f429fdee1351e2084f6c216ae537d970fb81c4d70be9968b21d9a6"
+  ],
+  "development_results": {
+    "nearest_with_feedback": {
+      "gain_vs_fixed_eur": 1562.3655781196721,
+      "monthly_gain_vs_fixed_eur": {
+        "2026-03": 943.8371562941477,
+        "2026-04": 618.5284218255364
+      },
+      "worst_days_change_vs_fixed_eur": 24.460474494405503
+    },
+    "nearest_reliable": {
+      "gain_vs_fixed_eur": 1106.6283792351314,
+      "monthly_gain_vs_fixed_eur": {
+        "2026-03": 956.1305858673933,
+        "2026-04": 150.49779336775225
+      },
+      "worst_days_change_vs_fixed_eur": 31.765482824439346
+    }
+  }
+}

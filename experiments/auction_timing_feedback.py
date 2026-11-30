@@ -114,11 +114,14 @@ def run(args):
     if args.end > HISTORICAL_END or args.start <= DESIGN_END < args.end:
         raise ValueError("Keep historic development and evaluation separate and end in November")
     selection = None
+    warmup_hashes = [fingerprint(path) for path in args.warmup]
     if args.start > DESIGN_END:
         selection = read_json(args.selection) if args.selection else {}
         if (selection.get("code_sha256") != code_fingerprint() or selection.get("policies") != list(args.policies)
                 or selection.get("development_dates", [None, None])[-1] != DESIGN_END or not args.benchmark):
             raise ValueError("Use a frozen development selection and the matched benchmark")
+        if (args.start, args.end) == PRIMARY_DATES and selection.get("evaluation_warmup_sha256") != warmup_hashes:
+            raise ValueError("Use the warm-up forecast errors frozen for the six-month replay")
     study = load_study(args)
     known = read_control(study, args.control_replay)
     observations = []
@@ -185,7 +188,7 @@ def run(args):
                for row in observations[initial:]])
     write_json(args.output / "timing_feedback_comparison.json", {**study.contract, "dates": [args.start, args.end], "days": len(study.dates),
                "code_sha256": code_fingerprint(), "control_daily_sha256": fingerprint(args.control_replay / "daily.csv"),
-               "warmup_sha256": [fingerprint(path) for path in args.warmup], "selection": selection, "solver": study.solver[0],
+               "warmup_sha256": warmup_hashes, "selection": selection, "solver": study.solver[0],
                "submission_audit": "partial_fill_extrema", "perfect_foresight_eur": bounds, "results": metrics, "targets": targets})
     for policy in args.policies:
         row = metrics[policy]
