@@ -21,10 +21,12 @@ from bess_optimizer.market_inputs import MARKET_INPUT_DEFAULTS
 from bess_optimizer.omie import atomic_write
 from bess_optimizer.overnight_target_study import auction_paths
 from experiments.auction_timing_carry import DESIGN_END, HISTORICAL_END, PRIMARY_DATES, analog_timing, day_dispatch, linked_benchmark, price_analogs
-from experiments.auction_timing_confidence import CONTROL, read_control, score, source_fingerprint, target_checks
+from experiments.auction_timing_confidence import CONTROL, match_quality, read_control, score, source_fingerprint, target_checks
+from experiments.auction_timing_neighborhood import code_fingerprint as neighbor_fingerprint, neighbor_paths
 
 
 POLICIES = ("band_feedback", "shape_feedback")
+NEAREST_POLICIES = ("nearest_60", "nearest_reliable", "nearest_with_feedback")
 SLOTS = np.arange(96)
 MINIMUM_DAYS = 12
 
@@ -94,7 +96,18 @@ def make_observation(day, issued, quarters, context, fixed, actual):
 
 
 def code_fingerprint():
-    return sha256(Path(__file__).read_text(encoding="utf-8").encode() + source_fingerprint().encode()).hexdigest()
+    code = Path(__file__).read_text(encoding="utf-8").encode()
+    return sha256(code + source_fingerprint().encode() + neighbor_fingerprint().encode()).hexdigest()
+
+
+def amplify_nearest(context, closest, fixed, shape_feedback, effective, quality):
+    if closest is fixed or quality is None:
+        return dict.fromkeys(NEAREST_POLICIES, fixed), .25
+    correction = (closest[0] - context[0]) / .40
+    evidence = min(1., effective / 9.)
+    weight = .25 + .45 * evidence * np.exp(-quality.distance / .55)
+    return {"nearest_60": context + .60 * correction, "nearest_reliable": context + weight * correction,
+            "nearest_with_feedback": shift_shape(closest, shape_feedback[0] - fixed[0])}, float(weight)
 
 
 def run(args):
@@ -118,6 +131,7 @@ def run(args):
     shapes = price_analogs(study)
     costs = replace(study.costs, import_eur_mwh=study.costs.import_eur_mwh + study.auction.final_import_fee_eur_mwh)
     fixed_rows = known.loc[known["policy"].eq(CONTROL)].set_index("date")
+    needs_nearest = bool(set(NEAREST_POLICIES).intersection(args.policies))
     records, feedback_audit = [], []
     for day in study.dates:
         label = day.strftime("%Y-%m-%d")
@@ -128,6 +142,14 @@ def run(args):
         context = forecasts[day][-1][1]
         fixed, _ = analog_timing(day, quarters, context, shapes)
         prices, audit = feedback_paths(day, quarters, context, fixed, observations)
+        if needs_nearest:
+            closest, nearby = neighbor_paths(day, quarters, context, fixed, shapes, ("nearest_neighbors",))
+            quality = match_quality(day, quarters, shapes)
+            nearby_weights, weight = amplify_nearest(context, closest["nearest_neighbors"], fixed, prices["shape_feedback"],
+                                                      nearby["effective_days"].get("nearest_neighbors", 0.), quality)
+            prices.update(nearby_weights)
+            audit["nearest_weight"] = weight
+            audit["nearest_latest_issue_utc"] = nearby["latest_issue_utc"]
         feedback_audit.append(audit)
         stock = scheduled_dispatch((schedule["exported_mwh"] - schedule["imported_mwh"]).to_numpy(), hours, battery, study.solver)
         opportunities = market_opportunities(study, day, schedule, battery)
@@ -178,7 +200,7 @@ def main():
         parser.add_argument(f"--{key}", type=Path)
     for key in ("start", "end"):
         parser.add_argument(f"--{key}", required=True, type=lambda value: pd.Timestamp(value).strftime("%Y-%m-%d"))
-    parser.add_argument("--policies", nargs="+", choices=POLICIES, default=POLICIES)
+    parser.add_argument("--policies", nargs="+", choices=POLICIES + NEAREST_POLICIES, default=POLICIES)
     parser.add_argument("--warmup", nargs="+", type=Path, default=())
     parser.add_argument("--solver", choices=("gurobi", "highs"), default="gurobi")
     parser.add_argument("--selection", type=Path)

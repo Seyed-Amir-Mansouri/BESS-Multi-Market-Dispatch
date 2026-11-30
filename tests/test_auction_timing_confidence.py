@@ -6,7 +6,7 @@ import pandas as pd
 from bess_optimizer.market import Market
 from experiments.auction_timing_confidence import GATED, Match, blend_weights, match_quality, published_skill, target_checks
 from experiments.auction_timing_fallback import CONTROL, PERIOD, choose_settlements
-from experiments.auction_timing_feedback import eligible_rows, shift_shape
+from experiments.auction_timing_feedback import amplify_nearest, eligible_rows, shift_shape
 from experiments.auction_timing_neighborhood import neighbor_paths
 
 
@@ -101,3 +101,14 @@ class AuctionTimingConfidenceTest(unittest.TestCase):
         revised = shift_shape(paths, [0., 4., -3., 1.])
         self.assertEqual(np.median(revised.mean(axis=0)), np.median(paths.mean(axis=0)))
         np.testing.assert_allclose(revised[0] - revised[1], paths[0] - paths[1])
+
+    def test_stronger_matching_gets_more_weight_with_adequate_sample_support(self):
+        paths = np.array([[10., 20., 25., 10.], [12., 22., 14., 18.]])
+        closest = paths + np.array([-.10, .20, -.10, 0.])
+        for_match = Match(.2, 20., np.full(4, 8.))
+        _, low_weight = amplify_nearest(paths, closest, paths, paths, 4., for_match)
+        _, high_weight = amplify_nearest(paths, closest, paths, paths, 12., for_match)
+        self.assertGreater(high_weight, low_weight)
+        output, fallback = amplify_nearest(paths, paths, paths, paths, 8., for_match)
+        self.assertIs(output["nearest_reliable"], paths)
+        self.assertEqual(fallback, .25)

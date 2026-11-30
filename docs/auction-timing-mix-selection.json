@@ -1,0 +1,16 @@
+{
+  "policy": "nearest_confidence_mix",
+  "cutoff": 0.19892461871377343,
+  "quantile": 0.25,
+  "development_dates": [
+    "2026-03-01",
+    "2026-04-27"
+  ],
+  "code_sha256": "fac55bca4dabdaee4e48d3fe5a6b6cea6705f4765d9a311473c9fdd9b1b0356c",
+  "gain_vs_fixed_eur": 1334.0386127546954,
+  "monthly_gain_vs_fixed_eur": {
+    "2026-03": 1012.3928630900308,
+    "2026-04": 321.64574966466387
+  },
+  "worst_days_change_vs_fixed_eur": 35.60186164763047
+}
