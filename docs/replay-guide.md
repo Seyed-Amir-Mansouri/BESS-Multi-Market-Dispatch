@@ -233,6 +233,12 @@ Run `python -m bess_optimizer.intraday_handmade_study` with the saved day-ahead 
 
 The IDA2 rule asks the optimizer to pair purchases and sales so the expected closing charge matches its target before bid rounding. The `ida1_weight` setting adjusts the IDA2 price forecast by part of the difference between the published IDA1 price and its earlier median forecast. The adjustment uses a €30/MWh cap on the IDA1 surprise before applying the weight. Use `margin_eur_mwh` to require an extra margin per expected filled MWh. The IDA3 rule estimates the cost to replenish and release charge from older imbalance prices. It uses that rate below `cheap_eur_soc_mwh` and increases the hurdle above it, using `expensive_buffer_eur_soc_mwh`. Each decision keeps the existing auction bid prices, volume caps and safeguards for partial or one-sided fills.
 
+### Diagnose missed opportunities by auction
+
+Run `python -m bess_optimizer.auction_gate_diagnosis` with the day-ahead baseline, market archives, and the two-day fixed-target `daily.csv` supplied by `--control`. Use `--start` and `--end` to split runs by date. The diagnostic verifies the original cash and overnight charge before testing three changes at each auction. It supplies the clearing price, caps the offers using realized opposing volume, and supplies both the price and executable volume in a third run. Each probe preserves earlier cleared trades, bid limits, partial-fill protection, and the later forecast policy.
+
+Use `gate_inputs.csv` for features available at bidding time and `outcomes.csv` for historical labels. Compare the probe profit and fill changes in `daily.csv`. The profits include downstream trade and recovery costs. Each probe starts from the same control, so compare the gains individually when choosing which rule to test.
+
 ### Replay coordination
 
 Create the November paired comparison with `python -m bess_optimizer.stack_study --test-start 2026-11-01 --output runs/day_ahead_stack_november --solver highs`, then run:
