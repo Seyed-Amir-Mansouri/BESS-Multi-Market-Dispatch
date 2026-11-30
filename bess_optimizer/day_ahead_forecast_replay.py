@@ -13,6 +13,7 @@ from .auction_execution_audit import verify_auction_execution
 from .auction_history import confirmed_prices, published_history
 from .auction_learning_study import load_study, market_opportunities
 from .auction_stack import AUCTIONS
+from .day_ahead_study import predict_shapes, shape_features
 from .dispatch import solve_dispatch
 from .forecast import feature_frame, fit_forecast
 from .fundamental_history import saved_archive
@@ -21,10 +22,14 @@ from .market import MADRID, Market
 from .market_inputs import MARKET_INPUT_DEFAULTS
 from .omie import atomic_write
 from .overnight_target_study import auction_paths
+from .weighted_price_timing import dispatch_weights
 
 POLICIES = ("current", "da_current_risk", "da_recent_fit", "da_recent_shape", "da_recent_risk", "da_blended_risk")
+TIMING_POLICIES = ("current", "da_recent_risk", "da_plain_timing_risk", "da_trade_timing_median", "da_trade_timing_risk")
 TRAINING_DAYS = 210
 CALIBRATION_DAYS = 35
+TIMING_CHARGE_WEIGHT = 1.
+TIMING_DISCHARGE_WEIGHT = 3.
 
 
 def recent_quarters(history, first):
@@ -36,9 +41,11 @@ def recent_quarters(history, first):
     return train, calibration, audit
 
 
-def forecast_months(study):
+def forecast_months(study, *, trade_timing=False):
     history = feature_frame(*study.market_inputs, as_of=Market.DAY_AHEAD, fundamental_archive=saved_archive(study.settings))
     history["known_at"] = confirmed_prices(history)
+    if trade_timing:
+        history, timing_features = shape_features(history)
     if study.settings["forecast_mode"] != "fixed":
         raise ValueError("The paired scenario control needs the original fixed day-ahead forecaster")
     train_end, calibration_end = map(pd.Timestamp, (study.settings["train_end"], study.settings["calibration_end"]))
@@ -53,6 +60,15 @@ def forecast_months(study):
         evaluation = history.loc[history["date"].isin(days)].reset_index(drop=True)
         estimates = model.predict(evaluation, calibration, update_offsets=False)
         originals = incumbent.predict(evaluation, old_calibration, update_offsets=False)
+        timing = {}
+        if trade_timing:
+            costs = replace(study.costs, import_eur_mwh=study.costs.import_eur_mwh + study.auction.final_import_fee_eur_mwh)
+            weights, active = dispatch_weights(train, study.battery, costs, study.solver, charge_weight=TIMING_CHARGE_WEIGHT,
+                                               discharge_weight=TIMING_DISCHARGE_WEIGHT)
+            timing["plain"] = predict_shapes(train, evaluation, estimates[:, 4], timing_features)
+            timing["weighted"] = predict_shapes(train, evaluation, estimates[:, 4], timing_features, weights=weights)
+            audit["timing_train_periods"] = len(weights)
+            audit["timing_trade_periods"] = active
         for date, indices in evaluation.groupby("date", sort=True).indices.items():
             rows = evaluation.iloc[indices]
             timeline = pd.DatetimeIndex(rows["delivery_utc"])
@@ -65,7 +81,7 @@ def forecast_months(study):
             count, seed = study.settings["scenarios"], int(date.strftime("%Y%m%d"))
             paths = model.scenarios(quantiles, quarters, count, seed)
             old_paths = incumbent.scenarios(old_quantiles, quarters, count, seed)
-            forecasts[date] = timeline, quantiles[:, 4], paths, old_paths
+            forecasts[date] = timeline, quantiles[:, 4], paths, old_paths, {name: shape[indices] for name, shape in timing.items()}
         audits.append({"month": first.strftime("%Y-%m"), "forecast_dates": days.strftime("%Y-%m-%d").tolist(), **audit})
         print(f"{first:%Y-%m}: fitted on {audit['training_days']} quarter-hour delivery days", flush=True)
     if set(forecasts) != set(study.dates):
@@ -75,7 +91,7 @@ def forecast_months(study):
 
 def day_ahead_plans(study, schedule, battery, forecasts):
     yield "current", schedule
-    timeline, median, paths, old_paths = forecasts
+    timeline, median, paths, old_paths, timing = forecasts
     if not timeline.equals(pd.DatetimeIndex(schedule["delivery_utc"])) or timeline.tz_convert(MADRID)[0].hour != 0:
         raise ValueError("The refreshed forecast must start at the first matched delivery interval")
     hours = schedule["duration_minutes"].to_numpy() / 60.
@@ -86,6 +102,9 @@ def day_ahead_plans(study, schedule, battery, forecasts):
     prices = {"da_current_risk": old_paths, "da_recent_fit": median,
               "da_recent_shape": median + np.median(old_median) - np.median(median),
               "da_recent_risk": paths, "da_blended_risk": paths + .5 * (old_median - median)}
+    if timing:
+        prices = {"da_recent_risk": paths, "da_plain_timing_risk": paths + (timing["plain"] - median),
+                  "da_trade_timing_median": timing["weighted"], "da_trade_timing_risk": paths + (timing["weighted"] - median)}
     for name, price in prices.items():
         risk = study.settings["risk_weight"] if price.ndim == 2 else 0.
         dispatch = solve_dispatch(price, hours, battery, costs, study.solver, risk_weight=risk,
@@ -97,7 +116,7 @@ def run(args):
     study = load_study(args)
     if pd.Timestamp(args.design_end) >= study.dates[0]:
         raise ValueError("Freeze the forecast method before the first replay date")
-    forecasts, audits = forecast_months(study)
+    forecasts, audits = forecast_months(study, trade_timing=args.trade_timing)
     records = []
     for day in study.dates:
         schedule, battery = study.plan(day)
@@ -118,9 +137,12 @@ def run(args):
                                             for market in AUCTIONS}})
             started = perf_counter()
         print(f"{day:%Y-%m-%d}: replayed current and refreshed forecasts", flush=True)
-    metadata = {**study.contract, "dates": study.dates.strftime("%Y-%m-%d").tolist(), "policies": list(POLICIES),
+    policies = TIMING_POLICIES if args.trade_timing else POLICIES
+    metadata = {**study.contract, "dates": study.dates.strftime("%Y-%m-%d").tolist(), "policies": list(policies),
                 "development_dates": ["2025-11-01", args.design_end], "solver": study.solver[0],
                 "submission_audit": "partial_fill_extrema", "monthly_refits": True}
+    if args.trade_timing:
+        metadata["trade_timing"] = {"charge_extra_weight": TIMING_CHARGE_WEIGHT, "discharge_extra_weight": TIMING_DISCHARGE_WEIGHT}
     atomic_write(args.output / "forecast_audit.json", json.dumps(audits, indent=2, allow_nan=False).encode())
     atomic_write(args.output / "daily.csv", pd.DataFrame(records).to_csv(index=False).encode())
     atomic_write(args.output / "replay.json", json.dumps(metadata, indent=2, allow_nan=False).encode())
@@ -135,6 +157,7 @@ def main():
     parser.add_argument("--start", required=True)
     parser.add_argument("--end", required=True)
     parser.add_argument("--design-end", default="2026-04-27", help="Latest date used to choose the forecast method")
+    parser.add_argument("--trade-timing", action="store_true", help="Compare ordinary and dispatch-weighted price shapes")
     parser.add_argument("--solver", choices=("gurobi", "highs"), default="gurobi")
     run(parser.parse_args())
 

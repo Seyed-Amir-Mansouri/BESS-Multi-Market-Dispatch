@@ -22,6 +22,11 @@ class WeightedPriceTimingTest(unittest.TestCase):
         self.assertGreater(result["weight"].iat[2], result["weight"].iat[3])
         np.testing.assert_allclose(result["weight"].iloc[4:], 1.)
 
+        sales_first, _ = dispatch_weights(train, battery, TradingCosts(), make_solver("highs"), charge_weight=1., discharge_weight=3.)
+        adjusted = train.assign(weight=sales_first).sort_index()
+        np.testing.assert_allclose(adjusted.groupby("date")["weight"].mean(), 1.)
+        self.assertGreater(adjusted["weight"].iat[2], adjusted["weight"].iat[1])
+
     def test_daily_price_level_adjustment_preserves_candidate_spreads(self):
         days = pd.Series(pd.date_range("2026-08-01", periods=2).repeat(3))
         result = match_daily_level(np.array([10., 0., 20., 70., 60., 50.]), np.array([30., 45., 70., 10., 20., 30.]), days)

@@ -12,7 +12,7 @@ from .market import Market
 TRADE_WEIGHT = 2.
 
 
-def dispatch_weights(train, battery, costs, solver):
+def dispatch_weights(train, battery, costs, solver, *, charge_weight=TRADE_WEIGHT, discharge_weight=TRADE_WEIGHT):
     """Weight known training outcomes using only the day's feasible historical dispatch."""
     weights = np.empty(len(train))
     total_trade_periods = 0
@@ -21,9 +21,11 @@ def dispatch_weights(train, battery, costs, solver):
         hours = Market.DAY_AHEAD.duration(day.date()).total_seconds() / 3600
         actual = train["price_eur_mwh"].iloc[positions].to_numpy()
         dispatch = solve_dispatch(actual, np.full(len(positions), hours), battery, costs, solver)
-        utilization = (dispatch.imported_mwh / battery.import_mw + dispatch.exported_mwh / battery.export_mw) / hours
+        charge = dispatch.imported_mwh / (battery.import_mw * hours)
+        discharge = dispatch.exported_mwh / (battery.export_mw * hours)
+        utilization = charge + discharge
         # Normalize each day's examples to keep high-throughput days from dominating the fit.
-        base = 1 + TRADE_WEIGHT * np.clip(utilization, 0., 1.)
+        base = 1 + charge_weight * np.clip(utilization, 0., 1.) + (discharge_weight - charge_weight) * np.clip(discharge, 0., 1.)
         weights[positions] = base / base.mean()
         total_trade_periods += np.count_nonzero(utilization > 1e-6)
     return weights, int(total_trade_periods)
