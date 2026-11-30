@@ -317,6 +317,19 @@ Reproduce the six-month comparison with the same `$study` and `$archive` paths f
   --output "$study/timing_carry/evaluation_analog" --policies timing_analog
 ```
 
+### Test how strongly similar days should influence bidding
+
+Run the confidence-weight study against the audited four-auction replay of the fixed 25% similar-day rule. The study also shows the original and adaptive policies on the same dates. All variants share the existing overnight targets, fees, trading rules and execution audit.
+
+```powershell
+.\.venv\Scripts\python.exe -m experiments.auction_timing_confidence --baseline runs/_verification/auction_evening_rules/november_day_ahead `
+  --control "$study/development/control" --control-replay "$study/timing_carry/development_analog" `
+  --auctions "$archive/omie_combined.csv" --esios "$archive/esios_combined.csv" --gas "$archive/mibgas_combined.csv" `
+  --start 2026-03-01 --end 2026-04-27 --output "$study/timing_confidence/development"
+```
+
+The first tests compare weights based on the similarity of past demand and renewable profiles, agreement among the historical price curves and the adaptive forecast's uncertainty in each quarter-hour. The learned alternative pools past relative price errors and gives extra importance to expensive and cheap periods. Its 45-day history includes only auction results with a verified publication time before the decision. Pass `--skill-history` with earlier `published_skill.json` files to warm up the fit. Two fixed weights provide a sensitivity check around 25%. The replay records the weights, latest eligible market reports and after-cost settlements. A later evaluation requires a frozen `--selection` and the matching `--benchmark`. The prospective December–February sample is outside this research replay.
+
 ### Test late-evening rules for each auction
 
 Run `python -m bess_optimizer.auction_evening_rule_study` with the same baseline, archives and two-day `--control`. The default compares corrections to late prices in IDA2 and corrections or narrower scenarios in IDA3. At each gate the rolling correction uses cleared prices published before the decision from the previous 21 delivery dates. It needs at least seven days and clips the shift to €10/MWh. An hourly rule blends the overall evening error with the error for each local hour. The correction and scenario weights apply only from 20:00 Madrid time. The bids still use the original limits, volumes and charge protection.

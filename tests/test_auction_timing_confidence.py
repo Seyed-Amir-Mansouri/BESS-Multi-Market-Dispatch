@@ -1,0 +1,51 @@
+import unittest
+
+import numpy as np
+import pandas as pd
+
+from bess_optimizer.market import Market
+from experiments.auction_timing_confidence import Match, blend_weights, match_quality, published_skill, target_checks
+
+
+class AuctionTimingConfidenceTest(unittest.TestCase):
+    def test_distance_and_disagreement_reduce_analog_influence(self):
+        profiles = np.array([[0., 25., 35., 20.], [6., 6., 50., 24.]])
+        close = blend_weights(Match(.1, 15, np.full(4, 8.)), profiles, .25)
+        far = blend_weights(Match(.8, 15, np.full(4, 8.)), profiles, .25)
+        disagree = blend_weights(Match(.1, 15, np.full(4, 23.)), profiles, .25)
+        self.assertGreater(close["match_weight"], far["match_weight"])
+        self.assertGreater(close["consensus_weight"], disagree["consensus_weight"])
+        np.testing.assert_array_less(disagree["period_weight"], close["period_weight"])
+
+    def test_matching_excludes_unpublished_prices(self):
+        day = pd.Timestamp("2026-04-15")
+        gate = pd.Timestamp(Market.DAY_AHEAD.auction_gate(day.date())).tz_convert("UTC")
+        dates = pd.date_range("2026-03-16", day)
+        shapes = pd.DataFrame(np.tile(np.arange(96.), (len(dates), 1)), index=dates)
+        profiles = pd.DataFrame(5000., index=dates, columns=range(3))
+        issued = pd.Series(pd.Timestamp("2026-03-10", tz="UTC"), index=dates)
+        issued.loc[day - pd.Timedelta(days=1):] = gate
+        initial = match_quality(day, np.arange(4), (shapes, issued, profiles))
+        shapes.loc[day - pd.Timedelta(days=1):] = 100_000.
+        actual = match_quality(day, np.arange(4), (shapes, issued, profiles))
+        self.assertEqual(initial.distance, actual.distance)
+        np.testing.assert_array_equal(initial.spread, actual.spread)
+
+    def test_skill_fit_uses_only_earlier_deliveries_with_strict_issue_cutoff(self):
+        day = pd.Timestamp("2026-04-15")
+        gate = pd.Timestamp(Market.DAY_AHEAD.auction_gate(day.date())).tz_convert("UTC")
+        records = [{"date": day - pd.Timedelta(days=i), "issued": gate - pd.Timedelta(days=1),
+                    "benefit": 50., "squared": 100.} for i in range(3, 18)]
+        expected, _ = published_skill(day, records)
+        excluded = [{"date": day - pd.Timedelta(days=2), "issued": gate, "benefit": -10_000., "squared": 100.},
+                    {"date": day, "issued": gate - pd.Timedelta(days=1), "benefit": -10_000., "squared": 100.}]
+        fit, allowed = published_skill(day, records + excluded)
+        self.assertGreater(expected, .25)
+        self.assertEqual(fit, expected)
+        self.assertEqual(allowed, records)
+
+    def test_acceptance_checks_profit_consistency_and_downside(self):
+        metrics = {"gain_vs_fixed_fraction": .005, "positive_months_vs_fixed": 4, "worst_days_change_vs_fixed_eur": 0.}
+        self.assertTrue(all(target_checks(metrics).values()))
+        metrics["worst_days_change_vs_fixed_eur"] = -.01
+        self.assertFalse(all(target_checks(metrics).values()))
