@@ -283,6 +283,8 @@ For the earlier-auction reviewers run `da-review-train` and `ida1-review-train` 
 
 Add `--lsmc LSMC_DIR/lsmc_model.json --da-review DA_DIR/da_reviewer.json --ida1-review IDA1_DIR/ida1_reviewer.json` to `replay` together with the IDA2 and IDA3 `--model`. Keep `joint_paths.npz` beside the LSMC model. The comparison includes current, fixed adjustment, reviewer, joint scenarios without continuation, LSMC, and the combined policy. Use `score` with matching linked benchmark blocks to report net profit, gap, downside and monthly consistency. The policy files are tied to their archived market inputs and test windows.
 
+The replay checks each submitted price and quantity against eligible delivery periods, the shared quote limits and volume cap, and earlier publication times. It verifies the charge path when only purchases fill and when only sales fill, then settles the actual replayed orders and checks the resulting position and cash. The daily ledger records the number of submitted intervals and the reviewer action by market. If calibration is interrupted after training, use `lsmc-validate --fitted LSMC_DIR/lsmc_fitted.json` with the original baseline, control and development archive to finish selecting the continuation strength from the saved regressions.
+
 ### Replay coordination
 
 Create the November paired comparison with `python -m bess_optimizer.stack_study --test-start 2026-11-01 --output runs/day_ahead_stack_november --solver highs`, then run:

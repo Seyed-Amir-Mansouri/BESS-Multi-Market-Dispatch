@@ -60,7 +60,7 @@ def ida1_candidates(study, day, timeline, position, battery, proposed, limits):
     return alternatives, pd.DataFrame(records), base
 
 
-def ida1_reviewer(model):
+def ida1_reviewer(model, observe=None):
     estimators = tuple(lgb.Booster(model_str=value) for value in model["boosters"])
 
     def policy(study, day, battery):
@@ -69,6 +69,8 @@ def ida1_reviewer(model):
             values = estimate(features, estimators, model["downside_weight"], IDA1_ACTIONS)
             candidate = int(np.argmax(values))
             action = features["action"].iat[candidate] if values[candidate] > model["hurdle_eur"] else KEEP
+            if observe is not None:
+                observe(Market.IDA1, action)
             return alternatives[action]
 
         return {Market.IDA1: review}

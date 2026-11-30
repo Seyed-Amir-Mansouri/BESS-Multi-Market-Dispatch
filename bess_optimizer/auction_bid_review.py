@@ -140,7 +140,7 @@ def calibrate_market(rows, actions=ACTIONS):
             "validated_choices": scored, "boosters": [model.model_to_string() for model in models]}
 
 
-def review_policy(config, assumptions, *, simple=False):
+def review_policy(config, assumptions, *, simple=False, observe=None):
     models = {market: tuple(lgb.Booster(model_str=model) for model in item["boosters"])
               for market, item in config.items()} if not simple else {}
 
@@ -153,6 +153,9 @@ def review_policy(config, assumptions, *, simple=False):
                   else estimate(features, models[context.market], item["downside_weight"]))
         selected = int(np.argmax(values))
         threshold = 0. if simple else item["hurdle_eur"]
-        return options[features["action"].iat[selected] if values[selected] > threshold else KEEP]
+        action = features["action"].iat[selected] if values[selected] > threshold else KEEP
+        if observe is not None:
+            observe(context.market, action)
+        return options[action]
 
     return review
