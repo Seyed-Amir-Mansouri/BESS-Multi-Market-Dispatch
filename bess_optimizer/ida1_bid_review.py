@@ -6,7 +6,7 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 
-from .auction_bid_review import KEEP, estimate, proposal_features
+from .auction_bid_review import KEEP, proposal_features, review_action
 from .auction_lsmc import recovery_index
 from .auction_stack import AuctionBidReview, auction_order
 from .market import Market
@@ -60,15 +60,13 @@ def ida1_candidates(study, day, timeline, position, battery, proposed, limits):
     return alternatives, pd.DataFrame(records), base
 
 
-def ida1_reviewer(model, observe=None):
-    estimators = tuple(lgb.Booster(model_str=value) for value in model["boosters"])
+def ida1_reviewer(model, observe=None, *, simple=False):
+    estimators = None if simple else tuple(lgb.Booster(model_str=value) for value in model["boosters"])
 
     def policy(study, day, battery):
         def review(_market, timeline, position, offered, limits):
             alternatives, features, _ = ida1_candidates(study, day, timeline, position, battery, offered, limits)
-            values = estimate(features, estimators, model["downside_weight"], IDA1_ACTIONS)
-            candidate = int(np.argmax(values))
-            action = features["action"].iat[candidate] if values[candidate] > model["hurdle_eur"] else KEEP
+            action = review_action(features, model, estimators, IDA1_ACTIONS)
             if observe is not None:
                 observe(Market.IDA1, action)
             return alternatives[action]

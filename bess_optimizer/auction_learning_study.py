@@ -374,13 +374,12 @@ def replay(args):
                                                ("ida1", args.ida1_review, IDA1_ACTIONS, ida1_reviewer)):
         if path is not None:
             document, fingerprint = read_review_model(path, actions, study.contract, cutoff)
-            if name == "ida1":
-                optional[name] = make_reviewer(document["model"], observe=actions_at_gate.__setitem__)
-            else:
-                optional[name] = make_reviewer(document["model"])
+            kwargs = {"observe": actions_at_gate.__setitem__} if name == "ida1" else {}
+            optional[name] = {policy: make_reviewer(document["model"], simple=simple, **kwargs)
+                              for policy, simple in (("reviewer", False), ("fixed_adjustment", True))}
             provenance[f"{name}_review_model_sha256"] = fingerprint
             provenance[f"{name}_review_development_dates"] = document["development_dates"]
-    da_review, ida1_review = optional.get("da"), optional.get("ida1")
+    da_policies, ida1_policies = optional.get("da", {}), optional.get("ida1", {})
     reviewers = {"current": None,
                  "fixed_adjustment": review_policy(frozen["markets_trained"], study.auction, simple=True, observe=actions_at_gate.__setitem__),
                  "reviewer": review_policy(frozen["markets_trained"], study.auction, observe=actions_at_gate.__setitem__)}
@@ -407,19 +406,19 @@ def replay(args):
             actions_at_gate.clear()
             if policy in ("joint_scenarios", "lsmc", "combined"):
                 scale = 0. if policy == "joint_scenarios" else trained["chosen_scale"]
+                da_review = da_policies.get("reviewer") if policy == "combined" else None
+                ida1_review = ida1_policies.get("reviewer") if policy == "combined" else None
                 result, sampled, da_revised, adjusted, action = lsmc_replay(study, day, schedule, battery, histories, horizons,
-                                                                           trained["models"], scale, reviewer,
-                                                                           da_review if policy == "combined" else None,
-                                                                           ida1_review if policy == "combined" else None)
+                                                                           trained["models"], scale, reviewer, da_review, ida1_review)
                 if action is not None:
                     actions_at_gate[Market.DAY_AHEAD] = action
             else:
                 adjusted = schedule
-                if policy == "reviewer" and da_review is not None:
-                    adjusted, action = da_review(study, schedule, battery)
+                if policy in da_policies:
+                    adjusted, action = da_policies[policy](study, schedule, battery)
                     da_revised = action != "keep"
                     actions_at_gate[Market.DAY_AHEAD] = action
-                orders = ida1_review(study, day, battery) if policy == "reviewer" and ida1_review is not None else None
+                orders = ida1_policies[policy](study, day, battery) if policy in ida1_policies else None
                 result = study.replay(day, adjusted, battery, auction_scenario_policy=auction_paths, auction_bid_reviewer=reviewer,
                                       auction_order_policies=orders)
             runtime = perf_counter() - started

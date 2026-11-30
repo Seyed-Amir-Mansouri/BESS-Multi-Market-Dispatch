@@ -3,7 +3,7 @@ import unittest
 import numpy as np
 import pandas as pd
 
-from bess_optimizer.auction_bid_review import ACTIONS, bid_candidates, chosen_indices, design
+from bess_optimizer.auction_bid_review import ACTIONS, bid_candidates, chosen_indices, design, review_action
 from bess_optimizer.auction_stack import AuctionBidReview, shrink_bids
 from bess_optimizer.dispatch import Battery
 from bess_optimizer.ida1 import AuctionAssumptions
@@ -40,3 +40,10 @@ class AuctionBidReviewTest(unittest.TestCase):
         self.assertNotIn("date", matrix)
         self.assertNotIn("market", matrix)
         np.testing.assert_array_equal(matrix["action_halve"], [0, 1, 0, 1])
+
+    def test_fixed_reviewer_ranks_available_alternatives_by_development_profit(self):
+        rows = pd.DataFrame({"action": ["keep", "first", "second"], "removed_mwh": [0., 0., 2.]})
+        model = {"simple_values": {"keep": 0., "first": 100., "second": 1.}}
+        self.assertEqual(review_action(rows, model, None), "second")
+        model["simple_values"]["second"] = -1.
+        self.assertEqual(review_action(rows, model, None), "keep")

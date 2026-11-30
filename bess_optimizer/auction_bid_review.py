@@ -140,6 +140,17 @@ def calibrate_market(rows, actions=ACTIONS):
             "validated_choices": scored, "boosters": [model.model_to_string() for model in models]}
 
 
+def review_action(features, model, estimators, actions=ACTIONS):
+    if estimators is None:
+        values = np.where(features["removed_mwh"].le(1e-8), 0., features["action"].map(model["simple_values"]))
+        hurdle = 0.
+    else:
+        values = estimate(features, estimators, model["downside_weight"], actions)
+        hurdle = model["hurdle_eur"]
+    selected = int(np.argmax(values))
+    return features["action"].iat[selected] if values[selected] > hurdle else KEEP
+
+
 def review_policy(config, assumptions, *, simple=False, observe=None):
     models = {market: tuple(lgb.Booster(model_str=model) for model in item["boosters"])
               for market, item in config.items()} if not simple else {}
@@ -149,11 +160,7 @@ def review_policy(config, assumptions, *, simple=False, observe=None):
         item = config.get(context.market)
         if item is None:
             return options[KEEP]
-        values = (np.where(features["removed_mwh"].le(1e-8), 0., features["action"].map(item["simple_values"])) if simple
-                  else estimate(features, models[context.market], item["downside_weight"]))
-        selected = int(np.argmax(values))
-        threshold = 0. if simple else item["hurdle_eur"]
-        action = features["action"].iat[selected] if values[selected] > threshold else KEEP
+        action = review_action(features, item, models.get(context.market))
         if observe is not None:
             observe(context.market, action)
         return options[action]

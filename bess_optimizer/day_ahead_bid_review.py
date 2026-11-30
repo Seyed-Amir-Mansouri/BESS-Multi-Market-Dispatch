@@ -6,7 +6,7 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 
-from .auction_bid_review import KEEP, estimate
+from .auction_bid_review import KEEP, review_action
 from .auction_lsmc import windows
 from .dispatch import solve_dispatch
 from .ida1 import scheduled_dispatch
@@ -68,14 +68,12 @@ def day_ahead_candidates(study, schedule, battery):
     return portfolios, pd.DataFrame(features)
 
 
-def day_ahead_reviewer(model):
-    estimators = tuple(lgb.Booster(model_str=value) for value in model["boosters"])
+def day_ahead_reviewer(model, *, simple=False):
+    estimators = None if simple else tuple(lgb.Booster(model_str=value) for value in model["boosters"])
 
     def review(study, schedule, battery):
         portfolios, features = day_ahead_candidates(study, schedule, battery)
-        values = estimate(features, estimators, model["downside_weight"], DA_ACTIONS)
-        index = int(np.argmax(values))
-        action = features["action"].iat[index] if values[index] > model["hurdle_eur"] else KEEP
+        action = review_action(features, model, estimators, DA_ACTIONS)
         return portfolios[action], action
 
     return review
