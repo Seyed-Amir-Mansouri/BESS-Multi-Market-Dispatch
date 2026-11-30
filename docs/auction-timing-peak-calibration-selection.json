@@ -1,0 +1,27 @@
+{
+  "policy": "peak_residual",
+  "development_dates": [
+    "2026-03-01",
+    "2026-04-27"
+  ],
+  "warmup_dates": [
+    "2026-01-01",
+    "2026-02-28"
+  ],
+  "code_sha256": "18bbd760452b9e2f574079bbf527989f9b43ac74b1334b9068b09b8d894fedd1",
+  "development_pilot_report_sha256": "994baa4f4061d31351996fe8e01940699492abc2f4d15a82dc68e530d89a61be",
+  "evaluation_warmup_sha256": [
+    "6e731cacf4f429fdee1351e2084f6c216ae537d970fb81c4d70be9968b21d9a6"
+  ],
+  "evaluation_error_warmup_sha256": [
+    "ef575d1219c59c348791c97276475a528080f7636d342000f2d244a8ab15731b"
+  ],
+  "development_results": {
+    "gain_vs_fixed_eur": 1894.4786770397914,
+    "monthly_gain_vs_fixed_eur": {
+      "2026-03": 1264.6067107028691,
+      "2026-04": 629.8719663368905
+    },
+    "worst_days_change_vs_fixed_eur": 116.94024420817686
+  }
+}
