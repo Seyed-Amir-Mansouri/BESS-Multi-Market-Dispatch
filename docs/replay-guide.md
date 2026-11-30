@@ -261,6 +261,25 @@ From November 1–23, the context version gained €4,631.96 (3.50%), while prof
 
 Run the adaptive comparison with `python -m bess_optimizer.auction_holdout --day-ahead-refit --adaptive-errors --design-end 2026-04-27 --plan docs/four-auction-holdout.json --output runs/_verification/auction_policy_learning/da_adaptive_errors/holdout`. For November 24–29, use `--plan docs/four-auction-late-november-holdout.json` and a separate output directory under `runs`. The plans expect the archived market inputs and matched benchmarks under `runs/_verification/auction_policy_learning`. In the dashboard, open **Profit gap**, then **Auction bidding models**, and select the dates labeled **Adaptive day-ahead forecasts**.
 
+### Validate the frozen forecast on three new months
+
+The [validation plan](four-auction-prospective-validation.json) fixes December 1, 2026–February 28, 2027 as the first prospective test. The context-adjusted adaptive forecast must raise total net profit by at least 2%, earn more in at least two months, and maintain or improve average profit on the weakest 10% of days after accounting for the value of carried charge. The candidate and current strategy use the same modeled costs and auction rules, carry the same nightly charge, and share the linked perfect-foresight benchmark. The two-day horizon uses a common closing charge at the end of the last day.
+
+Once the delivery window has ended and all files are published, download the new market records and run the comparison. The fixed November archives supply training and calibration history. Keep them as saved and append the new records separately.
+
+```powershell
+$history = 'runs/_verification/auction_policy_learning/da_forecast_refresh/latest/inputs'
+$extension = 'data/fresh/prospective_2026_12_to_2027_02'
+$output = 'runs/_verification/auction_policy_learning/prospective_2026_12_to_2027_02'
+.\.venv\Scripts\python.exe -m bess_optimizer.omie --start 2026-11-30 --end 2027-02-28 --output $extension
+.\.venv\Scripts\python.exe -m bess_optimizer.fundamentals --start 2026-11-30 --end 2027-02-28 --output $extension
+.\.venv\Scripts\python.exe -m bess_optimizer.auction_validation --history $history --extension $extension --output $output
+```
+
+The workflow checks all four auction calendars and both imbalance settlement prices before replaying the window. The report lists dates when auction issue times cannot establish publication. The replay keeps the same restrictions on trading after any unconfirmed prior fill. The linked benchmark uses two-day blocks with a 20-second limit per solve. Its reported range uses the best feasible schedule and the solver's upper bound, so compare both strategies with the same range. `validation.json` reports each pass condition and the `holdout` folder retains daily ledgers, forecast audits and the dashboard comparison. Keep a failed comparison alongside any later study. Any revised candidate needs another unseen test window.
+
+Use `--dry-run` without `--extension` and with a separate output folder to check the commands on November 24–29. That report is marked as a dry run and cannot pass the prospective validation.
+
 ### Test late-evening rules for each auction
 
 Run `python -m bess_optimizer.auction_evening_rule_study` with the same baseline, archives and two-day `--control`. The default compares corrections to late prices in IDA2 and corrections or narrower scenarios in IDA3. At each gate the rolling correction uses cleared prices published before the decision from the previous 21 delivery dates. It needs at least seven days and clips the shift to €10/MWh. An hourly rule blends the overall evening error with the error for each local hour. The correction and scenario weights apply only from 20:00 Madrid time. The bids still use the original limits, volumes and charge protection.

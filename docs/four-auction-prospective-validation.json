@@ -1,0 +1,83 @@
+{
+  "dates": [
+    "2026-12-01",
+    "2027-02-28"
+  ],
+  "earlier_evaluation_end": "2026-11-29",
+  "extension_start": "2026-11-30",
+  "dry_run_dates": [
+    "2026-11-24",
+    "2026-11-29"
+  ],
+  "design_end": "2026-04-27",
+  "candidate": "da_context_error_risk",
+  "solver": "gurobi",
+  "policy_sha256": "2c11f923c7cf143f05a66de9cf5eae08321701cb2c41a2e4bccf86d5a1666f8e",
+  "history_sha256": {
+    "auctions": "75ffb5a2b200a2981b04b6e7b12ea9a2f9a1ad26793fd4196113ddbf6b70ffe5",
+    "esios": "9219babc65cb680c02aa1ebbc042a1a319cced3bbcfb1ee5eba9978e55d2731a",
+    "gas": "29872b04e1c2c5c52a84a22520b25ae0d3159f8900143af249575a5eab1c84fe"
+  },
+  "control_settings": {
+    "battery": {
+      "import_mw": 20.0,
+      "export_mw": 20.0,
+      "usable_mwh": 40.0,
+      "initial_soc_mwh": 20.0,
+      "charge_efficiency": 0.95,
+      "discharge_efficiency": 0.95,
+      "terminal_soc_mwh": null
+    },
+    "costs": {
+      "import_eur_mwh": 0.0,
+      "export_eur_mwh": 0.0,
+      "wear_eur_mwh_discharged": 5.0,
+      "import_tax_eur_mwh": 0.0,
+      "export_tax_eur_mwh": 0.0,
+      "high_power_wear_mw": null,
+      "high_power_wear_eur_mwh": 0.0,
+      "revenue_tax_fraction": 0.0,
+      "revenue_tax_markets": [
+        "DA",
+        "IDA1",
+        "IDA2",
+        "IDA3",
+        "Continuous"
+      ]
+    },
+    "auction_assumptions": {
+      "fee_eur_mwh": 0.1,
+      "quote_buffer_eur_mwh": 5.0,
+      "opposing_volume_share": 0.01,
+      "marginal_fill": 0.5,
+      "final_import_fee_eur_mwh": 0.0407
+    },
+    "train_end": "2025-09-30",
+    "calibration_end": "2025-10-31",
+    "forecast_mode": "fixed",
+    "auction_calibration": null,
+    "risk_weight": 0.1,
+    "scenarios": 32
+  },
+  "overnight_bounds_mwh": [
+    10.0,
+    30.0
+  ],
+  "benchmark": {
+    "block_days": 2,
+    "time_limit_seconds": 20.0,
+    "fixed_overnight_target": true,
+    "solver": "gurobi"
+  },
+  "targets": {
+    "min_profit_gain_fraction": 0.02,
+    "min_positive_months": 2,
+    "min_worst_day_average_change_eur": 0
+  },
+  "limitations": [
+    "Day-ahead execution is modeled at the historical clearing price, and intraday fills are simulated under the same caps, quotes and lot sizes as the control.",
+    "Auction report issue times govern observable price history. The archived ESIOS day-ahead fundamentals rely on scheduled release times without per-record receipt evidence.",
+    "The hindsight range uses the best feasible linked schedule and the solver upper bound on the same auction opportunities.",
+    "The method was selected using earlier results. Monthly refits and rolling corrections may use results published before the decision."
+  ]
+}
