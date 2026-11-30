@@ -1447,6 +1447,8 @@ def auction_policy_comparison(filename, title, names) -> None:
             dates = " to ".join(report["dates"])
             if filename == "auction_learning_comparison.json":
                 results = report["results"]
+                if "da_recent_fit" in results:
+                    return f"{dates} · Refreshed day-ahead forecasts"
                 if "ida1_charge_guard" in results:
                     return f"{dates} · IDA1 charge guard"
                 if "ida1_fixed_adjustment" in results:
@@ -1494,12 +1496,45 @@ def auction_inventory_comparison() -> None:
     auction_policy_comparison("auction_rule_comparison.json", "IDA2 and IDA3 bidding rules", names)
 
 
+def auction_opportunity_diagnosis() -> None:
+    periods = sorted((ROOT / "runs").rglob("auction_opportunity_diagnosis.json"))
+    if not periods:
+        return
+    reports = {path: json.loads(path.read_text(encoding="utf-8")) for path in periods}
+    with st.expander("Where the optimizer missed profit"):
+        selected = st.selectbox("Diagnostic dates", periods, index=len(periods) - 1,
+                                format_func=lambda path: " to ".join(reports[path]["dates"]))
+        report = reports[selected]
+        st.caption(f"{report['days']} days · Current strategy {money(report['control_eur'])}. "
+                   "Each test uses hindsight for one change at a time.")
+        tabs = st.tabs(["Auction information", "Day-ahead prices and overnight charge"])
+        with tabs[0]:
+            names = {"price": "Clearing price", "liquidity": "Available volume", "execution": "Executable fills",
+                     "both": "Price and executable fills"}
+            rows = pd.DataFrame(report["auction_gates"])
+            rows["Information"] = rows["probe"].map(names)
+            rows["Market"] = rows["market"].replace({"DA": "Day-ahead"})
+            chart(px.bar(rows, x="Market", y="gain_eur", color="Information", barmode="group"),
+                  x="Market", y="Change vs current (€)", height=320)
+        with tabs[1]:
+            names = {"level": "Daily price level", "shape": "Within-day price shape", "price": "All day-ahead prices",
+                     "price_flexible_overnight": "All prices and flexible overnight charge"}
+            rows = pd.DataFrame(report["day_ahead_factors"])
+            rows["Information"] = rows["probe"].map(names)
+            chart(px.bar(rows, x="gain_eur", y="Information", orientation="h"),
+                  x="Change vs current (€)", y="Information", height=280)
+
+
 def profit_gap() -> None:
     names = {"current": "Current strategy", "fixed_adjustment": "Fixed adjustment", "reviewer": "Learned bid reviewer",
              "ida1_fixed_adjustment": "IDA1 fixed adjustment", "ida1_charge_guard": "IDA1 charge guard",
              "ida1_sized_guard": "IDA1 smaller bids with charge guard",
              "joint_scenarios": "Joint scenarios only",
-             "lsmc": "LSMC", "combined": "LSMC and bid reviewer"}
+             "lsmc": "LSMC", "combined": "LSMC and bid reviewer",
+             "da_recent_fit": "Refreshed median", "da_recent_shape": "Refreshed within-day shape",
+             "da_current_risk": "Original scenarios with downside control",
+             "da_recent_risk": "Refreshed scenarios with downside control", "da_blended_risk": "Blended forecast with downside control"}
+    auction_opportunity_diagnosis()
     auction_policy_comparison("auction_learning_comparison.json", "Auction bidding models", names)
     auction_inventory_comparison()
     energy_tax_comparison()

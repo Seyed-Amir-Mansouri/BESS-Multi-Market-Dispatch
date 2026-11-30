@@ -39,8 +39,10 @@ def benchmark_slices(control, benchmark):
     return [(part["first"], part["last"]) for part in parts]
 
 
-def study_command(action, options):
-    argv = [sys.executable, "-m", "bess_optimizer.auction_learning_study", action]
+def study_command(action, options, *, module="auction_learning_study"):
+    argv = [sys.executable, "-m", f"bess_optimizer.{module}"]
+    if action is not None:
+        argv.append(action)
     for flag, value in options.items():
         values = value if isinstance(value, list) else [value]
         argv.extend([f"--{flag}", *map(str, values)])
@@ -77,7 +79,7 @@ def fingerprint(path):
         return file_digest(handle, "sha256").hexdigest()
 
 
-def execute_slice(options, actual_hashes):
+def execute_slice(options, actual_hashes, *, day_ahead_refit=False):
     target = options["output"]
     metadata = target / "replay.json"
     if metadata.exists() and (target / "daily.csv").exists():
@@ -92,16 +94,20 @@ def execute_slice(options, actual_hashes):
     log = target / "replay.log"
     print(f"Starting held-out slice {target.name}", flush=True)
     with log.open("wb") as handle:
-        process = subprocess.run(study_command("replay", options), stdout=handle, stderr=subprocess.STDOUT, check=False)
+        command = (study_command(None, options, module="day_ahead_forecast_replay") if day_ahead_refit
+                   else study_command("replay", options))
+        process = subprocess.run(command, stdout=handle, stderr=subprocess.STDOUT, check=False)
     if process.returncode:
         raise RuntimeError(f"Replay exited with code {process.returncode}. Read {log}")
     print(f"Completed held-out slice {target.name}", flush=True)
 
 
-def run(plan_path, output, workers, *, fixed_ida1_only=False, ida1_guard=None):
+def run(plan_path, output, workers, *, fixed_ida1_only=False, ida1_guard=None, day_ahead_refit=False, design_end="2026-04-27"):
     if ida1_guard is not None and not fixed_ida1_only:
         raise ValueError("Add the charge guard to the isolated IDA1 holdout")
     model_flags = ("ida1-review",) if fixed_ida1_only else MODELS
+    if day_ahead_refit:
+        model_flags = ()
     source, models, windows, solver = durable_plan(plan_path, model_flags)
     if ida1_guard is not None:
         models["ida1-guard"] = ida1_guard.resolve()
@@ -110,6 +116,8 @@ def run(plan_path, output, workers, *, fixed_ida1_only=False, ida1_guard=None):
     for name, (control, benchmark, parts) in windows.items():
         base = read_json(control / "replay.json")
         cutoff = pd.Timestamp(parts[0][0]) - pd.Timedelta(days=CALIBRATION_LAG_DAYS)
+        if day_ahead_refit and pd.Timestamp(design_end) > cutoff:
+            raise ValueError(f"Freeze the day-ahead forecast method before {name}")
         for key, model in model_settings.items():
             if (pd.Timestamp(model["development_dates"][-1]) > cutoff
                     or any(model[field] != base[field] for field in ("market_inputs_sha256", "markets", "control_settings"))):
@@ -123,7 +131,9 @@ def run(plan_path, output, workers, *, fixed_ida1_only=False, ida1_guard=None):
     manifest = {"definition": read_json(plan_path), "models_sha256": hashes, "source_code_sha256": code_fingerprint(),
                 "reference_artifacts_sha256": reference_artifacts,
                 "baseline_sha256": {file: fingerprint(source["baseline"] / file) for file in ("run.json", "dispatch.csv")}}
-    if fixed_ida1_only:
+    if day_ahead_refit:
+        manifest["day_ahead_refit"] = {"design_end": design_end}
+    elif fixed_ida1_only:
         manifest["fixed_ida1_only"] = True
     else:
         joint_paths = fingerprint(models["lsmc"].with_name("joint_paths.npz"))
@@ -144,7 +154,9 @@ def run(plan_path, output, workers, *, fixed_ida1_only=False, ida1_guard=None):
                            "end": last, "output": target}
                 if fixed_ida1_only:
                     options["fixed-ida1-only"] = []
-                runs.append((target, executor.submit(execute_slice, options, hashes)))
+                if day_ahead_refit:
+                    options["design-end"] = design_end
+                runs.append((target, executor.submit(execute_slice, options, hashes, day_ahead_refit=day_ahead_refit)))
             by_window[name] = runs, control, benchmark
         for name, (runs, control, benchmark) in by_window.items():
             for _, future in runs:
@@ -158,10 +170,14 @@ def main():
     parser.add_argument("--plan", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--workers", type=int, default=4)
-    parser.add_argument("--fixed-ida1-only", action="store_true", help="Compare the frozen IDA1 fixed rule with the control")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--fixed-ida1-only", action="store_true", help="Compare the frozen IDA1 fixed rule with the control")
+    mode.add_argument("--day-ahead-refit", action="store_true", help="Compare monthly day-ahead refits with the stored auction control")
     parser.add_argument("--ida1-guard", type=Path, help="Add the frozen charge guard to the IDA1 comparison")
+    parser.add_argument("--design-end", default="2026-04-27", help="Latest development date for the day-ahead refit experiment")
     args = parser.parse_args()
-    run(args.plan.resolve(), args.output.resolve(), args.workers, fixed_ida1_only=args.fixed_ida1_only, ida1_guard=args.ida1_guard)
+    run(args.plan.resolve(), args.output.resolve(), args.workers, fixed_ida1_only=args.fixed_ida1_only, ida1_guard=args.ida1_guard,
+        day_ahead_refit=args.day_ahead_refit, design_end=args.design_end)
 
 
 if __name__ == "__main__":

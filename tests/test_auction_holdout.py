@@ -27,3 +27,7 @@ class AuctionHoldoutTest(unittest.TestCase):
     def test_subprocess_keeps_spaces_and_replay_lists_as_separate_arguments(self):
         argv = study_command("score", {"replays": [Path("one two"), Path("three")], "output": Path("a report")})
         self.assertEqual(argv[4:], ["--replays", "one two", "three", "--output", "a report"])
+
+    def test_refit_subprocess_accepts_options_without_a_subcommand(self):
+        argv = study_command(None, {"design-end": "2026-04-27"}, module="day_ahead_forecast_replay")
+        self.assertEqual(argv[1:], ["-m", "bess_optimizer.day_ahead_forecast_replay", "--design-end", "2026-04-27"])
