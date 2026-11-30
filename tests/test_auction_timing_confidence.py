@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 
 from bess_optimizer.market import Market
-from experiments.auction_timing_confidence import Match, blend_weights, match_quality, published_skill, target_checks
+from experiments.auction_timing_confidence import GATED, Match, blend_weights, match_quality, published_skill, target_checks
 
 
 class AuctionTimingConfidenceTest(unittest.TestCase):
@@ -16,6 +16,14 @@ class AuctionTimingConfidenceTest(unittest.TestCase):
         self.assertGreater(close["match_weight"], far["match_weight"])
         self.assertGreater(close["consensus_weight"], disagree["consensus_weight"])
         np.testing.assert_array_less(disagree["period_weight"], close["period_weight"])
+
+    def test_distance_gate_selects_high_weight_and_uses_fixed_fallback_if_no_match(self):
+        paths = np.array([[0., 25., 35., 20.], [6., 6., 50., 24.]])
+        close = Match(.2, 15, np.full(4, 8.))
+        far = Match(.4, 15, np.full(4, 8.))
+        self.assertEqual(blend_weights(close, paths, .25, cutoff=.39)[GATED], .45)
+        self.assertEqual(blend_weights(far, paths, .25, cutoff=.39)[GATED], .10)
+        self.assertEqual(blend_weights(None, paths, .25, cutoff=.39)[GATED], .25)
 
     def test_matching_excludes_unpublished_prices(self):
         day = pd.Timestamp("2026-04-15")

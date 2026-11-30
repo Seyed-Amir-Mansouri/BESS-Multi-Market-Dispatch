@@ -1,0 +1,39 @@
+{
+  "policies": [
+    "period_weight",
+    "gated_weight"
+  ],
+  "development_dates": [
+    "2026-03-01",
+    "2026-04-27"
+  ],
+  "code_sha256": "081d21f31975efe3855e470ea35046a1385f5aa87592d3c404fced78a9e3878d",
+  "match_distance_cutoff": 0.3859438152091327,
+  "cutoff_training_dates": [
+    "2026-03-01",
+    "2026-03-31"
+  ],
+  "distance_quantile": 0.75,
+  "development_report_sha256": {
+    "dev_fixed": "063c5167afb4402741d0643f7f53c5bf93e7d123f785aee710b666e64fb9214b",
+    "dev_dynamic": "df75a5f096c26e6c620338d3312ed3741e244a94861eae14347053677496ff3a"
+  },
+  "development_metrics": {
+    "period_weight": {
+      "gain_vs_fixed_eur": 696.7471878091455,
+      "monthly_gain_vs_fixed_eur": {
+        "2026-03": 430.86600734180786,
+        "2026-04": 265.88118046733564
+      },
+      "worst_days_change_vs_fixed_eur": 25.17087619329652
+    },
+    "gated_weight": {
+      "gain_vs_fixed_eur": 729.2634297888726,
+      "monthly_gain_vs_fixed_eur": {
+        "2026-03": 709.161511302743,
+        "2026-04": 20.101918486152385
+      },
+      "worst_days_change_vs_fixed_eur": 15.811852580831783
+    }
+  }
+}

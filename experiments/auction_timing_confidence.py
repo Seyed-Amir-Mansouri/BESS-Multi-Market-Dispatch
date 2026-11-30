@@ -29,6 +29,7 @@ from experiments.auction_timing_carry import experiment_fingerprint, linked_benc
 CONTROL = "timing_analog"
 WEIGHT = .25
 POLICIES = ("match_weight", "consensus_weight", "period_weight", "skill_weight", "fixed_10", "fixed_45")
+GATED = "gated_weight"
 
 
 @dataclass(frozen=True)
@@ -87,10 +88,10 @@ def shape_observation(day, issued, context, adjustment, prices):
             "benefit": float(np.mean(weights * adjustment * (actual - mean)))}
 
 
-def blend_weights(match, context, skill):
+def blend_weights(match, context, skill, *, cutoff=None):
     # None means the fixed policy itself fell back to the adaptive price paths.
     if match is None:
-        return dict.fromkeys(POLICIES, WEIGHT)
+        return dict.fromkeys((*POLICIES, GATED), WEIGHT)
     closeness = .10 + .50 * np.exp(-2.5 * match.distance)
     forecast_spread = (context - np.median(context, axis=1, keepdims=True)).std(axis=0)
     evidence = min(1., np.sqrt(match.count / 12.))
@@ -99,7 +100,7 @@ def blend_weights(match, context, skill):
     period = np.convolve(np.pad(relative, 1, mode="edge"), [.25, .50, .25], mode="valid")
     return {"match_weight": closeness, "consensus_weight": float(np.clip(2. * closeness * relative.mean(), .05, .65)),
             "period_weight": np.clip(2. * closeness * period, .05, .65), "skill_weight": skill,
-            "fixed_10": .10, "fixed_45": .45}
+            "fixed_10": .10, "fixed_45": .45, GATED: .45 if cutoff is not None and match.distance < cutoff else .10}
 
 
 def source_fingerprint():
@@ -146,11 +147,18 @@ def target_checks(row):
 def run(args):
     if args.end > HISTORICAL_END or args.start <= DESIGN_END < args.end:
         raise ValueError("Keep development, historical evaluation and the prospective validation separate")
+    cutoff = args.match_distance_cutoff
+    selection = None
     if args.start > DESIGN_END:
         selection = read_json(args.selection) if args.selection else {}
         if (selection.get("code_sha256") != source_fingerprint() or selection.get("policies") != list(args.policies)
                 or selection.get("development_dates", [None, None])[-1] != DESIGN_END or not args.benchmark):
             raise ValueError("Use a frozen development selection and the matched benchmark")
+        if cutoff is not None and cutoff != selection.get("match_distance_cutoff"):
+            raise ValueError("The matching cutoff must follow the frozen selection")
+        cutoff = selection.get("match_distance_cutoff")
+    if GATED in args.policies and (cutoff is None or not np.isfinite(cutoff) or cutoff <= 0.):
+        raise ValueError("The gated weight requires a finite positive distance cutoff")
     study = load_study(args)
     known = read_control(study, args.control_replay)
     forecasts, audits = forecast_months(study, adaptive_errors=True)
@@ -177,7 +185,7 @@ def run(args):
         adjustment = (fixed[0] - context[0]) / WEIGHT
         match = match_quality(day, quarters, history)
         skill, eligible = published_skill(day, observations)
-        weights = blend_weights(match, context, skill)
+        weights = blend_weights(match, context, skill, cutoff=cutoff)
         audit["skill_latest_issue_utc"] = max((row["issued"] for row in eligible), default=None)
         if audit["skill_latest_issue_utc"] is not None:
             audit["skill_latest_issue_utc"] = audit["skill_latest_issue_utc"].isoformat()
@@ -220,6 +228,7 @@ def run(args):
     targets = {policy: target_checks(metrics[policy]) for policy in args.policies} if (args.start, args.end) == PRIMARY_DATES else {}
     write_json(args.output / "timing_confidence_comparison.json", {**study.contract, "dates": [args.start, args.end], "days": len(study.dates),
                "code_sha256": source_fingerprint(), "control_daily_sha256": fingerprint(args.control_replay / "daily.csv"),
+               "match_distance_cutoff": cutoff, "selection": selection,
                "solver": study.solver[0], "submission_audit": "partial_fill_extrema", "perfect_foresight_eur": bounds,
                "results": metrics, "targets": targets})
     for policy in args.policies:
@@ -235,7 +244,8 @@ def main():
         parser.add_argument(f"--{key}", type=Path)
     for key in ("start", "end"):
         parser.add_argument(f"--{key}", required=True, type=lambda value: pd.Timestamp(value).strftime("%Y-%m-%d"))
-    parser.add_argument("--policies", nargs="+", choices=POLICIES, default=POLICIES)
+    parser.add_argument("--policies", nargs="+", choices=(*POLICIES, GATED), default=POLICIES)
+    parser.add_argument("--match-distance-cutoff", type=float)
     parser.add_argument("--solver", choices=("gurobi", "highs"), default="gurobi")
     parser.add_argument("--selection", type=Path)
     parser.add_argument("--benchmark", type=Path)
