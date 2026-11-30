@@ -6,6 +6,7 @@ import pandas as pd
 from bess_optimizer.market import Market
 from experiments.auction_timing_confidence import GATED, Match, blend_weights, match_quality, published_skill, target_checks
 from experiments.auction_timing_fallback import CONTROL, PERIOD, choose_settlements
+from experiments.auction_timing_dual_guard import choose as choose_guard
 from experiments.auction_timing_error_boost import amplify_nearest as boost_error
 from experiments.auction_timing_feedback import amplify_nearest, eligible_rows, shift_shape
 from experiments.auction_timing_neighborhood import neighbor_paths
@@ -154,3 +155,11 @@ class AuctionTimingConfidenceTest(unittest.TestCase):
         self.assertAlmostEqual(cautious_weight(.25), .32)
         self.assertAlmostEqual(cautious_weight(.70), .08)
         self.assertGreater(cautious_weight(.35), cautious_weight(.45))
+
+    def test_dual_guard_prioritizes_downside_when_both_decisions_trigger(self):
+        dates = ["2026-03-05", "2026-03-06", "2026-03-07"]
+        rank = pd.DataFrame({"net_eur": [80, 90, 100], "used_rank": [True, True, False],
+                             "opening_soc_mwh": 20., "closing_soc_mwh": 20.}, index=pd.Index(dates, name="date"))
+        risk = rank.assign(net_eur=[120, 110, 70])
+        chosen = choose_guard(rank, risk, pd.Series([False, True, False], index=rank.index))
+        self.assertEqual(chosen["net_eur"].tolist(), [80, 110, 70])

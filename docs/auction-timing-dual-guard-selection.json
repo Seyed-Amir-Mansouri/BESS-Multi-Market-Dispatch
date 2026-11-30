@@ -1,0 +1,16 @@
+{
+  "policy": "dual_guard",
+  "code_sha256": "0723aa823900b070dee57b4a2a51c2fb671d0ba33ca3d97c95e5d4a4b01fa156",
+  "development_dates": [
+    "2026-03-01",
+    "2026-04-27"
+  ],
+  "priority": "low_confidence_risk",
+  "development_gain_eur": 1918.4339949852729,
+  "development_weakest_day_change_eur": 65.89795753497515,
+  "development_ledger_sha256": {
+    "dev_feedback_boost": "2b068af1ac477d5cc500a9240fd07941f091bb489003de7936e91eb0aa8cc439",
+    "dev_rank": "e9cbbead7e5cb04de80e56afbba924745f5b99f28122c5bb203e67a4dfbbdbb3",
+    "dev_risk": "d2e2e93f196b92155be07b62afa9171815e059eb107ca30fcaeaa1d8386c3ca5"
+  }
+}
