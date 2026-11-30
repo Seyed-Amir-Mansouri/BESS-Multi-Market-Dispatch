@@ -90,8 +90,7 @@ def load_rules(path):
     return {CONTROL: {}, **result}
 
 
-def run(args):
-    rules = load_rules(args.rules)
+def fixed_target_rule_replay(args, rules, prepare, lookback):
     control, dates = load_control(args.control)
     options = SimpleNamespace(**vars(args), reference=None,
                               replay_window=(dates[0].date().isoformat(), dates[-1].date().isoformat()))
@@ -103,9 +102,9 @@ def run(args):
     if not dates[0] <= first <= last <= dates[-1]:
         raise ValueError("Choose dates within the two-day control")
     wanted = pd.date_range(first, last)
-    warmup = max(pd.Timestamp(metadata["test_start"]), first - LOOKBACK)
+    warmup = max(pd.Timestamp(metadata["test_start"]), first - lookback)
     stages = stages_for_days(inputs, imbalance, metadata, warmup, last)
-    history = {market: evening_history(stages[market]) for market in MARKETS}
+    policies = prepare(stages, imbalance, inputs)
     timeline = pd.DatetimeIndex(rows["delivery_utc"])
     prices, actual, _ = forward_forecast(inputs, metadata, timeline)
     np.testing.assert_allclose(actual, rows["price_eur_mwh"], atol=1e-8, rtol=0)
@@ -119,20 +118,10 @@ def run(args):
         opportunities = {market: {item.period: item for item in auction_opportunities(
             stages[market][day], timeline, asset, auction)} for market in MARKETS}
         for name, ruleset in rules.items():
-            def paths(market, times, position, anchor, estimates, depth, scenarios):
-                original = auction_paths(market, times, position, anchor, estimates, depth, scenarios)
-                if market not in ruleset:
-                    return original
-                config = ruleset[market]
-                local_hour = anchor.index.tz_convert(MADRID).hour.to_numpy()
-                gate = pd.Timestamp(market.intraday_gate(day.date()))
-                recent = evening_bias(history[market], day, gate, local_hour, hourly=config["hourly"]) if config["bias"] else 0.
-                correction = np.broadcast_to(recent, len(local_hour))
-                return adjust_paths(original, estimates, local_hour, correction, config)
-
+            hooks = policies(day, timeline, scheduled["price_eur_mwh"].to_numpy(), asset, costs, ruleset)
             traded, _ = replay_day(scheduled, day, stages, {}, np.zeros(2), asset, costs, auction, auction, solver,
                                    metadata["risk_weight"], TOLERANCE_MWH, None, 0., eligible_auctions=MARKETS,
-                                   auction_scenario_policy=paths)
+                                   **hooks)
             verify_dispatch(traded, day, opportunities, asset)
             net = float(traded["net_eur"].sum())
             if name == CONTROL and abs(net - stored["net_eur"]) >= .02:
@@ -144,15 +133,35 @@ def run(args):
                 tag = market.lower()
                 record[f"{tag}_filled_mwh"] = float(traded[f"{tag}_filled_mwh"].abs().sum())
             data.append(record)
-        print(f"{day:%Y-%m-%d}: compared {len(rules)} evening policies", flush=True)
+        print(f"{day:%Y-%m-%d}: compared {len(rules)} auction policies", flush=True)
     report = {"dates": wanted.strftime("%Y-%m-%d").tolist(), "rules": rules, "market_inputs_sha256": hashes,
               "solver": solver[0], "markets": ["DA", *MARKETS], "overnight_bounds_mwh": bounds}
     atomic_write(args.output / "daily.csv", pd.DataFrame(data).to_csv(index=False).encode())
     atomic_write(args.output / "study.json", json.dumps(report, indent=2, allow_nan=False).encode())
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def prepare_evening(stages, imbalance, inputs):
+    history = {market: evening_history(stages[market]) for market in MARKETS}
+
+    def policy(day, timeline, prices, asset, costs, ruleset):
+        def paths(market, times, position, anchor, estimates, depth, scenarios):
+            original = auction_paths(market, times, position, anchor, estimates, depth, scenarios)
+            if market not in ruleset:
+                return original
+            config = ruleset[market]
+            local_hour = anchor.index.tz_convert(MADRID).hour.to_numpy()
+            gate = pd.Timestamp(market.intraday_gate(day.date()))
+            recent = evening_bias(history[market], day, gate, local_hour, hourly=config["hourly"]) if config["bias"] else 0.
+            correction = np.broadcast_to(recent, len(local_hour))
+            return adjust_paths(original, estimates, local_hour, correction, config)
+
+        return {"auction_scenario_policy": paths}
+
+    return policy
+
+
+def study_parser(description):
+    parser = argparse.ArgumentParser(description=description)
     for key in ("baseline", "control", "output"):
         parser.add_argument(f"--{key}", type=Path, required=True)
     for key in (*MARKET_INPUT_DEFAULTS, "rules"):
@@ -160,7 +169,12 @@ def main():
     parser.add_argument("--start")
     parser.add_argument("--end")
     parser.add_argument("--solver", choices=("gurobi", "highs"), default="gurobi")
-    run(parser.parse_args())
+    return parser
+
+
+def main():
+    args = study_parser(__doc__).parse_args()
+    fixed_target_rule_replay(args, load_rules(args.rules), prepare_evening, LOOKBACK)
 
 
 if __name__ == "__main__":

@@ -1,5 +1,6 @@
 import itertools
 import unittest
+from dataclasses import replace
 from datetime import date
 from unittest.mock import patch
 
@@ -9,6 +10,7 @@ from pyomo.opt import SolverResults, TerminationCondition
 from bess_optimizer.dispatch import Battery, TradingCosts, make_solver, solve_dispatch
 from bess_optimizer.ida1 import (
     AuctionAssumptions, clear_bids, dispatch_after_fills, estimate_bid_economics, gate_for_delivery, make_bids,
+    scheduled_dispatch,
 )
 
 
@@ -159,3 +161,25 @@ class IntradayReplayTest(unittest.TestCase):
         offered, _ = make_bids(baseline, hours, quantiles, battery, costs, assumptions, self.solver,
                                economics, max_terminal_error_mwh=0.3)
         np.testing.assert_allclose(offered, [-0.3, 0.3])
+
+    def test_sell_inventory_bound_prices_an_import_offset_and_crossing_separately(self):
+        battery = Battery(import_mw=4, export_mw=4, usable_mwh=8, initial_soc_mwh=3,
+                          terminal_soc_mwh=4.6, charge_efficiency=.8, discharge_efficiency=.8)
+        costs = TradingCosts(wear_eur_mwh_discharged=0)
+        assumptions = AuctionAssumptions()
+        hours = np.ones(2)
+        position = np.array([-2., 0.])
+        baseline = scheduled_dispatch(position, hours, battery, self.solver)
+        estimates = np.zeros((2, 9))
+        economics = estimate_bid_economics(np.zeros(2), estimates, np.array([[100., 0.]]),
+                                          np.array([[0., 400.], [0., 0.]]), [0., 0.], battery, costs, assumptions)
+        exact = replace(economics, exact_sell_soc=np.array([True, False]))
+        for tolerance, old_sell, new_sell in ((1.6, 1.2, 2.), (2.85, 2.2, 3.)):
+            with self.subTest(tolerance=tolerance):
+                for values, expected in ((economics, old_sell), (exact, new_sell)):
+                    offered, _ = make_bids(baseline, hours, estimates, battery, costs, assumptions, self.solver,
+                                           values, max_terminal_error_mwh=tolerance)
+                    np.testing.assert_allclose(offered, [expected, 0.])
+                    for fraction in (0., .25, .5, .75, 1.):
+                        applied = scheduled_dispatch(position + fraction * offered * hours, hours, battery, self.solver)
+                        self.assertGreaterEqual(applied.soc_mwh[-1] + 1e-8, battery.target_soc_mwh - tolerance)

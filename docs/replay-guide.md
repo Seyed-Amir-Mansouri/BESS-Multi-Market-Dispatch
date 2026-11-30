@@ -245,6 +245,14 @@ Run `python -m bess_optimizer.auction_evening_rule_study` with the same baseline
 
 Choose the rules on earlier dates and pass their settings to the later replay with `--rules`. The file maps each rule name to `IDA2` and/or `IDA3` settings. Each auction accepts three fields. `width` scales the spread of scenario prices around the median, `bias` scales the correction, and `hourly` chooses whether to use the hourly adjustment. The daily ledger includes settled cash, recovery volume and daily profit after valuing carried charge.
 
+### Test inventory-aware IDA2 and IDA3 bids
+
+Run `python -m bess_optimizer.auction_inventory_rule_study` with the same day-ahead baseline, market archives and fixed two-day `--control` ledger. The rule uses `exact_from_hour` to pick the first eligible hour in Madrid time. In those quarters, a sell order can offset a scheduled import. That portion reduces charge by the charging efficiency per MWh. Any sale beyond the scheduled import uses the discharging efficiency. The optimizer checks charge across all outcomes from zero to full fill and keeps the existing quote prices, liquidity caps, fees, risk weight and overnight target.
+
+The optional `deficit_weight` and `surplus_weight` settings blend the existing repair cost with a separate estimate for buying back a shortage or selling a surplus. The estimate uses the current published day-ahead prices and historical late imbalance spreads, excluding the two most recent delivery dates. The settlement still uses the realized prices and the replay's original recovery rule.
+
+Run `python -m bess_optimizer.auction_rule_report select --development DEV_DIRS --output SELECTION` on the earlier replays. Pass `SELECTION/frozen_rules.json` to the later replay with `--rules`. Use `python -m bess_optimizer.auction_rule_report score --evaluation TEST_DIRS --selection SELECTION/selection.json --control DAILY.csv --benchmark-blocks BLOCKS.csv --benchmark-settings BENCHMARK.json --output REPORT`. Give the development and evaluation folders in date order. `comparison.json` reports net profit, monthly gains, the average profit on the worst 10% of days, the hindsight profit bounds and the gap to both bounds. It checks the replay and benchmark archives, delivery dates, carried charge and current-strategy profit before comparing the results.
+
 ### Replay coordination
 
 Create the November paired comparison with `python -m bess_optimizer.stack_study --test-start 2026-11-01 --output runs/day_ahead_stack_november --solver highs`, then run:

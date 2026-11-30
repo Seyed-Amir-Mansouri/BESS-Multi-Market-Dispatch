@@ -104,6 +104,7 @@ class BidEconomics:
     sell_tax_fraction: float = 0.
     balance_expected_soc: bool = False
     minimum_margin_eur_mwh: float = 0.
+    exact_sell_soc: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -275,9 +276,15 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
     model.soc_low = pyo.Var(model.period, bounds=(0, battery.usable_mwh))
     model.soc_high = pyo.Var(model.period, bounds=(0, battery.usable_mwh))
 
-    # Bound inventory using the worst efficiency slope. Each prefix covers
-    # any combination of rejected or partial fills, including after rounding.
+    # Each prefix covers any combination of rejected or partial fills,
+    # including after rounding.
     base_change = battery.charge_efficiency * baseline.imported_mwh - baseline.exported_mwh / battery.discharge_efficiency
+    exact_sell = np.zeros(len(hours), dtype=bool)
+    if economics is not None and economics.exact_sell_soc is not None:
+        selected = np.asarray(economics.exact_sell_soc, dtype=bool)
+        if selected.shape != exact_sell.shape:
+            raise ValueError("Exact sell inventory periods must match the delivery timeline")
+        exact_sell = selected & (base_net < 0)
 
     def worst_case(m, t, high):
         variable = m.soc_high if high else m.soc_low
@@ -287,10 +294,21 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
             adjustment = slope * m.buy[t]
         else:
             adjustment = -m.sell[t] / battery.discharge_efficiency
+            if exact_sell[t]:
+                # Apply discharge efficiency only to the portion that crosses
+                # from a scheduled import into an export.
+                credit = -base_net[t] * (1 / battery.discharge_efficiency - battery.charge_efficiency)
+                return variable[t] <= prior + base_change[t] + adjustment + credit
         return variable[t] == prior + base_change[t] + adjustment
 
     model.upper_soc = pyo.Constraint(model.period, rule=lambda m, t: worst_case(m, t, True))
     model.lower_soc = pyo.Constraint(model.period, rule=lambda m, t: worst_case(m, t, False))
+    if exact_sell.any():
+        def import_offset(m, t):
+            prior = battery.initial_soc_mwh if t == 0 else m.soc_low[t - 1]
+            return m.soc_low[t] <= prior + base_change[t] - battery.charge_efficiency * m.sell[t]
+
+        model.import_offset = pyo.Constraint(np.flatnonzero(exact_sell).tolist(), rule=import_offset)
     if max_terminal_error_mwh is not None:
         last = len(hours) - 1
         # Satisfy the terminal tolerance even if every buy or every sell clears independently.
