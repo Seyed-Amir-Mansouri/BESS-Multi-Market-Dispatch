@@ -47,10 +47,10 @@ def study_command(action, options):
     return argv
 
 
-def durable_plan(path):
+def durable_plan(path, model_flags=MODELS):
     plan = read_json(path)
     source = {key: (path.parent / plan["source"][key]).resolve() for key in SOURCE_FILES}
-    models = {key: (path.parent / plan["models"][key]).resolve() for key in MODELS}
+    models = {key: (path.parent / plan["models"][key]).resolve() for key in model_flags}
     windows = {}
     for name, window in plan["windows"].items():
         if not name.replace("-", "").isalnum():
@@ -98,12 +98,10 @@ def execute_slice(options, actual_hashes):
     print(f"Completed held-out slice {target.name}", flush=True)
 
 
-def run(plan_path, output, workers):
-    source, models, windows, solver = durable_plan(plan_path)
+def run(plan_path, output, workers, *, fixed_ida1_only=False):
+    model_flags = ("ida1-review",) if fixed_ida1_only else MODELS
+    source, models, windows, solver = durable_plan(plan_path, model_flags)
     model_settings = {key: read_json(path) for key, path in models.items()}
-    joint_paths = fingerprint(models["lsmc"].with_name("joint_paths.npz"))
-    if joint_paths != model_settings["lsmc"]["joint_paths_sha256"]:
-        raise ValueError("The frozen continuation model needs its own matching scenario archive")
     reference_artifacts = {}
     for name, (control, benchmark, parts) in windows.items():
         base = read_json(control / "replay.json")
@@ -116,10 +114,17 @@ def run(plan_path, output, workers):
                                      "control_daily": fingerprint(control / "daily.csv"),
                                      "benchmark_manifest": fingerprint(benchmark / "benchmark.json"),
                                      "benchmark_blocks": fingerprint(benchmark / "blocks.csv")}
-    hashes = {field: fingerprint(models[key]) for key, field in MODELS.items()}
+    hashes = {MODELS[key]: fingerprint(path) for key, path in models.items()}
     manifest = {"definition": read_json(plan_path), "models_sha256": hashes, "source_code_sha256": code_fingerprint(),
-                "joint_paths_sha256": joint_paths, "reference_artifacts_sha256": reference_artifacts,
+                "reference_artifacts_sha256": reference_artifacts,
                 "baseline_sha256": {file: fingerprint(source["baseline"] / file) for file in ("run.json", "dispatch.csv")}}
+    if fixed_ida1_only:
+        manifest["fixed_ida1_only"] = True
+    else:
+        joint_paths = fingerprint(models["lsmc"].with_name("joint_paths.npz"))
+        if joint_paths != model_settings["lsmc"]["joint_paths_sha256"]:
+            raise ValueError("The frozen continuation model needs its own matching scenario archive")
+        manifest["joint_paths_sha256"] = joint_paths
     stamp = output / "holdout_manifest.json"
     if stamp.exists() and read_json(stamp) != manifest:
         raise ValueError("Choose a new output folder for changed policy files, code or a different holdout plan")
@@ -132,6 +137,8 @@ def run(plan_path, output, workers):
                 target = output / name / f"{first}_to_{last}"
                 options = {**source, **models, "control": control, "solver": solver, "start": first,
                            "end": last, "output": target}
+                if fixed_ida1_only:
+                    options["fixed-ida1-only"] = []
                 runs.append((target, executor.submit(execute_slice, options, hashes)))
             by_window[name] = runs, control, benchmark
         for name, (runs, control, benchmark) in by_window.items():
@@ -146,8 +153,9 @@ def main():
     parser.add_argument("--plan", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--fixed-ida1-only", action="store_true", help="Compare the frozen IDA1 fixed rule with the control")
     args = parser.parse_args()
-    run(args.plan.resolve(), args.output.resolve(), args.workers)
+    run(args.plan.resolve(), args.output.resolve(), args.workers, fixed_ida1_only=args.fixed_ida1_only)
 
 
 if __name__ == "__main__":

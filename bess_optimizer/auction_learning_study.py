@@ -33,6 +33,8 @@ from .overnight_target_study import (
 )
 from .rolling_continuous import replay_day
 
+IDA1_FIXED_ADJUSTMENT = "ida1_fixed_adjustment"
+
 
 @dataclass
 class Study:
@@ -366,23 +368,36 @@ def read_review_model(path, actions, contract, cutoff):
 
 
 def replay(args):
+    if args.fixed_ida1_only:
+        if args.ida1_review is None or any((args.model, args.da_review, args.lsmc)):
+            raise ValueError("Supply only --ida1-review with --fixed-ida1-only")
+    elif args.model is None:
+        raise ValueError("Supply --model for the full auction review")
     study = load_study(args)
     cutoff = study.dates[0] - pd.Timedelta(days=CALIBRATION_LAG_DAYS)
-    frozen, review_sha = read_review_model(args.model, ACTIONS, study.contract, cutoff)
     optional, provenance, actions_at_gate = {}, {}, {}
+    review_modes = ((IDA1_FIXED_ADJUSTMENT, True),) if args.fixed_ida1_only else (("fixed_adjustment", True), ("reviewer", False))
     for name, path, actions, make_reviewer in (("da", args.da_review, DA_ACTIONS, day_ahead_reviewer),
                                                ("ida1", args.ida1_review, IDA1_ACTIONS, ida1_reviewer)):
         if path is not None:
             document, fingerprint = read_review_model(path, actions, study.contract, cutoff)
             kwargs = {"observe": actions_at_gate.__setitem__} if name == "ida1" else {}
             optional[name] = {policy: make_reviewer(document["model"], simple=simple, **kwargs)
-                              for policy, simple in (("reviewer", False), ("fixed_adjustment", True))}
+                              for policy, simple in review_modes}
             provenance[f"{name}_review_model_sha256"] = fingerprint
             provenance[f"{name}_review_development_dates"] = document["development_dates"]
     da_policies, ida1_policies = optional.get("da", {}), optional.get("ida1", {})
-    reviewers = {"current": None,
-                 "fixed_adjustment": review_policy(frozen["markets_trained"], study.auction, simple=True, observe=actions_at_gate.__setitem__),
-                 "reviewer": review_policy(frozen["markets_trained"], study.auction, observe=actions_at_gate.__setitem__)}
+    reviewers = {"current": None}
+    if args.fixed_ida1_only:
+        reviewers[IDA1_FIXED_ADJUSTMENT] = None
+        development_dates = provenance["ida1_review_development_dates"]
+    else:
+        frozen, review_sha = read_review_model(args.model, ACTIONS, study.contract, cutoff)
+        provenance["review_model_sha256"] = review_sha
+        development_dates = frozen["development_dates"]
+        for policy, simple in review_modes:
+            reviewers[policy] = review_policy(frozen["markets_trained"], study.auction, simple=simple,
+                                              observe=actions_at_gate.__setitem__)
     lsmc_bytes = args.lsmc.read_bytes() if args.lsmc else None
     if lsmc_bytes is not None:
         trained = json.loads(lsmc_bytes)
@@ -437,8 +452,8 @@ def replay(args):
         print(f"{day:%Y-%m-%d}: compared {len(reviewers)} auction policies", flush=True)
     atomic_write(args.output / "daily.csv", pd.DataFrame(records).to_csv(index=False).encode())
     audit = {**study.contract, "dates": study.dates.strftime("%Y-%m-%d").tolist(), "policies": list(reviewers),
-             "development_dates": frozen["development_dates"], "solver": study.solver[0],
-             "review_model_sha256": review_sha, "submission_audit": "partial_fill_extrema", **provenance}
+             "development_dates": development_dates, "solver": study.solver[0],
+             "submission_audit": "partial_fill_extrema", **provenance}
     if lsmc_bytes is not None:
         audit["lsmc_model_sha256"] = sha256(lsmc_bytes).hexdigest()
         audit["lsmc_development_dates"] = trained["development_dates"]
@@ -506,10 +521,12 @@ def main():
     evaluation = subparsers.add_parser("replay")
     scoring = subparsers.add_parser("score")
     training.add_argument("--development", nargs="+", type=Path, required=True)
-    evaluation.add_argument("--model", type=Path, required=True)
+    evaluation.add_argument("--model", type=Path)
     evaluation.add_argument("--lsmc", type=Path)
     evaluation.add_argument("--da-review", type=Path)
     evaluation.add_argument("--ida1-review", type=Path)
+    evaluation.add_argument("--fixed-ida1-only", action="store_true",
+                            help="Replay the control and an IDA1-only fixed review with only --ida1-review")
     continuation.add_argument("--stride", type=int, default=1)
     continuation_validation.add_argument("--fitted", type=Path, required=True)
     scoring.add_argument("--replays", nargs="+", type=Path, required=True)
