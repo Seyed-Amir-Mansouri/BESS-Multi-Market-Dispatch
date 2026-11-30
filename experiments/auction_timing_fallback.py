@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from bess_optimizer.auction_holdout import fingerprint, read_json
+from bess_optimizer.auction_holdout import read_json
 from bess_optimizer.auction_validation import write_json
 from bess_optimizer.market import Market
 from bess_optimizer.omie import atomic_write
@@ -47,6 +47,10 @@ def code_fingerprint():
     return sha256(Path(__file__).read_text(encoding="utf-8").encode() + source_fingerprint().encode()).hexdigest()
 
 
+def settings_fingerprint(path):
+    return sha256(path.read_text(encoding="utf-8").encode()).hexdigest()
+
+
 def freeze(args, replay, signals):
     if replay["dates"] != ["2026-03-01", DESIGN_END] or args.fixed is None:
         raise ValueError("Use the two March–April development runs")
@@ -70,7 +74,7 @@ def freeze(args, replay, signals):
     if metrics["positive_months_vs_fixed"] != 2 or metrics["worst_days_change_vs_fixed_eur"] < 0.:
         raise ValueError("The fallback failed development consistency or downside")
     write_json(args.selection, {"policy": FALLBACK, "development_dates": replay["dates"], "code_sha256": code_fingerprint(),
-                                "component_settings_sha256": fingerprint(args.confidence_selection),
+                                "component_settings_sha256": settings_fingerprint(args.confidence_selection),
                                 "training_dates": [str(training.index[0]), str(training.index[-1])], "cutoff": cutoff,
                                 "development_gain_eur": metrics["gain_vs_fixed_eur"],
                                 "monthly_gain_eur": metrics["monthly_gain_vs_fixed_eur"],
@@ -95,7 +99,7 @@ def main():
     selection = read_json(args.selection)
     if (args.output is None or replay["dates"][0] <= selection["development_dates"][-1]
             or selection["code_sha256"] != code_fingerprint() or replay["code_sha256"] != source_fingerprint()
-            or selection["component_settings_sha256"] != fingerprint(args.confidence_selection)
+            or selection["component_settings_sha256"] != settings_fingerprint(args.confidence_selection)
             or replay["selection"] != read_json(args.confidence_selection)):
         raise ValueError("Use a later replay and its frozen development choices")
     daily = pd.read_csv(args.replay / "daily.csv")

@@ -6,6 +6,7 @@ import pandas as pd
 from bess_optimizer.market import Market
 from experiments.auction_timing_confidence import GATED, Match, blend_weights, match_quality, published_skill, target_checks
 from experiments.auction_timing_fallback import CONTROL, PERIOD, choose_settlements
+from experiments.auction_timing_neighborhood import neighbor_paths
 
 
 class AuctionTimingConfidenceTest(unittest.TestCase):
@@ -70,3 +71,21 @@ class AuctionTimingConfidenceTest(unittest.TestCase):
         daily.loc[5, "opening_soc_mwh"] = 25.
         with self.assertRaises(AssertionError):
             choose_settlements(daily, strength, .25)
+
+    def test_local_matching_ignores_outcomes_that_missed_the_bid_cutoff(self):
+        day = pd.Timestamp("2026-04-15")
+        gate = pd.Timestamp(Market.DAY_AHEAD.auction_gate(day.date())).tz_convert("UTC")
+        dates = pd.date_range("2026-03-16", day)
+        shapes = pd.DataFrame(np.tile(np.arange(96.), (len(dates), 1)), index=dates)
+        columns = pd.MultiIndex.from_product([["net_demand", "solar_d1", "wind_d1"], range(6)])
+        profiles = pd.DataFrame(5000., index=dates, columns=columns)
+        issued = pd.Series(pd.Timestamp("2026-03-10", tz="UTC"), index=dates)
+        issued.loc[day - pd.Timedelta(days=1):] = gate
+        paths = np.array([[10., 20., 25., 10.], [12., 22., 14., 18.]])
+        quarters = np.array([4, 25, 50, 80])
+        seen, audit = neighbor_paths(day, quarters, paths, paths, (shapes, issued, profiles), ("local_neighbors",))
+        shapes.loc[day - pd.Timedelta(days=1):] = 100_000.
+        new, _ = neighbor_paths(day, quarters, paths, paths, (shapes, issued, profiles), ("local_neighbors",))
+        self.assertLess(pd.Timestamp(audit["latest_issue_utc"]), gate)
+        self.assertFalse(np.allclose(seen["local_neighbors"], paths))
+        np.testing.assert_allclose(seen["local_neighbors"], new["local_neighbors"])
