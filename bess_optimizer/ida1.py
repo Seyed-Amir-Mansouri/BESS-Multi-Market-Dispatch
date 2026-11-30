@@ -99,6 +99,8 @@ class BidEconomics:
     sell_limit: np.ndarray
     settle_at_limit: bool = False
     sell_tax_fraction: float = 0.
+    balance_expected_soc: bool = False
+    minimum_margin_eur_mwh: float = 0.
 
 
 def bid_limits(median, side, assumptions):
@@ -195,6 +197,8 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
     model.sell = pyo.Var(model.period, domain=pyo.NonNegativeReals, bounds=lambda m, t: (0, battery.export_mw * hours[t]))
     if economics is not None:
         model.soc[len(hours) - 1].unfix()
+        if economics.balance_expected_soc:
+            model.soc[len(hours) - 1].fix(target)
         for t in model.period:
             model.buy[t].setub(min(model.buy[t].ub, economics.buy_cap[t] * hours[t]))
             model.sell[t].setub(min(model.sell[t].ub, economics.sell_cap[t] * hours[t]))
@@ -334,6 +338,12 @@ def make_bids(baseline, hours, quantiles, battery, costs, assumptions, solver, e
         model.tail = pyo.Constraint(model.path, rule=path_shortfall)
         cvar = model.tail_threshold - sum(model.tail_shortfall.values()) / (0.10 * len(model.path))
         expected_cash = (1 - risk_weight) * expected_cash + risk_weight * cvar
+    if economics is not None and economics.minimum_margin_eur_mwh:
+        expected_volume = (
+            sum(fills[key] * model.quote_volume[key] for key in bids) if quote_options
+            else sum(buy_fill[t] * model.buy[t] + sell_fill[t] * model.sell[t] for t in model.period)
+        )
+        expected_cash -= economics.minimum_margin_eur_mwh * expected_volume
     model.objective = pyo.Objective(expr=expected_cash - physical_cost(model, costs, assumptions.final_import_fee_eur_mwh),
                                     sense=pyo.maximize)
     if quote_options:

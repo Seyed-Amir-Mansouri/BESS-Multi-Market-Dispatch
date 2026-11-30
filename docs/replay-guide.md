@@ -215,6 +215,12 @@ Use `python -m bess_optimizer.intraday_quarter_study` with the saved day-ahead r
 
 Each LightGBM model learns how far the quarter-hour clearing price tends to differ from the original median forecast. The predictors use earlier auction spreads only after publication. Quantiles and correlated scenarios use a later calibration block. The bids keep the original quote prices and volume caps. The optimizer uses the revised price scenarios to size bids across quarters after expected fees, physical costs, and charge recovery. It enforces the existing limits for arbitrary partial fills. Evaluate decisions on a separate date range after choosing the policy on the earlier replay. The cash ledger records net profit, bid counts, filled MWh and the common hindsight bounds. The forecast score file measures whether clearing prices cross each bid limit, with liquidity applied separately when the replay simulates fills.
 
+### Test paired trades and recovery thresholds
+
+Run `python -m bess_optimizer.intraday_handmade_study` with the saved day-ahead run, market-access daily CSV, incumbent daily CSV, market archives and a date range. The development run compares six rules with the incumbent. For a later period, pass `--rules` with a JSON object mapping each candidate's name to its IDA2 and/or IDA3 settings. Keep the selected settings fixed for that period.
+
+The IDA2 rule asks the optimizer to pair purchases and sales so the expected closing charge matches its target before bid rounding. The `ida1_weight` setting adjusts the IDA2 price forecast by part of the difference between the published IDA1 price and its earlier median forecast. The adjustment uses a €30/MWh cap on the IDA1 surprise before applying the weight. Use `margin_eur_mwh` to require an extra margin per expected filled MWh. The IDA3 rule estimates the cost to replenish and release charge from older imbalance prices. It uses that rate below `cheap_eur_soc_mwh` and increases the hurdle above it, using `expensive_buffer_eur_soc_mwh`. Each decision keeps the existing auction bid prices, volume caps and safeguards for partial or one-sided fills.
+
 ### Replay coordination
 
 Create the November paired comparison with `python -m bess_optimizer.stack_study --test-start 2026-11-01 --output runs/day_ahead_stack_november --solver highs`, then run:
