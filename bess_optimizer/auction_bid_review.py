@@ -78,15 +78,15 @@ def bid_candidates(context, assumptions):
     return proposals, pd.DataFrame(features)
 
 
-def design(rows):
+def design(rows, actions=ACTIONS):
     values = rows.drop(columns=["action", "date", "market", "gain_eur"], errors="ignore").copy()
-    for action in ACTIONS:
+    for action in actions:
         values[f"action_{action}"] = rows["action"].eq(action).astype(float)
     return values
 
 
-def fit_estimators(rows, leaves):
-    matrix = design(rows)
+def fit_estimators(rows, leaves, actions=ACTIONS):
+    matrix = design(rows, actions)
     outcomes = rows["gain_eur"].to_numpy()
     lower, upper = np.quantile(outcomes, [.02, .98])
     weights = 1. / rows.groupby("date")["date"].transform("size")
@@ -100,9 +100,9 @@ def fit_estimators(rows, leaves):
     return mean, downside
 
 
-def estimate(rows, estimators, downside_weight):
+def estimate(rows, estimators, downside_weight, actions=ACTIONS):
     mean, downside = estimators
-    matrix = design(rows)
+    matrix = design(rows, actions)
     value = mean.predict(matrix, num_threads=1) + downside_weight * np.minimum(downside.predict(matrix, num_threads=1), 0.)
     return np.where(rows["action"].eq(KEEP) | rows["removed_mwh"].le(1e-8), 0., value)
 
@@ -113,7 +113,7 @@ def chosen_indices(rows, values, hurdle):
     return ranked.groupby("date", sort=False)["selection_score"].idxmax()
 
 
-def calibrate_market(rows):
+def calibrate_market(rows, actions=ACTIONS):
     dates = sorted(rows["date"].unique())
     first_validation = dates[int(.7 * len(dates))]
     cutoff = (pd.Timestamp(first_validation) - pd.Timedelta(days=CALIBRATION_LAG_DAYS)).strftime("%Y-%m-%d")
@@ -126,15 +126,15 @@ def calibrate_market(rows):
     fixed_gain = float(valid.loc[chosen_indices(valid, fixed_score, 0.), "gain_eur"].sum())
     scored = []
     for leaves in (7, 15):
-        models = fit_estimators(train, leaves)
+        models = fit_estimators(train, leaves, actions)
         for downside_weight in (0., .25, .5):
-            values = estimate(valid, models, downside_weight)
+            values = estimate(valid, models, downside_weight, actions)
             for hurdle in (0., .5, 2., 5.):
                 picked = valid.loc[chosen_indices(valid, values, hurdle), "gain_eur"]
                 scored.append({"gain_eur": float(picked.sum()), "leaves": leaves, "downside_weight": downside_weight,
                                "hurdle_eur": hurdle, "negative_days": int(picked.lt(-.01).sum())})
     best = max(scored, key=lambda result: (result["gain_eur"], -result["negative_days"], result["hurdle_eur"]))
-    models = fit_estimators(rows, best["leaves"])
+    models = fit_estimators(rows, best["leaves"], actions)
     return {**best, "simple_gain_eur": fixed_gain, "simple_values": rows.groupby("action")["gain_eur"].mean().to_dict(),
             "training_days": len(dates), "first_validation": first_validation, "training_cutoff": cutoff,
             "validated_choices": scored, "boosters": [model.model_to_string() for model in models]}

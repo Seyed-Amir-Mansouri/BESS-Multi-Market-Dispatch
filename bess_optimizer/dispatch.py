@@ -298,6 +298,7 @@ def solve_dispatch(
     cash_limit: PrefixCashLimit | None = None,
     minimum_day_ahead_fill: float = 1.,
     day_ahead_recovery_periods: int | None = None,
+    continuation_eur_per_mwh: np.ndarray | None = None,
 ) -> Dispatch:
     prices = np.atleast_2d(np.asarray(scenarios, dtype=float))
     hours = np.asarray(hours, dtype=float)
@@ -355,6 +356,11 @@ def solve_dispatch(
         )
         lower_tail = model.threshold - sum(model.shortfall.values()) / (tail_probability * len(prices))
         objective = (1 - risk_weight) * mean_profit + risk_weight * lower_tail
+    if continuation_eur_per_mwh is not None:
+        values = np.asarray(continuation_eur_per_mwh, dtype=float)
+        if values.shape != hours.shape or not np.isfinite(values).all():
+            raise ValueError("Continuation values must be finite and match the dispatch intervals")
+        objective += sum(values[t] * (model.discharge[t] - model.charge[t]) for t in model.period)
     model.objective = pyo.Objective(expr=objective, sense=pyo.maximize)
     load_solution(model, solver)
     return Dispatch(*(np.array([pyo.value(variable[t]) for t in model.period])

@@ -14,12 +14,15 @@ import pandas as pd
 from .auction_bid_review import ACTIONS, CALIBRATION_LAG_DAYS, bid_candidates, calibrate_market, review_policy
 from .auction_gate_diagnosis import control_day_plan, load_control
 from .auction_rule_report import benchmark_bounds, summarize
-from .auction_scenario_paths import collect_history, intraday_horizons, save_history
+from .auction_scenario_paths import GATES, collect_history, day_ahead_horizon, intraday_horizons, load_history, save_history
 from .auction_stack import AUCTIONS, bid_at_gate, clear_auction_at_gate, settle, shrink_bids
+from .auction_lsmc import fit_backward, intraday_policies, revise_day_ahead
+from .day_ahead_bid_review import DA_ACTIONS, day_ahead_candidates, day_ahead_reviewer
 from .day_ahead_horizon import forward_forecast
 from .dispatch import Battery, TradingCosts, make_solver
 from .five_market_benchmark import auction_opportunities
 from .ida1 import AuctionAssumptions
+from .ida1_bid_review import IDA1_ACTIONS, ida1_candidates, ida1_reviewer
 from .intraday_quarter_study import verify_dispatch
 from .market import Market, continuous_gate
 from .market_inputs import MARKET_INPUT_DEFAULTS
@@ -78,17 +81,25 @@ def load_study(args):
                  pd.Series(forward, index=timeline), inputs, imbalance)
 
 
-def build_paths(args):
-    study = load_study(args)
+def build_horizons(study):
     first, last = study.dates[[0, -1]].strftime("%Y-%m-%d")
     settings = {**study.settings, "test_start": first, "test_end": last}
     horizons = intraday_horizons(study.market_inputs, study.imbalance, settings, study.stages)
+    horizons[Market.DAY_AHEAD] = day_ahead_horizon(study.market_inputs, study.imbalance, settings, study.sessions, study.dates)
+    return horizons
+
+
+def build_paths(args):
+    study = load_study(args)
+    horizons = build_horizons(study)
+    first, last = study.dates[[0, -1]].strftime("%Y-%m-%d")
     samples, histories = {}, {}
     for gate, stages in horizons.items():
         samples[gate], histories[gate] = collect_history(gate, stages)
         print(f"{gate}: archived {len(samples[gate])} correlated price and liquidity blocks", flush=True)
     save_history(args.output / "joint_paths.npz", histories)
-    report = {**study.contract, "development_dates": [first, last], "sample_dates": samples}
+    report = {**study.contract, "development_dates": [first, last], "sample_dates": samples,
+              "requires_previous_result_before_next_gate": True}
     atomic_write(args.output / "joint_paths.json", json.dumps(report, indent=2, allow_nan=False).encode())
 
 
@@ -210,16 +221,150 @@ def train(args):
               f"Fixed adjustment gain €{result['simple_gain_eur']:.2f}.")
 
 
+def train_day_ahead(args):
+    study = load_study(args)
+    records = []
+    for day in study.dates:
+        schedule, battery = study.plan(day)
+        base = float(study.control.at[day, "net_eur"])
+        portfolios, features = day_ahead_candidates(study, schedule, battery)
+        opportunities = market_opportunities(study, day, schedule, battery)
+        cash = {}
+        for action, alternative in portfolios.items():
+            key = (alternative["exported_mwh"].to_numpy() - alternative["imported_mwh"].to_numpy()).tobytes()
+            if key not in cash:
+                result = study.replay(day, alternative, battery, auction_scenario_policy=auction_paths)
+                verify_dispatch(result, day, opportunities, battery, eligible_auctions=AUCTIONS)
+                cash[key] = float(result["net_eur"].sum())
+            if action == "keep" and abs(cash[key] - base) > .02:
+                raise ValueError(f"{day:%Y-%m-%d}: day-ahead review cannot reproduce the control")
+            features.loc[features["action"].eq(action), "gain_eur"] = cash[key] - base
+        records.append(features.assign(date=day.date().isoformat()))
+        print(f"{day:%Y-%m-%d}: settled {len(cash)} distinct day-ahead portfolios", flush=True)
+    outcomes = pd.concat(records, ignore_index=True)
+    atomic_write(args.output / "da_counterfactuals.csv", outcomes.to_csv(index=False).encode())
+    model = calibrate_market(outcomes, DA_ACTIONS)
+    report = {**study.contract, "development_dates": study.dates[[0, -1]].strftime("%Y-%m-%d").tolist(),
+              "actions": DA_ACTIONS, "model": model}
+    atomic_write(args.output / "da_reviewer.json", json.dumps(report, indent=2, allow_nan=False).encode())
+
+
+def train_ida1(args):
+    study = load_study(args)
+    records = []
+    for day in study.dates:
+        stage = study.stages[Market.IDA1][day]
+        if stage[2] is None:
+            continue
+        schedule, battery = study.plan(day)
+        control, _ = known_case(study, day, schedule, battery)
+        timeline = pd.DatetimeIndex(schedule["delivery_utc"])
+        position = schedule["exported_mwh"].to_numpy() - schedule["imported_mwh"].to_numpy()
+        original = float(control["net_eur"].sum())
+        proposals, features, context = ida1_candidates(study, day, timeline, position, battery,
+                                                       control["ida1_bid_mw"].to_numpy(), control["ida1_limit_eur_mwh"].to_numpy())
+        opportunities = market_opportunities(study, day, schedule, battery)
+        cache, gains = {}, []
+        for action, orders in proposals.items():
+            profit = counterfactual(study, day, schedule, context, control, orders, opportunities, cache)
+            if action == "keep" and abs(profit - original) > .02:
+                raise ValueError(f"{day:%Y-%m-%d}: first-auction review cannot reproduce the control")
+            gains.append(profit - original)
+        records.append(features.assign(date=day.date().isoformat(), gain_eur=gains))
+        print(f"{day:%Y-%m-%d}: verified {len(cache)} executable first-auction portfolios", flush=True)
+    outcomes = pd.concat(records, ignore_index=True)
+    atomic_write(args.output / "ida1_counterfactuals.csv", outcomes.to_csv(index=False).encode())
+    model = calibrate_market(outcomes, IDA1_ACTIONS)
+    report = {**study.contract, "development_dates": study.dates[[0, -1]].strftime("%Y-%m-%d").tolist(),
+              "actions": IDA1_ACTIONS, "model": model}
+    atomic_write(args.output / "ida1_reviewer.json", json.dumps(report, indent=2, allow_nan=False).encode())
+
+
+def lsmc_replay(study, day, schedule, battery, histories, horizons, models, scale, reviewer=None, da_review=None, ida1_review=None):
+    hooks, used = intraday_policies(study, day, battery, histories, horizons, models, scale)
+    adjusted, da_revised = revise_day_ahead(study, day, schedule, battery, histories[Market.DAY_AHEAD], horizons, models, scale)
+    if da_review is not None:
+        adjusted, action = da_review(study, adjusted, battery)
+        da_revised |= action != "keep"
+    order_policies = ida1_review(study, day, battery) if ida1_review is not None else None
+    result = study.replay(day, adjusted, battery, **hooks, auction_bid_reviewer=reviewer, auction_order_policies=order_policies)
+    return result, used, da_revised
+
+
+def fit_lsmc(args):
+    study = load_study(args)
+    split = int(.72 * len(study.dates))
+    first_validation = study.dates[split]
+    fitting = study.dates[study.dates <= first_validation - pd.Timedelta(days=CALIBRATION_LAG_DAYS)]
+    validation = study.dates[split:]
+    if args.stride < 1 or len(fitting[::args.stride]) < 40 or len(validation) < 15:
+        raise ValueError("Use enough development days for a separate fitting and validation window")
+    horizons = build_horizons(study)
+    sample_dates, histories = {}, {}
+    for gate, stages in horizons.items():
+        sample_dates[gate], histories[gate] = collect_history(gate, stages)
+    path_file = args.output / "joint_paths.npz"
+    save_history(path_file, histories)
+    models = fit_backward(study, histories, horizons, fitting, args.stride)
+    dates = study.dates[[0, -1]].strftime("%Y-%m-%d").tolist()
+    document = {**study.contract, "development_dates": dates, "fit_dates": fitting[[0, -1]].strftime("%Y-%m-%d").tolist(),
+                "validation_dates": validation[[0, -1]].strftime("%Y-%m-%d").tolist(), "stride": args.stride,
+                "joint_paths_sha256": sha256(path_file.read_bytes()).hexdigest(), "sample_dates": sample_dates,
+                "models": models, "scales": [.25, .5, 1.]}
+    # Keep the completed regressions if the separate policy validation is interrupted.
+    atomic_write(args.output / "lsmc_fitted.json", json.dumps(document, indent=2, allow_nan=False).encode())
+    cash = {scale: [] for scale in (0., *document["scales"])}
+    for day in validation:
+        schedule, battery = study.plan(day)
+        opportunities = market_opportunities(study, day, schedule, battery)
+        for scale, profits in cash.items():
+            result, _, _ = lsmc_replay(study, day, schedule, battery, histories, horizons, models, scale)
+            verify_dispatch(result, day, opportunities, battery, eligible_auctions=AUCTIONS)
+            profits.append(float(result["net_eur"].sum()))
+        print(f"{day:%Y-%m-%d}: validated the continuation value at three strengths", flush=True)
+    scale = max(document["scales"], key=lambda choice: (sum(cash[choice]), -choice))
+    results = {str(choice): float(sum(profits) - sum(cash[0.])) for choice, profits in cash.items()}
+    trained = {**document, "chosen_scale": scale, "validation_gain_eur_vs_scenarios_only": results}
+    atomic_write(args.output / "lsmc_model.json", json.dumps(trained, indent=2, allow_nan=False).encode())
+    print(f"Frozen continuation scale {scale}: €{results[str(scale)]:.2f} validation difference from joint scenarios alone")
+
+
+def read_review_model(path, actions, contract, cutoff):
+    contents = path.read_bytes()
+    document = json.loads(contents)
+    if (pd.Timestamp(document["development_dates"][-1]) > cutoff or document["actions"] != list(actions)
+            or any(document[key] != value for key, value in contract.items())):
+        raise ValueError(f"{path.name} must match the four-auction control and finish training before the settlement lag")
+    return document, sha256(contents).hexdigest()
+
+
 def replay(args):
     study = load_study(args)
-    model_bytes = args.model.read_bytes()
-    frozen = json.loads(model_bytes)
     cutoff = study.dates[0] - pd.Timedelta(days=CALIBRATION_LAG_DAYS)
-    if (pd.Timestamp(frozen["development_dates"][-1]) > cutoff or frozen["actions"] != list(ACTIONS)
-            or any(frozen[key] != value for key, value in study.contract.items())):
-        raise ValueError("Replay a frozen matching model on later dates after the settlement lag")
+    frozen, review_sha = read_review_model(args.model, ACTIONS, study.contract, cutoff)
+    optional, provenance = {}, {}
+    for name, path, actions, make_reviewer in (("da", args.da_review, DA_ACTIONS, day_ahead_reviewer),
+                                               ("ida1", args.ida1_review, IDA1_ACTIONS, ida1_reviewer)):
+        if path is not None:
+            document, fingerprint = read_review_model(path, actions, study.contract, cutoff)
+            optional[name] = make_reviewer(document["model"])
+            provenance[f"{name}_review_model_sha256"] = fingerprint
+            provenance[f"{name}_review_development_dates"] = document["development_dates"]
+    da_review, ida1_review = optional.get("da"), optional.get("ida1")
     reviewers = {"current": None, "fixed_adjustment": review_policy(frozen["markets_trained"], study.auction, simple=True),
                  "reviewer": review_policy(frozen["markets_trained"], study.auction)}
+    lsmc_bytes = args.lsmc.read_bytes() if args.lsmc else None
+    if lsmc_bytes is not None:
+        trained = json.loads(lsmc_bytes)
+        paths = args.lsmc.with_name("joint_paths.npz")
+        if (pd.Timestamp(trained["development_dates"][-1]) > cutoff
+                or any(trained[key] != value for key, value in study.contract.items())
+                or sha256(paths.read_bytes()).hexdigest() != trained["joint_paths_sha256"]):
+            raise ValueError("Replay the continuation model with its frozen paths on strictly later dates")
+        histories, horizons = load_history(paths), build_horizons(study)
+        if set(histories) != set(GATES):
+            raise ValueError("A joint scenario archive must cover all four auction gates")
+        reviewers.update(joint_scenarios=None, lsmc=None, combined=reviewers["reviewer"])
     records = []
     for day in study.dates:
         schedule, battery = study.plan(day)
@@ -227,7 +372,21 @@ def replay(args):
         opportunities = market_opportunities(study, day, schedule, battery)
         for policy, reviewer in reviewers.items():
             started = perf_counter()
-            result = study.replay(day, schedule, battery, auction_scenario_policy=auction_paths, auction_bid_reviewer=reviewer)
+            sampled, da_revised = set(), False
+            if policy in ("joint_scenarios", "lsmc", "combined"):
+                scale = 0. if policy == "joint_scenarios" else trained["chosen_scale"]
+                result, sampled, da_revised = lsmc_replay(study, day, schedule, battery, histories, horizons,
+                                                         trained["models"], scale, reviewer,
+                                                         da_review if policy == "combined" else None,
+                                                         ida1_review if policy == "combined" else None)
+            else:
+                adjusted = schedule
+                if policy == "reviewer" and da_review is not None:
+                    adjusted, action = da_review(study, schedule, battery)
+                    da_revised = action != "keep"
+                orders = ida1_review(study, day, battery) if policy == "reviewer" and ida1_review is not None else None
+                result = study.replay(day, adjusted, battery, auction_scenario_policy=auction_paths, auction_bid_reviewer=reviewer,
+                                      auction_order_policies=orders)
             runtime = perf_counter() - started
             verify_dispatch(result, day, opportunities, battery, eligible_auctions=AUCTIONS)
             net = float(result["net_eur"].sum())
@@ -236,13 +395,17 @@ def replay(args):
             records.append({"date": day.date().isoformat(), "policy": policy, "net_eur": net,
                             "net_with_inventory_eur": net + typical["inventory_value_change_eur"],
                             "recovery_mwh": float(result["deviation_mwh"].abs().sum()), "runtime_seconds": runtime,
+                            "da_revised": da_revised, **{f"sampled_{market.lower()}": market in sampled for market in AUCTIONS},
                             **{f"{market.lower()}_filled_mwh": float(result[f"{market.lower()}_filled_mwh"].abs().sum())
                                for market in AUCTIONS}})
-        print(f"{day:%Y-%m-%d}: compared current, fixed-adjustment and learned auction bids", flush=True)
+        print(f"{day:%Y-%m-%d}: compared {len(reviewers)} auction policies", flush=True)
     atomic_write(args.output / "daily.csv", pd.DataFrame(records).to_csv(index=False).encode())
     audit = {**study.contract, "dates": study.dates.strftime("%Y-%m-%d").tolist(), "policies": list(reviewers),
              "development_dates": frozen["development_dates"], "solver": study.solver[0],
-             "review_model_sha256": sha256(model_bytes).hexdigest()}
+             "review_model_sha256": review_sha, **provenance}
+    if lsmc_bytes is not None:
+        audit["lsmc_model_sha256"] = sha256(lsmc_bytes).hexdigest()
+        audit["lsmc_development_dates"] = trained["development_dates"]
     atomic_write(args.output / "replay.json", json.dumps(audit, indent=2, allow_nan=False).encode())
 
 
@@ -270,6 +433,12 @@ def score(args):
     for policy, rows in results.groupby("policy"):
         metrics[policy]["runtime_seconds"] = float(rows["runtime_seconds"].sum())
         metrics[policy]["ida1_filled_mwh"] = float(rows["ida1_filled_mwh"].sum())
+        if "da_revised" in rows:
+            metrics[policy]["da_revised_days"] = int(rows["da_revised"].sum())
+        for market in AUCTIONS:
+            field = f"sampled_{market.lower()}"
+            if field in rows:
+                metrics[policy][field] = int(rows[field].sum())
     report = {**contract, "dates": [dates[0], dates[-1]], "days": len(dates), "perfect_foresight_eur": bounds,
               "results": metrics}
     atomic_write(args.output / "auction_learning_comparison.json", json.dumps(report, indent=2, allow_nan=False).encode())
@@ -284,14 +453,21 @@ def main():
     collection = subparsers.add_parser("collect")
     scenarios = subparsers.add_parser("paths")
     training = subparsers.add_parser("train")
+    continuation = subparsers.add_parser("lsmc-train")
+    day_ahead_training = subparsers.add_parser("da-review-train")
+    ida1_training = subparsers.add_parser("ida1-review-train")
     evaluation = subparsers.add_parser("replay")
     scoring = subparsers.add_parser("score")
     training.add_argument("--development", nargs="+", type=Path, required=True)
     evaluation.add_argument("--model", type=Path, required=True)
+    evaluation.add_argument("--lsmc", type=Path)
+    evaluation.add_argument("--da-review", type=Path)
+    evaluation.add_argument("--ida1-review", type=Path)
+    continuation.add_argument("--stride", type=int, default=1)
     scoring.add_argument("--replays", nargs="+", type=Path, required=True)
     scoring.add_argument("--control", type=Path, required=True)
     scoring.add_argument("--benchmark", type=Path, required=True)
-    for command in (collection, scenarios, evaluation):
+    for command in (collection, scenarios, continuation, day_ahead_training, ida1_training, evaluation):
         for key in ("baseline", "control"):
             command.add_argument(f"--{key}", type=Path, required=True)
         for key in MARKET_INPUT_DEFAULTS:
@@ -299,10 +475,13 @@ def main():
         command.add_argument("--start")
         command.add_argument("--end")
         command.add_argument("--solver", choices=("gurobi", "highs"), default="gurobi")
-    for command in (collection, scenarios, training, evaluation, scoring):
+    for command in (collection, scenarios, training, continuation, day_ahead_training, ida1_training, evaluation, scoring):
         command.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    {"collect": collect, "paths": build_paths, "train": train, "replay": replay, "score": score}[args.command](args)
+    actions = {"collect": collect, "paths": build_paths, "train": train, "lsmc-train": fit_lsmc, "da-review-train": train_day_ahead,
+               "ida1-review-train": train_ida1,
+               "replay": replay, "score": score}
+    actions[args.command](args)
 
 
 if __name__ == "__main__":

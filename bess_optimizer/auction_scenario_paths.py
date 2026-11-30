@@ -7,10 +7,14 @@ import numpy as np
 import pandas as pd
 
 from .auction_stack import AUCTIONS, make_auction_stages, prepare_auction_forecast
-from .forecast import QUANTILES
-from .ida1 import AuctionScenarios, clear_bids
-from .market import MADRID
+from .auction_history import confirmed_issues, gate_times, intraday_fit_history
+from .forecast import QUANTILES, feature_frame, fit_forecast
+from .fundamental_history import saved_archive
+from .ida1 import AuctionScenarios, clear_bids, recovery_inputs
+from .market import MADRID, Market
 from .omie import atomic_write
+
+GATES = (Market.DAY_AHEAD, *AUCTIONS)
 
 
 @dataclass(frozen=True)
@@ -78,7 +82,8 @@ class JointAuctionHistory:
 def gate_market_forecast(stage):
     rows, estimates, (volume, _, _) = stage
     times = rows.index.tz_convert(MADRID)
-    return GateMarketForecast(np.asarray(times.hour * 4 + times.minute // 15), estimates, QUANTILES, volume)
+    levels = QUANTILES if estimates.shape[1] == len(QUANTILES) else np.array([.1, .5, .9])
+    return GateMarketForecast(np.asarray(times.hour * 4 + times.minute // 15), estimates, levels, volume)
 
 
 def project_joint_fills(market, eligible, offered_mw, limits, scenarios, costs, assumptions):
@@ -95,8 +100,10 @@ def project_joint_fills(market, eligible, offered_mw, limits, scenarios, costs, 
 def gate_signals(stage):
     rows, estimates, (volume, _, _) = stage
     anchor = rows["da_price"].to_numpy()
+    mid = estimates.shape[1] // 2
+    low, high = (2, 6) if mid == 4 else (0, 2)
     result = [np.median(anchor), np.quantile(anchor, .9) - np.quantile(anchor, .1),
-              np.quantile(estimates[:, 4] - anchor, .75), np.mean(estimates[:, 6] - estimates[:, 2]),
+              np.quantile(estimates[:, mid] - anchor, .75), np.mean(estimates[:, high] - estimates[:, low]),
               np.log1p(np.median(volume))]
     for market in AUCTIONS[:-1]:
         column = f"{market.lower()}_known_spread"
@@ -114,6 +121,48 @@ def intraday_horizons(inputs, imbalance, settings, current):
             stages[later] = make_auction_stages(forecast, 1)
         horizons[gate] = stages
     return horizons
+
+
+def day_ahead_horizon(inputs, imbalance, settings, sessions, days):
+    """Forecast each later auction using only the features available before day-ahead."""
+    auctions, esios, gas = inputs
+    gate = Market.DAY_AHEAD
+    frame = feature_frame(auctions, esios, gas, as_of=gate, fundamental_archive=saved_archive(settings))
+    frame = frame.rename(columns={"price_eur_mwh": "da_price"}).join(imbalance, on="delivery_utc", validate="many_to_one")
+    frame["gate"] = gate_times(frame["date"], gate)
+    snapshots = frame.set_index("delivery_utc")
+    stages = {gate: {}}
+    for day in days:
+        schedule = sessions[day].set_index("delivery_utc")
+        rows = snapshots.reindex(schedule.index)[["da_price", "gate", "status", "volume_report_issued_at"]].copy()
+        rows = rows.rename(columns={"status": "ida_status", "volume_report_issued_at": "ida_issued_at"})
+        rows["ida_price"] = rows["da_price"]
+        rows["ida_published_at"] = confirmed_issues(rows["ida_issued_at"], rows["gate"])
+        rows["ida_sell_volume"], rows["ida_buy_volume"] = 0., 0.
+        rows["da_price"] = schedule["q50"]
+        estimates = schedule[["q10", "q50", "q90"]].to_numpy()
+        stages[gate][day] = rows, estimates, (np.zeros((len(rows), 2)), np.zeros(2), None)
+    for market in AUCTIONS:
+        offers = auctions.loc[auctions["market"].eq(market), ["delivery_utc", "status", "price_eur_mwh", "cleared_sell_mw",
+                                                             "cleared_buy_mw", "volume_report_issued_at"]].rename(columns={
+            "status": "ida_status", "cleared_sell_mw": "ida_sell_volume",
+            "cleared_buy_mw": "ida_buy_volume", "volume_report_issued_at": "ida_issued_at"})
+        rows = frame.merge(offers, on="delivery_utc", how="left", validate="one_to_one")
+        quarters = range(48 if market == Market.IDA3 else 0, 96)
+        rows = rows.loc[rows["quarter"].isin(quarters)].copy()
+        rows["da_known"] = True  # Training uses absolute intraday outcomes and no current-day DA outcome features.
+        rows["ida_published_at"] = confirmed_issues(rows["ida_issued_at"], gate_times(rows["date"], market))
+        train, calibration, _ = intraday_fit_history(rows, market, gate, settings["train_end"], settings["calibration_end"])
+        model = fit_forecast(train, calibration, use_gas=False, rolling=False, scenario_quarters=quarters)
+        wanted = rows.loc[rows["date"].isin(days)].copy()
+        estimates = model.predict(wanted, calibration, update_offsets=False)
+        stages[market] = {}
+        for day, indices in wanted.groupby("date", sort=True).indices.items():
+            products = wanted.iloc[indices].set_index("delivery_utc").rename(columns={"price_eur_mwh": "ida_price"})
+            volume, premiums = recovery_inputs(rows, day, products["gate"].iat[0], products["quarter"].to_numpy())
+            products["da_price"] = stages[gate][day][0]["da_price"].reindex(products.index)
+            stages[market][day] = products, estimates[indices], (volume, premiums, None)
+    return stages
 
 
 def collect_history(gate, stages):
@@ -140,6 +189,8 @@ def collect_history(gate, stages):
             blocks[market] = observed_block(forecast, price, volume)
             published.append(rows["ida_published_at"].max())
         if len(blocks) != len(markets):
+            continue
+        if any(stamp >= later.auction_gate(day.date()) for stamp, later in zip(published[:-1], markets[1:], strict=True)):
             continue
         for market, block in blocks.items():
             samples[market].append(block)
@@ -169,9 +220,11 @@ def save_history(path, histories):
 def load_history(path):
     with np.load(path, allow_pickle=False) as archive:
         histories = {}
-        for i, gate in enumerate(AUCTIONS):
+        for i, gate in enumerate(GATES):
+            if f"{gate}_available_ns" not in archive:
+                continue
             dates = pd.to_datetime(archive[f"{gate}_available_ns"], utc=True, unit="ns")
-            ranks = {market: archive[f"{gate}_{market}_ranks"] for market in AUCTIONS[i:]}
-            volume = {market: archive[f"{gate}_{market}_volume_ratios"] for market in AUCTIONS[i:]}
+            ranks = {market: archive[f"{gate}_{market}_ranks"] for market in GATES[i:]}
+            volume = {market: archive[f"{gate}_{market}_volume_ratios"] for market in GATES[i:]}
             histories[gate] = JointAuctionHistory(dates, archive[f"{gate}_signals"], ranks, volume)
     return histories

@@ -1483,7 +1483,7 @@ def auction_inventory_comparison() -> None:
 
 def profit_gap() -> None:
     names = {"current": "Current strategy", "fixed_adjustment": "Fixed adjustment", "reviewer": "Learned bid reviewer",
-             "lsmc": "LSMC", "combined": "LSMC and bid reviewer"}
+             "joint_scenarios": "Joint scenarios only", "lsmc": "LSMC", "combined": "LSMC and bid reviewer"}
     auction_policy_comparison("auction_learning_comparison.json", "Auction bidding models", names)
     auction_inventory_comparison()
     energy_tax_comparison()
