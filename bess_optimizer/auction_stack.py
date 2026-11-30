@@ -207,6 +207,22 @@ def auction_order(stage, timeline, schedule, battery, costs, assumptions, solver
                      quote_options=quotes, quote_audit=quote_audit, quote_seconds=quote_seconds, continuation=continuation)
 
 
+def clear_auction_at_gate(rows, positions, offered, limits, market, costs, assumptions, prior_issue):
+    prices = np.full(len(offered), np.nan)
+    prices[positions] = rows["ida_price"].where(rows["ida_status"].eq("cleared"))
+    fills = np.zeros(len(offered))
+    fills[positions] = clear_bids(offered[positions], limits[positions], prices[positions],
+                                 rows["ida_buy_volume"].to_numpy(), rows["ida_sell_volume"].to_numpy(), .25, assumptions)
+    if np.any(offered):
+        issue = rows["ida_published_at"]
+        prior_issue = issue.max() if issue.notna().all() else pd.NaT
+    actual = np.where(fills != 0, prices, 0.)
+    trade = fills * actual
+    fees = np.abs(fills) * assumptions.fee_eur_mwh
+    tax = np.maximum(fills, 0.) * costs.sale_tax(actual, market)
+    return fills, prices, trade, fees, tax, prior_issue
+
+
 def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, solver, risk_weight, prior_issue,
                 max_terminal_error_mwh=None, *, acceptance_quantile=None, order_policy=None, recovery_start=None, reserve=None,
                 activation_observer=None, quote_quantiles=(), quote_seconds=5., economics_policy=None, continuation=None,
@@ -220,8 +236,6 @@ def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, 
     hours = np.full(len(timeline), 0.25)
     offered = np.zeros(len(timeline))
     limits = np.full(len(timeline), np.nan)
-    prices = np.full(len(timeline), np.nan)
-    prices[positions] = rows["ida_price"].where(rows["ida_status"].eq("cleared"))
     gate = rows["gate"].iloc[0]
     reason = "Day-ahead publication unverified at gate"
     corrective = False
@@ -262,21 +276,13 @@ def bid_at_gate(market, stage, timeline, schedule, battery, costs, assumptions, 
                 reason = "Bids submitted" if np.any(offered) else "No bids selected"
         else:
             reason = "Observed charge cannot protect existing commitments"
-    fills = np.zeros(len(timeline))
-    fills[positions] = clear_bids(offered[positions], limits[positions], prices[positions],
-                                 rows["ida_buy_volume"].to_numpy(), rows["ida_sell_volume"].to_numpy(),
-                                 hours[positions], assumptions)
+    fills, prices, trade, fees, tax, prior_issue = clear_auction_at_gate(rows, positions, offered, limits, market, costs,
+                                                                       assumptions, prior_issue)
     if corrective:
         activation_observer.record_correction(position, reserve, hours, battery, recovery_start,
                                               max_terminal_error_mwh, offered, fills)
-    if np.any(offered):
-        issue = rows["ida_published_at"]
-        prior_issue = issue.max() if issue.notna().all() else pd.NaT
     if rows["ida_status"].eq("cancelled").all():
         reason = "Auction cancelled"
-    trade = fills * np.where(fills != 0, prices, 0)
-    fees = np.abs(fills) * assumptions.fee_eur_mwh
-    tax = np.maximum(fills, 0.) * costs.sale_tax(np.where(fills != 0, prices, 0.), market)
     prefix = market.lower()
     ledger = {f"{prefix}_price_eur_mwh": prices, f"{prefix}_limit_eur_mwh": limits,
               f"{prefix}_bid_mw": offered, f"{prefix}_filled_mwh": fills, f"{prefix}_status": reason,

@@ -263,6 +263,14 @@ Add `--include-ida1 --replay-window FIRST LAST --strategies fixed_target` to `ov
 
 To build its linked perfect-foresight benchmark, run the same command with `--include-ida1 --replay-control CONTROL_DIR --benchmark FIRST LAST` in place of the replay window and strategy. Save the benchmark in its own folder. It verifies the saved control's markets, asset settings, dates and market archives. It can choose its own day-ahead position and overnight target, then trades through the same three intraday auction opportunities with that target fixed for the delivery day.
 
+### Train and test the intraday bid reviewer
+
+Use `python -m bess_optimizer.auction_learning_study collect` with `--baseline`, the four-auction `--control` folder, the matching archives, and an `--output` folder. Pass `--start` and `--end` to split development into date ranges. For each gate with a proposed bid, it replays reductions based on direction, forecast acceptance, delivery time, and charge risk. It keeps published earlier trades, then recomputes later bids, fills, and the cost of restoring charge. Each revision keeps the proposed limit price and uses a subset of the fill quantities the optimizer already checked together.
+
+Run `auction_learning_study train --development DEV_DIRS --output MODEL_DIR`, listing the development folders in date order. The reviewer fits a profit model and a downside quantile for each market. A later part of the development window selects the model settings and minimum profit improvement before the final fit. Run `auction_learning_study replay` on later dates with the saved `--model MODEL_DIR/review_model.json`. This compares the current bids, a fixed adjustment learned from earlier average outcomes, and the learned reviewer. The `score` command takes `--replays TEST_DIRS --control CONTROL_DIR --benchmark BENCHMARK_DIR --output REPORT_DIR` and verifies their shared assumptions and dates before scoring against linked foresight.
+
+The `paths` command takes the same inputs as `collect` and saves a development archive of aligned intraday price ranks and volume shocks. A path uses the same historical day across all its auctions and delivery quarters. The sampler excludes histories published at or after the decision gate and uses the current forecast to set the price and volume levels.
+
 ### Replay coordination
 
 Create the November paired comparison with `python -m bess_optimizer.stack_study --test-start 2026-11-01 --output runs/day_ahead_stack_november --solver highs`, then run:
