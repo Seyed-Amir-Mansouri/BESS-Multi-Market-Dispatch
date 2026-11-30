@@ -78,6 +78,10 @@ def benchmark_bounds(path, settings, audit, base, control, policies):
     if (declared_days != base.index.tolist() or any(item["market_inputs_sha256"] != audit["market_inputs_sha256"]
             or item["bounds_mwh"] != audit["overnight_bounds_mwh"] for item in settings)):
         raise ValueError("Hindsight must use the same archive, charge bounds and dates")
+    closing = blocks[["closing_soc_mwh", "closing_mark_eur_mwh"]].to_numpy()[:-1]
+    opening = blocks[["opening_soc_mwh", "opening_mark_eur_mwh"]].to_numpy()[1:]
+    if not np.isfinite([closing, opening]).all() or not np.allclose(closing, opening, atol=1e-6, rtol=0):
+        raise ValueError("Hindsight blocks must carry the same charge and cancel inventory prices at every cut")
     days = []
     for block in blocks.itertuples(index=False):
         days.extend(pd.date_range(block.first, block.last).strftime("%Y-%m-%d"))
