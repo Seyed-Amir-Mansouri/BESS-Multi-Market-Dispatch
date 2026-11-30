@@ -1,0 +1,17 @@
+{
+  "policies": [
+    "nearest_neighbors"
+  ],
+  "development_dates": [
+    "2026-03-01",
+    "2026-04-27"
+  ],
+  "code_sha256": "0107c49d33749b8c2ce1d000288859388cf6d818a8291d30cabe340864cbbad5",
+  "development_report_sha256": "7e3389cc3cbfeaafd329868c716e1c71daf4a4f0fb7a39695cf993543b80e8d2",
+  "gain_vs_fixed_eur": 1157.4241851463157,
+  "monthly_gain_vs_fixed_eur": {
+    "2026-03": 1030.4753465185677,
+    "2026-04": 126.94883862773952
+  },
+  "worst_days_change_vs_fixed_eur": 24.118073659427864
+}
