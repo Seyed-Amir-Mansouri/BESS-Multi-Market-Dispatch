@@ -3,13 +3,27 @@ import unittest
 import numpy as np
 import pandas as pd
 
-from bess_optimizer.auction_gate_diagnosis import realized_inputs
-from bess_optimizer.dispatch import Battery
+from bess_optimizer.auction_gate_diagnosis import realized_inputs, reveal_execution
+from bess_optimizer.dispatch import Battery, TradingCosts
 from bess_optimizer.five_market_benchmark import auction_opportunities
-from bess_optimizer.ida1 import AuctionAssumptions
+from bess_optimizer.ida1 import AuctionAssumptions, estimate_bid_economics
 
 
 class AuctionGateDiagnosisTest(unittest.TestCase):
+    def test_execution_probe_retains_price_uncertainty_inside_executable_quote_limits(self):
+        assumptions = AuctionAssumptions()
+        forecasts = np.array([[10., 10.], [80., 80.], [200., 200.]])
+        volume = np.full((2, 2), 1000.)
+        original = estimate_bid_economics(np.full(2, 80.), np.full((2, 9), 80.), forecasts, volume,
+                                          np.zeros(2), Battery(), TradingCosts(), assumptions)
+        executed = reveal_execution(original, np.array([82., 85.]), np.arange(2), np.ones(2, dtype=bool),
+                                    np.array([[1.6, 1.6], [.6, .7]]), assumptions)
+        np.testing.assert_allclose(executed.buy_fill, [1., .5])
+        np.testing.assert_allclose(executed.sell_fill, [1., 1.])
+        np.testing.assert_allclose(executed.price_paths, [[75., 85.], [80., 85.], [85., 85.]])
+        np.testing.assert_allclose(executed.buy_cap, [1.6, 1.6])
+        np.testing.assert_allclose(executed.sell_cap, [.6, .7])
+
     def test_counterfactual_preserves_marginal_fills_and_excludes_cancelled_products(self):
         timeline = pd.date_range("2026-04-01T12:00Z", periods=2, freq="15min")
         rows = pd.DataFrame({"ida_status": ["cleared", "cancelled"], "ida_price": [85., 123.],

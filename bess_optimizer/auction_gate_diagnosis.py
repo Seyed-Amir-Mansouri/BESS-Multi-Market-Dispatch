@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import pandas as pd
 
+from .auction_stack import AUCTIONS
 from .day_ahead_horizon import forward_forecast
 from .dispatch import make_solver, solve_dispatch
 from .five_market_benchmark import auction_opportunities
@@ -18,9 +19,12 @@ from .intraday_rule_study import MARKETS, directional_rates
 from .market import Market
 from .market_inputs import MARKET_INPUT_DEFAULTS
 from .omie import atomic_write
-from .overnight_target_study import FIXED, TOLERANCE_MWH, asset_settings, auction_paths, baseline_rows, stages_for_days
+from .overnight_target_study import (
+    FIXED, TOLERANCE_MWH, asset_settings, auction_paths, baseline_rows, replay_contract, stages_for_days, verify_reference,
+)
 from .reserve_commitment import charge_change
 from .rolling_continuous import recovery_history, replay_day
+from .settlement import export_levy
 
 PROBES = ("price", "liquidity", "both")
 
@@ -48,6 +52,26 @@ def realized_inputs(stage, opportunities, timeline, auction):
     return np.nan_to_num(prices, nan=0.)[None, :], liquidity, executable, price_known
 
 
+def reveal_execution(economics, prices, eligible, known, executable, auction):
+    """Reveal whether the fixed quotes clear and cap the volume, holding price uncertainty within those limits."""
+    realized = np.zeros_like(economics.buy_limit)
+    realized[eligible] = prices
+    buy = price_fill_fraction(economics.buy_limit - realized, auction.marginal_fill) * known
+    sell = price_fill_fraction(realized - economics.sell_limit, auction.marginal_fill) * known
+    buy_paths = np.broadcast_to(buy, economics.buy_paths.shape)
+    sell_paths = np.broadcast_to(sell, economics.sell_paths.shape)
+    lower = np.where(sell > 0., economics.sell_limit, -np.inf)
+    upper = np.where(buy > 0., economics.buy_limit, np.inf)
+    exact = ((buy > 0.) & (buy < 1.)) | ((sell > 0.) & (sell < 1.))
+    constrained_prices = np.clip(economics.price_paths, np.where(exact, realized, lower), np.where(exact, realized, upper))
+    net_sale = constrained_prices - export_levy(constrained_prices, economics.sell_tax_fraction) - auction.fee_eur_mwh
+    return replace(economics, buy_cap=np.minimum(economics.buy_cap, executable[0]),
+                   sell_cap=np.minimum(economics.sell_cap, executable[1]),
+                   buy_fill=buy, sell_fill=sell, buy_paths=buy_paths, sell_paths=sell_paths, price_paths=constrained_prices,
+                   buy_value=(-buy_paths * (constrained_prices + auction.fee_eur_mwh)).mean(axis=0),
+                   sell_value=(sell_paths * net_sale).mean(axis=0))
+
+
 def gate_features(market, day, stage, timeline, opening, baseline, battery, rates, auction):
     rows, quantiles, (volume, premiums, _) = stage
     indices = timeline.get_indexer(rows.index)
@@ -57,7 +81,7 @@ def gate_features(market, day, stage, timeline, opening, baseline, battery, rate
     return pd.DataFrame({
         "date": day.date().isoformat(), "market": market, "delivery_utc": rows.index, "gate_utc": rows["gate"].to_numpy(),
         "day_ahead_eur_mwh": rows["da_price"].to_numpy(),
-        "ida1_known_spread": rows["ida1_known_spread"].to_numpy(),
+        "ida1_known_spread": rows["ida1_known_spread"].to_numpy() if "ida1_known_spread" in rows else np.nan,
         "ida2_known_spread": rows["ida2_known_spread"].to_numpy() if "ida2_known_spread" in rows else np.nan,
         "q10_eur_mwh": quantiles[:, 2], "q50_eur_mwh": quantiles[:, 4], "q90_eur_mwh": quantiles[:, 6],
         "bid_buy_limit_eur_mwh": buy, "bid_sell_limit_eur_mwh": sell,
@@ -102,12 +126,23 @@ def control_day_plan(day, sessions, forward, last, stored, battery, costs, bound
     return scheduled, asset
 
 
+def known_day_ahead_plan(schedule, battery, costs, solver):
+    """Reveal only today's day-ahead price while keeping the original linked charge target."""
+    hours = schedule["duration_minutes"].to_numpy() / 60.
+    plan = solve_dispatch(schedule["price_eur_mwh"].to_numpy(), hours, battery, costs, solver)
+    return schedule.assign(imported_mwh=plan.imported_mwh, exported_mwh=plan.exported_mwh)
+
+
 def run(args):
     control, dates = load_control(args.control)
     options = SimpleNamespace(**vars(args), reference=None,
                               replay_window=(dates[0].date().isoformat(), dates[-1].date().isoformat()))
     metadata, _, inputs, hashes, imbalance, rows = baseline_rows(options)
     battery, costs, auction, bounds = asset_settings(metadata, None)
+    markets = AUCTIONS if args.four_auctions else MARKETS
+    probes = (*PROBES, "execution") if args.four_auctions else PROBES
+    if args.four_auctions:
+        verify_reference(args.control.parent, control, replay_contract(metadata, hashes, bounds, markets))
     da_costs = replace(costs, import_eur_mwh=costs.import_eur_mwh + auction.final_import_fee_eur_mwh)
     solver = make_solver(args.solver)
     wanted = dates[(dates >= pd.Timestamp(args.start or dates[0])) & (dates <= pd.Timestamp(args.end or dates[-1]))]
@@ -127,9 +162,9 @@ def run(args):
         scheduled, asset = control_day_plan(day, sessions, forward, dates[-1], stored, battery, da_costs, bounds, solver)
         timeline = pd.DatetimeIndex(scheduled["delivery_utc"])
         opportunities = {market: {item.period: item for item in auction_opportunities(
-            stages[market][day], timeline, battery, auction)} for market in MARKETS}
+            stages[market][day], timeline, battery, auction)} for market in markets}
 
-        def replay(probe_market=None, probe=None, market_data=None):
+        def replay(probe_market=None, probe=None, market_data=None, *, day_plan=scheduled):
             observed = {}
 
             def paths(market, times, position, anchor, estimates, depth, scenarios):
@@ -144,22 +179,31 @@ def run(args):
                 if probe == "price":
                     return replace(economics, buy_cap=np.where(market_data[3], economics.buy_cap, 0.),
                                    sell_cap=np.where(market_data[3], economics.sell_cap, 0.)), risk
+                if probe == "execution":
+                    eligible = timeline.get_indexer(stages[market][day][0].index)
+                    return reveal_execution(economics, market_data[0][0], eligible, market_data[3], market_data[2], auction), risk
                 buy, sell = market_data[1 if probe == "liquidity" else 2]
                 return replace(economics, buy_cap=np.minimum(economics.buy_cap, buy),
                                sell_cap=np.minimum(economics.sell_cap, sell)), risk
 
-            result, _ = replay_day(scheduled, day, stages, {}, np.zeros(2), asset, costs, auction, auction, solver,
-                                   metadata["risk_weight"], TOLERANCE_MWH, None, 0., eligible_auctions=MARKETS,
+            result, _ = replay_day(day_plan, day, stages, {}, np.zeros(2), asset, costs, auction, auction, solver,
+                                   metadata["risk_weight"], TOLERANCE_MWH, None, 0., eligible_auctions=markets,
                                    auction_scenario_policy=paths, auction_economics_policy=cap if probe is not None else None)
-            verify_dispatch(result, day, opportunities, asset)
+            verify_dispatch(result, day, opportunities, asset, eligible_auctions=markets)
             return result, observed
 
         baseline, known = replay()
         original_profit = float(baseline["net_eur"].sum())
         if abs(original_profit - stored["net_eur"]) >= .02:
             raise ValueError(f"{day:%Y-%m-%d}: cannot reproduce the current strategy's settled cash")
+        if args.four_auctions:
+            actual_plan = known_day_ahead_plan(scheduled, asset, da_costs, solver)
+            traded, _ = replay(day_plan=actual_plan)
+            net = float(traded["net_eur"].sum())
+            data.append({"date": day.date().isoformat(), "market": Market.DAY_AHEAD, "probe": "price",
+                         "current_eur": original_profit, "probe_eur": net, "gain_eur": net - original_profit})
         rates = directional_rates(recovery, day, timeline, scheduled["price_eur_mwh"].to_numpy(), asset, costs) or (np.nan, np.nan)
-        for market in MARKETS:
+        for index, market in enumerate(markets):
             tag = market.lower()
             stage = stages[market][day]
             before = baseline[f"{tag}_filled_mwh"].to_numpy()
@@ -169,12 +213,13 @@ def run(args):
                        "clearing_price_eur_mwh": baseline[f"{tag}_price_eur_mwh"].to_numpy(), "current_fill_mwh": before}
             if market in known:
                 features.append(gate_features(market, day, stage, timeline, known[market], baseline, asset, rates, auction))
-            for probe in PROBES:
+            for probe in probes:
                 traded, observed = replay(market, probe, market_data)
                 if market in known:
                     np.testing.assert_allclose(known[market], observed[market], atol=1e-8, rtol=0)
-                if market == Market.IDA3:
-                    np.testing.assert_allclose(baseline["ida2_filled_mwh"], traded["ida2_filled_mwh"], atol=1e-8, rtol=0)
+                for earlier in markets[:index]:
+                    column = f"{earlier.lower()}_filled_mwh"
+                    np.testing.assert_allclose(baseline[column], traded[column], atol=1e-8, rtol=0)
                 after = traded[f"{tag}_filled_mwh"].to_numpy()
                 results[f"{probe}_fill_mwh"] = after
                 new_fill = (np.abs(before) <= 1e-8) & (np.abs(after) > 1e-8)
@@ -188,7 +233,9 @@ def run(args):
 
     daily = pd.DataFrame(data)
     report = {"dates": wanted.strftime("%Y-%m-%d").tolist(), "market_inputs_sha256": hashes, "solver": solver[0],
-              "markets": list(MARKETS), "probes": list(PROBES)}
+              "markets": [Market.DAY_AHEAD, *markets] if args.four_auctions else list(markets), "probes": list(probes)}
+    if args.four_auctions:
+        report["day_ahead_probe"] = "today's realized price with fixed opening and closing charge"
     gate_data = (pd.concat(features, ignore_index=True) if features
                  else pd.DataFrame(columns=["date", "market", "delivery_utc", "gate_utc"]))
     atomic_write(args.output / "daily.csv", daily.to_csv(index=False).encode())
@@ -205,6 +252,7 @@ def main():
         parser.add_argument(f"--{key}", type=Path)
     parser.add_argument("--start")
     parser.add_argument("--end")
+    parser.add_argument("--four-auctions", action="store_true", help="Test day-ahead and all three intraday auctions on the matched control")
     parser.add_argument("--solver", choices=("gurobi", "highs"), default="gurobi")
     run(parser.parse_args())
 
