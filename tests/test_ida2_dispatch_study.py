@@ -7,6 +7,7 @@ from bess_optimizer.market import Market
 from experiments.ida2_dispatch_study import ida2_paths
 from experiments.ida2_execution_calibration import QUARTERS, price_and_depth
 from experiments.ida2_later_value import later_edge
+from experiments.ida2_market_prints import price_change
 
 
 class Ida2DispatchStudyTests(unittest.TestCase):
@@ -54,3 +55,15 @@ class Ida2DispatchStudyTests(unittest.TestCase):
         self.assertGreater(normal_edges[0], 0.)
         self.assertLess(normal_edges[1], 0.)
         np.testing.assert_allclose(limited_edges, [0., normal_edges[1]])
+
+    def test_print_adjustment_requires_a_matching_price_or_supported_neighbors(self):
+        baseline = np.full(9, 20.)
+        prints = np.full(9, 40.)
+        depth = np.full(9, 1.)
+        estimate = price_change(baseline, prints, depth, np.array([4]), smooth=True)
+        self.assertGreater(estimate[4], 0.)
+        np.testing.assert_array_equal(np.flatnonzero(estimate), [4])
+
+        supported = price_change(baseline, prints, depth, np.array([3, 5]), smooth=True)
+        self.assertGreater(supported[4], 0.)
+        np.testing.assert_array_equal(supported[[0, -1]], [0., 0.])
