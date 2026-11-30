@@ -1,0 +1,24 @@
+{
+  "policy": "aligned_timing",
+  "development_dates": [
+    "2026-03-01",
+    "2026-04-27"
+  ],
+  "warmup_dates": [
+    "2026-01-01",
+    "2026-02-28"
+  ],
+  "code_sha256": "5bfcfd2aefbac427a05bb2a6c38f7d756291cc11ea0ec7f58b9dc002658e84ff",
+  "development_pilot_report_sha256": "e24082be3bb6842d6eb4fd484316fe00a56c0f22d80401392b2f1885fe681b4b",
+  "evaluation_warmup_sha256": [
+    "6e731cacf4f429fdee1351e2084f6c216ae537d970fb81c4d70be9968b21d9a6"
+  ],
+  "development_results": {
+    "gain_vs_fixed_eur": 1426.1567920825037,
+    "monthly_gain_vs_fixed_eur": {
+      "2026-03": 845.6235348569546,
+      "2026-04": 580.5332572255573
+    },
+    "worst_days_change_vs_fixed_eur": 42.32061001634702
+  }
+}
