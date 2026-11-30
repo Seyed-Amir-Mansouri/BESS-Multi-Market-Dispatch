@@ -280,6 +280,24 @@ The workflow checks all four auction calendars and both imbalance settlement pri
 
 Use `--dry-run` without `--extension` and with a separate output folder to check the commands on November 24–29. That report is marked as a dry run and cannot pass the prospective validation.
 
+### Test timing and overnight charge against the adaptive forecast
+
+Run the development study from the repository root with the archived four-auction inputs. The primary control is the frozen adaptive day-ahead forecast. The original strategy is the second reference. Both portfolios are replayed and checked against their saved cash results on every day.
+
+```powershell
+$study = 'runs/_verification/auction_policy_learning'
+$archive = 'runs/_verification/auction_evening_rules/november_inputs'
+.\.venv\Scripts\python.exe -m experiments.auction_timing_carry --baseline runs/_verification/auction_evening_rules/november_day_ahead `
+  --control "$study/development/control" --auctions "$archive/omie_combined.csv" `
+  --esios "$archive/esios_combined.csv" --gas "$archive/mibgas_combined.csv" `
+  --adaptive-reference "$study/da_adaptive_errors/development_march/daily.csv" "$study/da_adaptive_errors/development_april/daily.csv" `
+  --start 2026-03-01 --end 2026-04-27 --output "$study/timing_carry/development"
+```
+
+The timing tests include smoothing the adaptive correction and requiring forecast agreement before changing the portfolio. Add `--policies timing_analog timing_trade_penalty` to test a blend with price curves from similar recent days and a planning premium for trades with uncertain profit. Actual wear and fees are identical in all settlements. The carry tests compare moving toward 20 MWh and allowing a limited adjustment when two second-day price curves favor the same direction. Add `--policies carry_weather` to bring in the early second-day forecast from cached weather runs that were eligible at the first day-ahead gate. The replay lists dates and release times for the weather and analog inputs it used.
+
+The linked strategies carry their own charge into each following day and finish at the control's closing charge. Each test uses the same 10–30 MWh overnight range. From May onward the command requires `--selection` with the experimental code fingerprint and the policies chosen on development dates, plus the matching `--benchmark` directory. The lower hindsight bound comes from the original feasible linked schedule. The shared upper bound frees charge at linked block cuts and accounts for the tested strategy's actual charge at those cuts. May–October is a previously inspected historical period. The script ends at November 29 to protect the December–February validation data.
+
 ### Test late-evening rules for each auction
 
 Run `python -m bess_optimizer.auction_evening_rule_study` with the same baseline, archives and two-day `--control`. The default compares corrections to late prices in IDA2 and corrections or narrower scenarios in IDA3. At each gate the rolling correction uses cleared prices published before the decision from the previous 21 delivery dates. It needs at least seven days and clips the shift to €10/MWh. An hourly rule blends the overall evening error with the error for each local hour. The correction and scenario weights apply only from 20:00 Madrid time. The bids still use the original limits, volumes and charge protection.
