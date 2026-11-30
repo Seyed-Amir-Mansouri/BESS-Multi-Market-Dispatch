@@ -1442,9 +1442,17 @@ def auction_policy_comparison(filename, title, names) -> None:
     if not reports:
         return
     with st.expander(title, expanded=True):
-        periods = sorted(reports, key=lambda path: (reports[path]["days"], reports[path]["dates"]), reverse=True)
-        selected = st.selectbox("Bidding rule test dates", periods,
-                                format_func=lambda path: " to ".join(reports[path]["dates"]), key=f"{filename}-period")
+        def period_label(path):
+            report = reports[path]
+            dates = " to ".join(report["dates"])
+            if filename == "auction_learning_comparison.json":
+                study = "Four-auction review and LSMC" if "lsmc" in report["results"] else "Earlier IDA2 and IDA3 review"
+                return f"{dates} · {study}"
+            return dates
+
+        periods = sorted(reports, key=lambda path: (reports[path]["days"], reports[path]["dates"],
+                                                    "lsmc" in reports[path]["results"]), reverse=True)
+        selected = st.selectbox("Replay dates", periods, format_func=period_label, key=f"{filename}-period")
         report = reports[selected]
         markets = ", ".join("Day-ahead" if name == "DA" else name for name in report["markets"])
         lower, upper = map(money, report["perfect_foresight_eur"])
@@ -1453,7 +1461,7 @@ def auction_policy_comparison(filename, title, names) -> None:
         rows = []
         for name, result in report["results"].items():
             gap_low, gap_high = result["gap_percent"]
-            rows.append({"Rule": names.get(name, name), "Net profit": result["net_profit_eur"],
+            rows.append({"Strategy": names.get(name, name), "Net profit": result["net_profit_eur"],
                          "Change vs current": result["gain_eur"], "Gap to perfect foresight": f"{gap_low:.2f}%–{gap_high:.2f}%",
                          "Worst 10% of days": result["worst_10pct_inventory_adjusted_eur"],
                          "Months with higher profit": result["positive_months"]})
@@ -1466,7 +1474,7 @@ def auction_policy_comparison(filename, title, names) -> None:
                                                                help="Average daily profit, including the value of carried charge."),
         })
         policies = [name for name in report["results"] if name != "current"]
-        rule = st.selectbox("Rule for monthly comparison", policies, index=len(policies) - 1,
+        rule = st.selectbox("Strategy for monthly comparison", policies, index=len(policies) - 1,
                             format_func=lambda name: names.get(name, name), key=f"{filename}-monthly-rule")
         monthly = pd.Series(report["results"][rule]["monthly_gain_eur"], name="change_eur").rename_axis("month").reset_index()
         monthly["outcome"] = monthly["change_eur"].ge(0).map({True: "Gain", False: "Loss"})
