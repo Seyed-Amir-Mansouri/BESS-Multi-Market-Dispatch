@@ -1,0 +1,22 @@
+{
+  "development_dates": [
+    "2026-03-01",
+    "2026-04-27"
+  ],
+  "code_sha256": "4158b825e9867049a930ad323b1f5960c7b69d09c87dd86da8a8e1adbc4fe70b",
+  "policies": [
+    "round_and_prints"
+  ],
+  "print_archives_sha256": [
+    "96c4455f9f6f9b0270f1a09a380a2b0ff859b17728c18af01ec2431f60f918c2",
+    "7fb900d3c94dcd74065b8f899dddec07b8600433ac037de0fc4a13a8e6b5aff2",
+    "560355c6616f366ca9219b3bcf682b0cc143087c97e44fd8a431264ce2c3a59e",
+    "2e700acea18ebf94399ba70b00d374677eea49f3d3b5f6a00086d3793dc19ece",
+    "7aea370f1d4d6c44ebd47d04c30dd891c2a2b2397f1eaf63a4330c66a7e1e126",
+    "21f001b2cdd41444fb08e6da36770fe9c0c01140ac99b6b52cf217a943bc2f0a",
+    "df977773a8fe730c835048e8f48f976dd1cc58e3f77fc646ad10cdacbb26c3e7"
+  ],
+  "window_hours": 4.0,
+  "cutoff_buffer_minutes": 5.0,
+  "development_rounds_sha256": "95e88f4a57c2844061de40c588a597725b03ca7a3c82a7eddb79fc978f2dc841"
+}
