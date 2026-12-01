@@ -14,14 +14,15 @@ from bess_optimizer.auction_lsmc import recovery_index
 from bess_optimizer.auction_scenario_paths import collect_history, gate_market_forecast, gate_signals
 from bess_optimizer.auction_stack import make_auction_stages, prepare_auction_forecast
 from bess_optimizer.auction_validation import write_json
-from bess_optimizer.ida1 import AuctionScenarios
+from bess_optimizer.ida1 import AuctionScenarios, auction_quote_limits
 from bess_optimizer.market_inputs import MARKET_INPUT_DEFAULTS
 from bess_optimizer.omie import atomic_write
 from bess_optimizer.overnight_target_study import auction_paths
 from experiments.auction_timing_carry import DESIGN_END, HISTORICAL_END, PRIMARY_DATES, linked_benchmark
 from experiments.auction_timing_confidence import read_control, score, target_checks
-from experiments.ida2_buyback_guard import LATER, MIN_GAIN_EUR, PATHS, ROOT, earlier_buyback_shift, move_or_trim_order
+from experiments.ida2_buyback_guard import LATER, MAX_EXTRA_RECOVERY_MWH, MIN_GAIN_EUR, PATHS, ROOT, earlier_buyback_shift, move_or_trim_order
 from experiments.ida2_curve_replay import START, replay_cases
+from experiments.ida2_fill_balance import order_menu
 from experiments.ida2_market_prints import earlier_prints
 from experiments.ida2_move_execution import HISTORY_START, keep_if_withdrawn, prepare_paths
 from experiments.ida2_recovery_risk import (
@@ -32,6 +33,7 @@ from experiments.ida2_recovery_signal import PUBLICATION_BUFFER_DAYS, published_
 
 
 POLICIES = ("guard_with_crossed_recovery_paths", "guard_with_same_day_recovery_paths")
+RANK_POLICIES = ("rank_with_crossed_recovery_paths", "rank_with_same_day_recovery_paths")
 MIN_HISTORY_DAYS = 10
 UNCONDITIONAL_WEIGHT = .15
 
@@ -131,6 +133,45 @@ def review_trim(study, delivery, position, battery, stage, later, original_paths
     return current, audit
 
 
+def rank_orders(study, delivery, position, battery, stage, later, original_paths, joint, policy, offered, limits):
+    original = offered, limits
+    if joint is None:
+        candidate, audit = move_or_trim_order(study, delivery, position, battery, stage, later, *original_paths[:2], *original)
+        return keep_if_withdrawn(original, candidate, audit)
+    matched, spreads = joint
+    recovery = recovery_index(delivery)
+    up, down = matched_spread_prices(stage, recovery, spreads)
+    _, estimate, (depth, _, _) = stage
+    cap_mw = np.floor(depth * study.auction.opposing_volume_share * 10. + 1e-7) / 10.
+    quotes = np.column_stack(auction_quote_limits(estimate, study.auction))
+    pool = original_paths[1]
+    inputs = study, position, battery, recovery, stage, later, matched, pool
+    cache = {}
+    base = settlement_exposure(*inputs, *original, cache)
+    base_recovery = float(np.abs(base[1]).sum(axis=1).mean())
+    choice, best = original, MIN_GAIN_EUR
+    audit = {"choice": "current", "alternatives": 0, "forecast_gain_eur": 0.,
+             "reference_recovery_mwh": base_recovery, "selected_recovery_mwh": base_recovery}
+    for action, volume, price in order_menu(offered, limits, delivery, position, cap_mw, quotes, battery, True):
+        if action == "current":
+            continue
+        audit["alternatives"] += 1
+        outcome = settlement_exposure(*inputs, volume, price, cache)
+        adjustment = float(np.abs(outcome[1]).sum(axis=1).mean())
+        if adjustment > base_recovery + MAX_EXTRA_RECOVERY_MWH:
+            continue
+        crossed, paired = price_scores(base, outcome, up, down, study.settings["risk_weight"])
+        gain = crossed if policy == RANK_POLICIES[0] else paired
+        if gain > best:
+            best, choice = gain, (volume, price)
+            audit.update(choice=action, forecast_gain_eur=gain, selected_recovery_mwh=adjustment,
+                         crossed_gain_eur=crossed, same_day_gain_eur=paired)
+    changed = np.flatnonzero(choice[0] != offered)
+    if len(changed):
+        audit["changed_orders"] = ", ".join(f"{delivery[i].isoformat()} {offered[i]:+.1f} -> {choice[0][i]:+.1f} MW" for i in changed)
+    return keep_if_withdrawn(original, choice, audit)
+
+
 def run(args):
     development = (args.start, args.end) == (START, DESIGN_END)
     settings = {"development_dates": [START, DESIGN_END], "policies": list(args.policies), "paths": PATHS,
@@ -178,7 +219,8 @@ def run(args):
         battery = replace(study.battery, initial_soc_mwh=targets["opening_soc_mwh"], terminal_soc_mwh=targets["closing_soc_mwh"])
 
         def review(_market, delivery, position, offered, limits):
-            revised, audit = review_trim(study, delivery, position, battery, stage, future, paths, joint, policy, offered, limits)
+            choose = rank_orders if policy in RANK_POLICIES else review_trim
+            revised, audit = choose(study, delivery, position, battery, stage, future, paths, joint, policy, offered, limits)
             decisions.append({"date": day.strftime("%Y-%m-%d"), "policy": policy, **source, **audit})
             return revised
 
@@ -207,7 +249,7 @@ def main():
     parser.add_argument("--start", default=START)
     parser.add_argument("--end", default=DESIGN_END)
     parser.add_argument("--print-archives", type=Path, nargs="+", required=True)
-    parser.add_argument("--policies", choices=POLICIES, nargs="+", default=list(POLICIES))
+    parser.add_argument("--policies", choices=(*POLICIES, *RANK_POLICIES), nargs="+", default=list(POLICIES))
     parser.add_argument("--solver", choices=("gurobi", "highs"), default="gurobi")
     run(parser.parse_args())
 

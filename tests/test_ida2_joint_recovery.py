@@ -1,10 +1,13 @@
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pandas as pd
 
 from bess_optimizer.auction_scenario_paths import JointAuctionHistory
-from experiments.ida2_joint_recovery import LATER, ROOT, eligible_rows, matched_auction_paths, price_scores, sample_rows
+from bess_optimizer.ida1 import AuctionAssumptions
+from experiments.ida2_joint_recovery import LATER, RANK_POLICIES, ROOT, eligible_rows, matched_auction_paths, price_scores, rank_orders, sample_rows
 
 
 class Ida2JointRecoveryTests(unittest.TestCase):
@@ -50,3 +53,27 @@ class Ida2JointRecoveryTests(unittest.TestCase):
         self.assertAlmostEqual(different_pair, -55.)
         with self.assertRaisesRegex(ValueError, "matching recovery-price path"):
             price_scores(base, proposed, up[:1], down[:1], .1)
+
+    def test_matched_prices_can_select_a_different_bid_with_equal_or_less_recovery(self):
+        study = SimpleNamespace(auction=AuctionAssumptions(), settings={"risk_weight": .1})
+        delivery = pd.date_range("2026-03-25T18:00Z", periods=2, freq="15min")
+        stage = pd.DataFrame(index=delivery), np.full((2, 9), 50.), (np.ones((2, 2)), None, None)
+        offered = np.array([4., 0.])
+        limits = np.array([45., np.nan])
+        trim = np.array([2., 0.]), limits
+        move = np.array([0., 4.]), limits[::-1]
+        menu = [("current", offered, limits), ("trim", *trim), ("move", *move)]
+        up, down = np.zeros((2, 1)), np.array([[-100.], [20.]])
+        base = np.zeros(2), np.array([[0.], [-1.]])
+        outcomes = [base, (np.zeros(2), np.zeros((2, 1))), (np.full(2, 6.), base[1])]
+        model = "experiments.ida2_joint_recovery"
+        actions = []
+        for policy in RANK_POLICIES:
+            with patch(f"{model}.recovery_index", return_value=1), \
+                 patch(f"{model}.matched_spread_prices", return_value=(up, down)), \
+                 patch(f"{model}.order_menu", return_value=menu), \
+                 patch(f"{model}.settlement_exposure", side_effect=outcomes):
+                _, audit = rank_orders(study, delivery, None, None, stage, None, (None, None), (None, None), policy, offered, limits)
+                actions.append(audit["choice"])
+                self.assertLessEqual(audit["selected_recovery_mwh"], audit["reference_recovery_mwh"])
+        self.assertEqual(actions, ["move", "trim"])
