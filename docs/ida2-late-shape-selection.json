@@ -1,0 +1,9 @@
+{
+  "development_dates": ["2026-03-01", "2026-04-27"],
+  "policies": ["ida1_shape"],
+  "code_sha256": "03ab07b2a2919a9f875397de3f3827e0520d875041d9c9ecc640cbaabfb174de",
+  "late_local_blocks": [[80, 81, 82, 83, 84, 85, 86, 87], [88, 89, 90, 91, 92, 93, 94, 95]],
+  "level_shrink": 0.25,
+  "shape_shrink": 0.65,
+  "fit": null
+}
