@@ -212,15 +212,9 @@ def inventory_impact(daily, fixed):
     return risk
 
 
-def run(args):
-    args.start, args.end = START, DESIGN_END
-    study = load_study(args)
-    fixed_rows = read_control(study, args.control_replay)
-    fixed = fixed_rows.loc[fixed_rows["policy"].eq(CONTROL)].set_index("date")["net_eur"]
-    fixed_hash = fingerprint(args.control_replay / "daily.csv")
-    source = FORECAST if args.discount_response else KNOWN_CLEARING
+def load_replacements(study, nearby, all_day, fixed_hash, source):
     tables, hashes = [], {}
-    for window, path in zip(WINDOWS, (args.nearby, args.all_day), strict=True):
+    for window, path in zip(WINDOWS, (nearby, all_day), strict=True):
         report = read_json(path / "summary.json")
         if (report["fixed_replay_sha256"] != fixed_hash or report["dates"] != [START, DESIGN_END]
                 or any(report[key] != value for key, value in study.contract.items())
@@ -232,7 +226,17 @@ def run(args):
             raise ValueError("The archived replacement shortlist is incomplete")
         tables.append(table)
         hashes[window] = fingerprint(file)
-    archived = pd.concat(tables, ignore_index=True)
+    return pd.concat(tables, ignore_index=True), hashes
+
+
+def run(args):
+    args.start, args.end = START, DESIGN_END
+    study = load_study(args)
+    fixed_rows = read_control(study, args.control_replay)
+    fixed = fixed_rows.loc[fixed_rows["policy"].eq(CONTROL)].set_index("date")["net_eur"]
+    fixed_hash = fingerprint(args.control_replay / "daily.csv")
+    source = FORECAST if args.discount_response else KNOWN_CLEARING
+    archived, hashes = load_replacements(study, args.nearby, args.all_day, fixed_hash, source)
     history, forwards, history_audit = recourse_inputs(study)
     forecasts, audits = forecast_months(study, adaptive_errors=True)
     analogs = price_analogs(study)
