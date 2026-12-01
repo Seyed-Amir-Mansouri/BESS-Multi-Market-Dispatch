@@ -3,7 +3,7 @@ import unittest
 import numpy as np
 import pandas as pd
 
-from experiments.ida2_learned_trim_review import ALTERNATIVES, BOTH, CURRENT, LEARNED, RULE, fit_review, select_orders
+from experiments.ida2_learned_trim_review import ALTERNATIVES, BOTH, CURRENT, LEARNED, RULE, fit_review, select_orders, training_mask
 
 
 class IDA2LearnedTrimReviewTests(unittest.TestCase):
@@ -25,6 +25,11 @@ class IDA2LearnedTrimReviewTests(unittest.TestCase):
         self.assertEqual(select_orders(rows), {CURRENT: 0, RULE: 1, LEARNED: 2, BOTH: 0})
         rows.loc[2, "learned_score_eur"] = 3.
         self.assertEqual(select_orders(rows)[BOTH], 1)
+
+    def test_march_training_uses_only_winter_alternatives_past_the_release_buffer(self):
+        rows = pd.DataFrame({"date": ["2026-01-05", "2026-02-21", "2026-02-22", "2026-03-01", "2026-02-21"],
+                             "action": ["trim", "skip", "trim", "resize_down", "current"]})
+        np.testing.assert_array_equal(training_mask(rows, "2026-03-01"), [True, True, False, False, False])
 
 
 if __name__ == "__main__":

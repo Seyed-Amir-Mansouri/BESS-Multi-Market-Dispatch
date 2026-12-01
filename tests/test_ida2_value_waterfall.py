@@ -38,6 +38,9 @@ class IDA2ValueWaterfallTests(unittest.TestCase):
         battery = Battery()
         reference = tuple(np.rint(offered * 10).astype(int))
         options = list(resize_options(timeline, position, battery, offered, caps, {reference}))
+        trim_only = list(resize_options(timeline, position, battery, offered, caps, {reference}, allow_increase=False))
+        self.assertEqual({tuple(order) for _, order in trim_only},
+                         {tuple(order) for name, order in options if name == "resize_down"})
         self.assertEqual({name for name, _ in options}, {"resize_down", "resize_up"})
         self.assertEqual(len(options), len({tuple(order) for _, order in options}))
         self.assertTrue(any(name == "resize_up" and order[87] == .8 for name, order in options))

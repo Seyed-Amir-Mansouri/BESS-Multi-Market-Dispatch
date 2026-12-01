@@ -37,6 +37,7 @@ PROBES = ("forecast_without_ida3", "forecast_all", "known_root_without_ida3", "k
           "known_root_and_delivery", "all_known")
 DELIVERY_COSTS = ("final_import_fee_eur", "grid_charge_eur", "energy_tax_eur", "wear_eur")
 SIZE_FRACTIONS = (.25, .75)
+WINTER_DATES = ("2026-01-01", "2026-02-28")
 
 
 def forecast_delivery(study, positions, battery, recovery, up, down):
@@ -85,13 +86,17 @@ def describe_changes(timeline, offered, revised):
                      for i in np.flatnonzero(offered != revised))
 
 
-def matched_orders(study, stage, timeline, position, battery, offered, limits, archived):
+def portfolio_orders(study, stage, timeline, position, battery, offered, limits, *, allow_move, archived=None):
     rows, estimates, (depth, _, _) = stage
     if not timeline.equals(rows.index):
         raise ValueError("IDA2 and the fixed charge plan must share the same quarters")
     caps = np.floor(depth * study.auction.opposing_volume_share * 10. + 1e-7) / 10.
     quotes = np.column_stack(auction_quote_limits(estimates, study.auction))
-    menu = list(order_menu(offered, limits, timeline, position, caps, quotes, battery, True))
+    menu = list(order_menu(offered, limits, timeline, position, caps, quotes, battery, allow_move))
+    if archived is None:
+        for action, proposal, quote in menu:
+            yield action, proposal, quote, 0. if action == "current" else None, describe_changes(timeline, offered, proposal)
+        return
     if len(menu) != len(archived):
         raise ValueError(f"{timeline[0]}: replayed order menu does not match the archive")
     for (action, proposal, quote), previous in zip(menu, archived.itertuples(index=False), strict=True):
@@ -101,7 +106,7 @@ def matched_orders(study, stage, timeline, position, battery, offered, limits, a
         yield action, proposal, quote, previous.gain_eur, changes
 
 
-def resize_options(timeline, position, battery, offered, caps, seen):
+def resize_options(timeline, position, battery, offered, caps, seen, *, allow_increase=True):
     """Change sizes on active products while keeping their direction and quote."""
     active = np.flatnonzero(offered)
     if not len(active):
@@ -116,6 +121,8 @@ def resize_options(timeline, position, battery, offered, caps, seen):
             if key not in seen and robust_portfolio(position, revised / 10., battery, recovery):
                 seen.add(key)
                 yield "resize_down", revised / 10.
+    if not allow_increase:
+        return
     for t in active:
         other = np.maximum(lots, 0) if lots[t] > 0 else np.minimum(lots, 0)
         other[t] = 0
@@ -146,8 +153,10 @@ def order_values(study, day, schedule, battery, stage, later, history, archived,
     if abs(reference - fixed) > .02:
         raise ValueError(f"{date}: cannot reproduce the fixed four-auction settlement")
     if not saved:
-        if not archived.empty:
+        if archived is not None and not archived.empty:
             raise ValueError(f"{date}: missing IDA2 gate for archived bids")
+        return []
+    if archived is None and (stage[2] is None or later is None or later[2] is None):
         return []
     rows, _, (_, premium, _) = stage
     gate = rows["gate"].iat[0]
@@ -156,6 +165,8 @@ def order_values(study, day, schedule, battery, stage, later, history, archived,
     stages = {ROOT: stage, LATER: later}
     draws = draw_paths(history, stages, ROOT, PATHS, seed_offset=173)
     if draws is None:
+        if archived is None:
+            return []
         raise ValueError(f"{date}: insufficient published history to reproduce the forecast")
     pool = draw_paths(history, stages, ROOT, PATHS, seed_offset=643)[LATER]
     timeline, position = saved["timeline"], saved["position"]
@@ -169,16 +180,17 @@ def order_values(study, day, schedule, battery, stage, later, history, archived,
     cache, actual_cache, settled_cache = {}, {}, {}
     entries = []
     initial, limits = saved["offered"], saved["limits"]
-    menu = list(matched_orders(study, stage, timeline, position, battery, initial, limits, archived))
+    from_archive = archived is not None
+    menu = list(portfolio_orders(study, stage, timeline, position, battery, initial, limits, allow_move=from_archive, archived=archived))
     if expand_sizes:
         caps = submitted_caps(stage[2][0], battery, study.auction)
         seen = {tuple(np.rint(order * 10.).astype(int)) for _, order, _, _, _ in menu}
-        additions = resize_options(timeline, position, battery, initial, np.asarray(caps), seen)
+        additions = resize_options(timeline, position, battery, initial, np.asarray(caps), seen, allow_increase=from_archive)
         menu.extend((action, proposal, np.where(proposal != 0., limits, np.nan), None,
                      describe_changes(timeline, initial, proposal)) for action, proposal in additions)
-        if len(menu) > len(archived):
-            context = SimpleNamespace(market=ROOT, battery=battery, timeline=timeline, committed_mwh=position, eligible=eligible)
-            opportunities = market_opportunities(study, day, schedule, battery)
+    if any(gain is None for _, _, _, gain, _ in menu):
+        context = SimpleNamespace(market=ROOT, battery=battery, timeline=timeline, committed_mwh=position, eligible=eligible)
+        opportunities = market_opportunities(study, day, schedule, battery)
     for index, (action, offered, limits, observed_gain, changes) in enumerate(menu):
         fills, cash = project_joint_fills(ROOT, eligible, offered, limits, draws[ROOT], study.costs, study.auction)
         planned = position + fills
@@ -239,23 +251,26 @@ def score_choices(outcomes):
 
 
 def run(args):
-    args.start, args.end = START, DESIGN_END
+    args.start, args.end = WINTER_DATES if args.winter_trim_labels else (START, DESIGN_END)
+    dates = [args.start, args.end]
     study = load_study(args)
     fixed_rows = read_control(study, args.control_replay)
     fixed = fixed_rows.loc[fixed_rows["policy"].eq(CONTROL)].set_index("date")["net_eur"]
-    source = read_json(args.attribution / "summary.json")
     fixed_hash = fingerprint(args.control_replay / "daily.csv")
-    if (any(source.get(key) != value for key, value in study.contract.items())
-            or source["dates"] != [START, DESIGN_END] or source["fixed_replay_sha256"] != fixed_hash
-            or source["nearby_quarters"] != NEARBY_QUARTERS or not source["uses_settled_outcomes"]):
-        raise ValueError("Use the settled development menu for this fixed four-auction replay")
-    order_file = args.attribution / "counterfactuals.csv"
-    archived = pd.read_csv(order_file, keep_default_na=False)
-    if archived["action"].ne("current").sum() != source["scored_alternatives"]:
-        raise ValueError("The archived alternatives must match the development menu summary")
+    archived, source, order_file = None, None, None
+    if args.attribution is not None:
+        source = read_json(args.attribution / "summary.json")
+        if (any(source.get(key) != value for key, value in study.contract.items())
+                or source["dates"] != dates or source["fixed_replay_sha256"] != fixed_hash
+                or source["nearby_quarters"] != NEARBY_QUARTERS or not source["uses_settled_outcomes"]):
+            raise ValueError("Use the settled development menu for this fixed four-auction replay")
+        order_file = args.attribution / "counterfactuals.csv"
+        archived = pd.read_csv(order_file, keep_default_na=False)
+        if archived["action"].ne("current").sum() != source["scored_alternatives"]:
+            raise ValueError("The archived alternatives must match the development menu summary")
     history, forwards, history_audit = recourse_inputs(study)
     forecasts, audits = forecast_months(study, adaptive_errors=True)
-    if audits != source["forecast_audit"]:
+    if source is not None and audits != source["forecast_audit"]:
         raise ValueError("The gate plan must reproduce the archived day-ahead forecast")
     analogs = price_analogs(study)
     costs = replace(study.costs, import_eur_mwh=study.costs.import_eur_mwh + study.auction.final_import_fee_eur_mwh)
@@ -263,14 +278,14 @@ def run(args):
     for i, day in enumerate(study.dates):
         date = day.strftime("%Y-%m-%d")
         schedule, battery = day_plan(study, day, forecasts[day], analogs, costs)
-        matched = archived.loc[archived["date"].eq(date)]
-        records.extend(order_values(study, day, schedule, battery, study.stages[ROOT][day], forwards[day], history,
-                                    matched, fixed.at[date], args.expand_sizes))
+        matched = None if archived is None else archived.loc[archived["date"].eq(date)]
+        records.extend(order_values(study, day, schedule, battery, study.stages[ROOT][day], forwards.get(day), history,
+                                    matched, fixed.at[date], args.expand_sizes or args.winter_trim_labels))
         if i % 7 == 0 or i == len(study.dates) - 1:
             print(f"Attributed the projected and settled IDA2 alternatives through {date}", flush=True)
     outcomes = pd.DataFrame(records)
     additions = outcomes["action"].isin(("resize_up", "resize_down"))
-    if int((~additions).sum()) != len(archived):
+    if archived is not None and int((~additions).sum()) != len(archived):
         raise ValueError("The completed analysis must cover every archived order")
     daily = score_choices(outcomes)
     totals = daily.groupby("information", sort=False)["settled_gain_eur"].sum()
@@ -285,9 +300,9 @@ def run(args):
     weakest = np.clip(.10 * len(fixed_inventory) - np.arange(len(fixed_inventory)), 0., 1.)
     inventories = gains.add(fixed_inventory, axis=0)
     weak_changes = (weakest @ np.sort(inventories, axis=0) - weakest @ np.sort(fixed_inventory)) / weakest.sum()
-    write_json(args.output / "summary.json", {**study.contract, "dates": [START, DESIGN_END],
+    write_json(args.output / "summary.json", {**study.contract, "dates": dates, "winter_trim_labels": args.winter_trim_labels,
                "forecast_audit": {**audits, "stages": history_audit}, "fixed_replay_sha256": fixed_hash,
-               "archived_orders_sha256": fingerprint(order_file), "paths": PATHS, "risk_weight": MIN_RISK,
+               "archived_orders_sha256": fingerprint(order_file) if order_file is not None else None, "paths": PATHS, "risk_weight": MIN_RISK,
                "minimum_gain_eur": MIN_GAIN_EUR, "scored_alternatives": len(material), "reference_eur": float(fixed.sum()),
                "additional_sizes": outcomes.loc[additions, "action"].value_counts().to_dict(), "size_fractions": SIZE_FRACTIONS,
                "settled_gain_eur": totals.to_dict(), "monthly_gain_eur": monthly.to_dict(orient="index"),
@@ -301,8 +316,11 @@ def run(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for field in ("baseline", "control", "control-replay", "attribution", "output"):
+    for field in ("baseline", "control", "control-replay", "output"):
         parser.add_argument(f"--{field}", type=Path, required=True)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--attribution", type=Path)
+    source.add_argument("--winter-trim-labels", action="store_true", help="Collect exact labels during the January–February warm-up")
     for field in MARKET_INPUT_DEFAULTS:
         parser.add_argument(f"--{field}", type=Path)
     parser.add_argument("--expand-sizes", action="store_true", help="Settle additional sizes on the unchanged quotes")
