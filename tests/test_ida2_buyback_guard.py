@@ -5,15 +5,18 @@ import numpy as np
 import pandas as pd
 
 from bess_optimizer.dispatch import Battery, TradingCosts
-from bess_optimizer.ida1 import AuctionAssumptions, AuctionScenarios
-from experiments.ida2_buyback_guard import LATER, ROOT, buyback_orders, earlier_buyback_shift, portfolio_value, sell_weights
+from bess_optimizer.ida1 import AuctionAssumptions, AuctionScenarios, auction_quote_limits
+from experiments.ida2_buyback_guard import (
+    LATER, ROOT, buyback_orders, earlier_buyback_shift, move_or_trim_order, portfolio_value, sell_weights,
+)
 from experiments.ida2_buyback_price_screen import implied_buy_acceptance
 from experiments.ida2_charge_trace import charge_coverage, single_contract_buyback, trace
 
 
 class Ida2BuybackGuardTests(unittest.TestCase):
     def setUp(self):
-        self.study = SimpleNamespace(costs=TradingCosts(), auction=AuctionAssumptions(opposing_volume_share=.01))
+        self.study = SimpleNamespace(costs=TradingCosts(), auction=AuctionAssumptions(opposing_volume_share=.01),
+                                     settings={"risk_weight": .1})
         self.battery = Battery()
         self.nominal = np.array([1., 0., 0., 0.])
         self.anchor = np.full(4, 50.)
@@ -44,13 +47,14 @@ class Ida2BuybackGuardTests(unittest.TestCase):
         pool = AuctionScenarios(np.array([[35., 85.], [40., 85.]]), self.depth)
         args = (self.study, np.zeros(4), self.battery, 2, stage, future, paths)
         bid, limits = np.array([4., 0., 0., 0.]), np.array([65., np.nan, np.nan, np.nan])
-        base, gap, _ = portfolio_value(*args, None, bid, limits)
-        revised, gap_after, filled = portfolio_value(*args, pool, bid, limits)
+        base, gap, _, original_recovery = portfolio_value(*args, None, bid, limits)
+        revised, gap_after, filled, chosen_recovery = portfolio_value(*args, pool, bid, limits)
         self.assertEqual(filled, 1)
         self.assertGreater(revised[0], base[0])
         self.assertAlmostEqual(revised[1], base[1])
         self.assertLess(gap_after[0], gap[0])
         self.assertAlmostEqual(gap_after[1], gap[1])
+        self.assertLess(chosen_recovery, original_recovery)
         np.testing.assert_array_equal(sell_weights(np.array([1., -2., 0., 3.]), .5), [.5, 1., 1., .5])
 
     def test_trace_distinguishes_stored_charge_from_traded_and_recovered_energy(self):
@@ -108,3 +112,24 @@ class Ida2BuybackGuardTests(unittest.TestCase):
         quotes = np.full((3, 9), 40.)
         snapshot = index, np.array([60., 55., 50., 70.]), np.ones(4), np.array([1, 2])
         np.testing.assert_allclose(earlier_buyback_shift((rows, quotes, None), snapshot), [0., 7.5, 0.])
+
+    def test_move_selects_the_standard_quote_in_a_cheaper_nearby_quarter(self):
+        timeline = pd.date_range("2026-03-01 00:00", periods=96, freq="15min", tz="Europe/Madrid").tz_convert("UTC")
+        estimates = np.full((96, 9), 50.)
+        book = np.full((96, 2), 400.)
+        stage = pd.DataFrame({"da_price": 50.}, index=timeline), estimates, (book, self.premium, None)
+        future = pd.DataFrame(index=timeline[48:]), None, None
+        prices = np.full((2, 96), 50.)
+        prices[:, [1, 3, 8, 20]] = [38., -10., 100., -90.]
+        paths = {ROOT: AuctionScenarios(prices, np.broadcast_to(book, (2, *book.shape)))}
+        buy, sell = auction_quote_limits(estimates, self.study.auction)
+        bid, limits = np.zeros(96), np.full(96, np.nan)
+        bid[[1, 8]], limits[[1, 8]] = [-4., 4.], [buy[1], sell[8]]
+        (revised, quotes), audit = move_or_trim_order(self.study, timeline, np.zeros(96), self.battery, stage, future,
+                                                    paths, None, bid, limits)
+        self.assertEqual(audit["choice"], "move")
+        np.testing.assert_array_equal(np.flatnonzero(revised), [3, 8])
+        np.testing.assert_array_equal(revised[[3, 8]], [-4., 4.])
+        np.testing.assert_array_equal(quotes[[3, 8]], [buy[3], sell[8]])
+        self.assertGreater(audit["forecast_gain_eur"], 45.)
+        self.assertAlmostEqual(audit["selected_recovery_mwh"], audit["reference_recovery_mwh"])

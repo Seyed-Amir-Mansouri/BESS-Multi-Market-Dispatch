@@ -24,6 +24,7 @@ from bess_optimizer.reserve_commitment import charge_change
 from experiments.auction_timing_carry import DESIGN_END, HISTORICAL_END, PRIMARY_DATES, linked_benchmark
 from experiments.auction_timing_confidence import read_control, score, target_checks
 from experiments.ida2_curve_replay import START, replay_cases
+from experiments.ida2_fill_balance import NEARBY_QUARTERS, order_menu
 from experiments.ida2_market_prints import earlier_prints, price_change
 from experiments.ida2_paired_cycles import net_for_charge, physical_cost, safe_leg_caps
 from experiments.ida2_recourse import recourse_inputs
@@ -33,17 +34,20 @@ from experiments.ida2_recovery_search import code_fingerprint as recovery_finger
 ROOT, LATER = Market.IDA2, Market.IDA3
 GUARDS = ("guard_without_buyback", "guard_with_buyback")
 TAPE_GUARD = "guard_with_earlier_buyback_prices"
+MOVE_POLICIES = ("move_with_delivery_recovery", "move_with_ida3_buyback", "move_with_earlier_buyback_prices")
+TAPE_POLICIES = (TAPE_GUARD, MOVE_POLICIES[2])
 PROBES = {"half_sales": .5, "omit_sales": 0.}
 POLICIES = (*GUARDS, *PROBES)
 PATHS = 32
 SHORTAGE_MWH = .25
 MIN_RISK = .20
 MIN_GAIN_EUR = 2.
+MAX_EXTRA_RECOVERY_MWH = .05
 
 
 def code_fingerprint():
     source = Path(__file__)
-    files = (source, source.with_name("ida2_recourse.py"), source.with_name("ida2_market_prints.py"))
+    files = (source, *(source.with_name(name) for name in ("ida2_recourse.py", "ida2_market_prints.py", "ida2_fill_balance.py")))
     code = "".join(path.read_text(encoding="utf-8") for path in files)
     return sha256((code + recovery_fingerprint()).encode()).hexdigest()
 
@@ -54,7 +58,7 @@ def delivery_value(study, nominal, battery, recovery, anchor, premium):
     imbalance = deviation * np.where(deviation > 0., anchor - premium[1], anchor + premium[0])
     charges = physical_cost(physical, study.costs, 0.)
     charges += study.auction.final_import_fee_eur_mwh * np.maximum(0., -nominal)
-    return (imbalance - charges).sum(axis=-1)
+    return (imbalance - charges).sum(axis=-1), np.abs(deviation).sum(axis=-1)
 
 
 def buyback_orders(study, nominal, battery, recovery, products, quotes, forecast_depth, pool, anchor, premium):
@@ -80,14 +84,14 @@ def buyback_orders(study, nominal, battery, recovery, products, quotes, forecast
     cash = (fills * (price + study.auction.fee_eur_mwh)).mean(axis=0)
     trial = np.broadcast_to(nominal, (len(candidate), len(nominal))).copy()
     trial[np.arange(len(candidate)), candidate] += average_fill
-    gain = cash + delivery_value(study, trial, battery, recovery, anchor, premium)
+    gain = cash + delivery_value(study, trial, battery, recovery, anchor, premium)[0]
     best = int(np.argmax(gain))
-    if gain[best] <= delivery_value(study, nominal, battery, recovery, anchor, premium) + .05:
+    if gain[best] <= delivery_value(study, nominal, battery, recovery, anchor, premium)[0] + .05:
         return None
     return int(active[best]), float(take[active[best]])
 
 
-def portfolio_value(study, position, battery, recovery, root_stage, forward, paths, pool, orders, limits):
+def portfolio_value(study, position, battery, recovery, root_stage, forward, paths, pool, orders, limits, *, buyback_cache=None):
     rows, _, (_, premium, _) = root_stage
     timeline = rows.index
     indices = np.arange(len(timeline))
@@ -95,16 +99,16 @@ def portfolio_value(study, position, battery, recovery, root_stage, forward, pat
     nominal = position + fills
     anchor = rows["da_price"].to_numpy()
     shortage = np.maximum(0., battery.target_soc_mwh - battery.initial_soc_mwh - charge_change(nominal, battery).sum(axis=1))
-    value = cash + delivery_value(study, nominal, battery, recovery, anchor, premium)
     if pool is None:
-        return value, shortage, 0
+        value, correction = delivery_value(study, nominal, battery, recovery, anchor, premium)
+        return cash + value, shortage, 0, float(correction.mean())
     future_rows, future_prices, (depth, _, _) = forward
     products = timeline.get_indexer(future_rows.index)
     quotes = auction_quote_limits(future_prices, study.auction)[0]
     realizations = paths[LATER]
     expected_repaired = np.zeros(len(cash))
     taken = 0
-    checked = {}
+    checked = {} if buyback_cache is None else buyback_cache
     for i, current in enumerate(nominal):
         key = current.tobytes()
         if key not in checked:
@@ -122,7 +126,8 @@ def portfolio_value(study, position, battery, recovery, root_stage, forward, pat
         nominal[i, at] += fill
         cash[i] += fill * (price + study.auction.fee_eur_mwh)
         taken += int(fill < 0.)
-    return cash + delivery_value(study, nominal, battery, recovery, anchor, premium), shortage - expected_repaired, taken
+    value, correction = delivery_value(study, nominal, battery, recovery, anchor, premium)
+    return cash + value, shortage - expected_repaired, taken, float(correction.mean())
 
 
 def sell_weights(offered, share):
@@ -145,7 +150,7 @@ def choose_order(study, delivery, position, battery, stage, later, paths, pool, 
     if not delivery.equals(stage[0].index) or (delivery.get_indexer(later[0].index) < 0).any():
         raise ValueError("Auction periods must align with the fixed charge plan")
     recovery = recovery_index(delivery)
-    known, shortage, repaired = portfolio_value(study, position, battery, recovery, stage, later, paths, pool, offered, limits)
+    known, shortage, repaired, _ = portfolio_value(study, position, battery, recovery, stage, later, paths, pool, offered, limits)
     risk = float(np.mean(shortage >= SHORTAGE_MWH))
     audit = {"choice": "current", "shortage_probability": risk, "mean_shortage_mwh": float(shortage.mean()),
              "buyback_fill_paths": repaired, "forecast_gain_eur": 0.}
@@ -156,7 +161,7 @@ def choose_order(study, delivery, position, battery, stage, later, paths, pool, 
         revised = shrink_bids(offered, limits, sell_weights(offered, weight))
         if not robust_portfolio(position, revised[0], battery, recovery):
             raise ValueError("A subset of the original offers must stay feasible under all fills")
-        value, future_shortage, _ = portfolio_value(study, position, battery, recovery, stage, later, paths, pool, *revised)
+        value, future_shortage, _, _ = portfolio_value(study, position, battery, recovery, stage, later, paths, pool, *revised)
         gains = value - known
         tail_count = int(np.ceil(len(gains) / 10.))
         risk_weight = study.settings["risk_weight"]
@@ -164,6 +169,40 @@ def choose_order(study, delivery, position, battery, stage, later, paths, pool, 
         if score > best and future_shortage.mean() < shortage.mean() - .02:
             best, choice = score, revised
             audit.update(choice=action, forecast_gain_eur=float(score), revised_shortage_mwh=float(future_shortage.mean()))
+    return choice, audit
+
+
+def move_or_trim_order(study, delivery, position, battery, stage, later, paths, pool, offered, limits):
+    if not delivery.equals(stage[0].index) or (delivery.get_indexer(later[0].index) < 0).any():
+        raise ValueError("Auction periods must align with the fixed charge plan")
+    recovery = recovery_index(delivery)
+    _, estimate, (depth, _, _) = stage
+    cap_mw = np.floor(depth * study.auction.opposing_volume_share * 10. + 1e-7) / 10.
+    quotes = np.column_stack(auction_quote_limits(estimate, study.auction))
+    candidates = order_menu(offered, limits, delivery, position, cap_mw, quotes, battery, True)
+    cache = {}
+    controls = study, position, battery, recovery, stage, later, paths, pool
+    baseline, _, _, base_recovery = portfolio_value(*controls, offered, limits, buyback_cache=cache)
+    choice, best = (offered, limits), MIN_GAIN_EUR
+    audit = {"choice": "current", "alternatives": 0, "move_alternatives": 0, "forecast_gain_eur": 0.,
+             "reference_recovery_mwh": base_recovery, "selected_recovery_mwh": base_recovery}
+    tail_size = len(baseline) / 10.
+    tail = np.clip(tail_size - np.arange(len(baseline)), 0., 1.) / tail_size
+    risk_weight = study.settings["risk_weight"]
+    for action, proposed, proposed_quotes in candidates:
+        if action == "current":
+            continue
+        audit["alternatives"] += 1
+        audit["move_alternatives"] += int(action == "move")
+        cash, _, _, adjust = portfolio_value(*controls, proposed, proposed_quotes, buyback_cache=cache)
+        gains = cash - baseline
+        value = float((1. - risk_weight) * gains.mean() + risk_weight * (np.sort(gains) @ tail))
+        if value > best and adjust <= base_recovery + MAX_EXTRA_RECOVERY_MWH:
+            best, choice = value, (proposed, proposed_quotes)
+            audit.update(choice=action, forecast_gain_eur=best, selected_recovery_mwh=adjust)
+    changed = np.flatnonzero(choice[0] != offered)
+    if len(changed):
+        audit["changed_orders"] = ", ".join(f"{delivery[i].isoformat()} {offered[i]:+.1f} -> {choice[0][i]:+.1f} MW" for i in changed)
     return choice, audit
 
 
@@ -193,7 +232,9 @@ def run(args):
     development = (args.start, args.end) == (START, DESIGN_END)
     settings = {"development_dates": [START, DESIGN_END], "policies": args.policies, "code_sha256": code_fingerprint(),
                 "paths": PATHS, "shortage_mwh": SHORTAGE_MWH, "minimum_risk": MIN_RISK, "minimum_gain_eur": MIN_GAIN_EUR}
-    with_tape = TAPE_GUARD in args.policies
+    if set(args.policies).intersection(MOVE_POLICIES):
+        settings.update(nearby_quarters=NEARBY_QUARTERS, max_extra_recovery_mwh=MAX_EXTRA_RECOVERY_MWH)
+    with_tape = bool(set(args.policies).intersection(TAPE_POLICIES))
     if with_tape:
         if not args.print_archives:
             raise ValueError("The earlier buyback price guard requires timestamped trade archives")
@@ -231,7 +272,7 @@ def run(args):
         paths, pool = cache[day]
         if paths is None:
             return {"auction_scenario_policy": auction_paths}
-        date_prices = tape.get(day, {}).get("wide") if policy == TAPE_GUARD else None
+        date_prices = tape.get(day, {}).get("wide") if policy in TAPE_POLICIES else None
         adjustment_count = 0
         if date_prices is not None:
             shift = earlier_buyback_shift(future, date_prices)
@@ -242,8 +283,10 @@ def run(args):
         battery = replace(study.battery, initial_soc_mwh=target["opening_soc_mwh"], terminal_soc_mwh=target["closing_soc_mwh"])
 
         def review(_market, delivery, position, offered, limits):
-            result, audit = choose_order(study, delivery, position, battery, stage, future, paths,
-                                         pool if policy != GUARDS[0] else None, offered, limits)
+            review_order = move_or_trim_order if policy in MOVE_POLICIES else choose_order
+            modeled_later = None if policy in (GUARDS[0], MOVE_POLICIES[0]) else pool
+            result, audit = review_order(study, delivery, position, battery, stage, future, paths,
+                                         modeled_later, offered, limits)
             decisions.append({"date": day.strftime("%Y-%m-%d"), "policy": policy,
                               "trade_adjusted_quarters": adjustment_count, **audit})
             return result
@@ -275,7 +318,7 @@ def main():
         parser.add_argument(f"--{field}", type=Path)
     for field in ("start", "end"):
         parser.add_argument(f"--{field}", type=lambda value: pd.Timestamp(value).strftime("%Y-%m-%d"), required=True)
-    parser.add_argument("--policies", choices=(*POLICIES, TAPE_GUARD), nargs="+", default=list(POLICIES))
+    parser.add_argument("--policies", choices=(*POLICIES, TAPE_GUARD, *MOVE_POLICIES), nargs="+", default=list(POLICIES))
     parser.add_argument("--print-archives", type=Path, nargs="+")
     parser.add_argument("--solver", choices=("gurobi", "highs"), default="gurobi")
     run(parser.parse_args())
