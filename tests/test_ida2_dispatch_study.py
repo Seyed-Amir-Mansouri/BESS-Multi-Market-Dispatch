@@ -4,10 +4,13 @@ import numpy as np
 import pandas as pd
 
 from bess_optimizer.market import Market
+from bess_optimizer.dispatch import Battery
+from bess_optimizer.ida1 import AuctionAssumptions, clear_bids
 from experiments.ida2_dispatch_study import ida2_paths
 from experiments.ida2_execution_calibration import QUARTERS, price_and_depth
 from experiments.ida2_later_value import later_edge
-from experiments.ida2_market_prints import price_change
+from experiments.ida2_joint_planning import stage_opportunities
+from experiments.ida2_market_prints import price_change, wide_price_snapshot
 
 
 class Ida2DispatchStudyTests(unittest.TestCase):
@@ -67,3 +70,25 @@ class Ida2DispatchStudyTests(unittest.TestCase):
         supported = price_change(baseline, prints, depth, np.array([3, 5]), smooth=True)
         self.assertGreater(supported[4], 0.)
         np.testing.assert_array_equal(supported[[0, -1]], [0., 0.])
+
+    def test_four_hour_window_excludes_a_trade_at_the_cutoff(self):
+        cutoff = pd.Timestamp("2026-03-19T20:55:00Z")
+        stamps = np.array([(cutoff - pd.Timedelta(hours=5)).value,
+                           (cutoff - pd.Timedelta(hours=3)).value, (cutoff - pd.Timedelta(hours=2)).value,
+                           cutoff.value, (cutoff + pd.Timedelta(minutes=1)).value])
+        tape = {0: (stamps, np.array([500., 40., 60., 1000., 2000.]), np.ones(5))}
+        price, _, latest = wide_price_snapshot(tape, [cutoff + pd.Timedelta(hours=2)], cutoff)
+        np.testing.assert_allclose(price, [50.])
+        self.assertEqual(latest[0], cutoff - pd.Timedelta(hours=2))
+
+    def test_scenario_cap_reproduces_the_shared_partial_fill_rule(self):
+        periods = pd.DatetimeIndex([pd.Timestamp("2026-03-20T08:00:00Z")])
+        forecasts = np.full((1, 9), 50.)
+        auction = AuctionAssumptions()
+        stage = pd.DataFrame(index=periods), forecasts, (np.full((1, 2), 100.), None, None)
+        depth = np.array([[30., 100.]])
+        capacity, factors = stage_opportunities(stage, periods, {(0, -1): (0, 10)}, np.array([55.]),
+                                                 depth, Battery(20, 20, 40, 20), auction)
+        settled = clear_bids(np.array([-1.]), np.array([55.]), np.array([55.]), depth[:, 1], depth[:, 0], .25, auction)
+        self.assertAlmostEqual(capacity[0].buy_mwh, -settled[0])
+        self.assertEqual(factors, {(0, -1): (.5, 3)})
