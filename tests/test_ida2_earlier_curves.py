@@ -1,13 +1,18 @@
-from datetime import date
+from datetime import UTC, date, datetime
 import unittest
+from unittest.mock import Mock
 
 import numpy as np
 import pandas as pd
 
 from bess_optimizer.market import Market
+from bess_optimizer.overnight_target_study import auction_paths
+from bess_optimizer.weather import WEATHER_COLUMNS
 from experiments.ida2_curve_replay import FEATURES, curve_hooks, fit
 from experiments.ida2_earlier_curves import curve_features, curve_issue
 from experiments.ida2_value_attribution import gain_range
+from experiments.ida2_weather_pilot import WEATHER_LAG, runs_at_gate
+from experiments.ida2_weather_replay import weather_hooks
 
 
 DAY = date(2026, 3, 10)
@@ -73,3 +78,28 @@ class Ida2EarlierCurveTests(unittest.TestCase):
     def test_hindsight_increments_subtract_opposing_endpoints(self):
         self.assertEqual(gain_range([325., 330.], [170., 200.]), [125., 160.])
         self.assertEqual(gain_range([190., 201.], [170., 200.], nested=True), [0., 31.])
+
+    def test_weather_update_comes_from_previous_day_in_winter_and_summer(self):
+        for day in (date(2026, 3, 10), date(2026, 4, 10)):
+            earlier, afternoon = runs_at_gate(day)
+            self.assertEqual(earlier, datetime(2026, day.month, 9, 6, tzinfo=UTC))
+            self.assertEqual(afternoon, datetime(2026, day.month, 9, 12, tzinfo=UTC))
+            self.assertLess(afternoon + WEATHER_LAG, Market.IDA2.auction_gate(day))
+
+    def test_weather_hook_bounds_its_ida2_shift_and_requires_full_coverage(self):
+        timeline = pd.DatetimeIndex(Market.IDA2.eligible_periods(DAY).values())
+        rows = pd.DataFrame(index=timeline)
+        weather = {f"{name}_{feature}": 1. for name in ("older", "newer") for feature in WEATHER_COLUMNS}
+        context = pd.DataFrame({"delivery_utc": timeline, "day_ahead_eur_mwh": 56., "ida1_known_spread": 2.,
+                                "q10_eur_mwh": 58., "q50_eur_mwh": 60., "q90_eur_mwh": 62., **weather}, index=timeline)
+        model = {"afternoon_weather": Mock()}
+        model["afternoon_weather"].predict.return_value = np.full(96, 19.)
+        stage = rows, None, True
+        paths = weather_hooks("afternoon_weather", stage, context, model)["auction_scenario_policy"]
+        fallback = weather_hooks("afternoon_weather", stage, context.iloc[:-1], model)["auction_scenario_policy"]
+        estimates = np.full((96, 9), 60.)
+        issued = np.vstack([np.full(96, 58.), np.full(96, 62.)])
+        args = timeline, np.zeros(96), np.full(96, 56.), estimates, None, issued
+        np.testing.assert_array_equal(paths(Market.IDA2, *args), np.full((1, 96), 75.))
+        self.assertIs(paths(Market.IDA3, *args), issued)
+        self.assertIs(fallback, auction_paths)

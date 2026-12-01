@@ -127,6 +127,45 @@ def curve_hooks(policy, stage, context, model):
     return {"auction_scenario_policy": paths}
 
 
+def replay_cases(study, known, policies, options_for_day):
+    fixed = known.loc[known["policy"].eq(CONTROL)].set_index("date")
+    forecasts, audits = forecast_months(study, adaptive_errors=True)
+    history = price_analogs(study)
+    costs = replace(study.costs, import_eur_mwh=study.costs.import_eur_mwh + study.auction.final_import_fee_eur_mwh)
+    results = []
+    for index, day in enumerate(study.dates):
+        label = day.strftime("%Y-%m-%d")
+        plan, battery = day_plan(study, day, forecasts[day], history, costs)
+        baseline = study.replay(day, plan, battery, auction_scenario_policy=auction_paths)
+        if abs(baseline["net_eur"].sum() - fixed.at[label, "net_eur"]) > .02:
+            raise ValueError(f"{label}: cannot reproduce the fixed forecast settlement")
+        opportunities = market_opportunities(study, day, plan, battery)
+        baseline_execution = verify_auction_execution(study, day, plan, baseline, battery, opportunities)
+        snapshot = None
+        if study.costs.tax_fraction_for(Market.IDA1) == 0.:
+            snapshot = baseline.assign(scheduled_mwh=plan["exported_mwh"] - plan["imported_mwh"] + baseline["ida1_filled_mwh"])
+        stage = study.stages[Market.IDA2][day]
+        for policy in policies:
+            options = options_for_day(policy, day, index, stage)
+            adjusted = options["auction_scenario_policy"] is not auction_paths
+            replay, execution = baseline, baseline_execution
+            if adjusted:
+                replay = study.replay(day, plan, battery, ida1_snapshot=snapshot, **options)
+                check_earlier_auctions(baseline, replay)
+                execution = verify_auction_execution(study, day, plan, replay, battery, opportunities)
+            profit = float(replay["net_eur"].sum())
+            results.append({"date": label, "policy": policy, "net_eur": profit,
+                            "net_with_inventory_eur": profit + study.control.at[day, "inventory_value_change_eur"],
+                            "opening_soc_mwh": battery.initial_soc_mwh, "closing_soc_mwh": replay["soc_mwh"].iat[-1],
+                            "recovery_mwh": float(replay["deviation_mwh"].abs().sum()), **execution,
+                            "forecast_adjusted": adjusted,
+                            **{f"{m.lower()}_filled_mwh": float(replay[f"{m.lower()}_filled_mwh"].abs().sum()) for m in AUCTIONS}})
+        if index % 14 == 0 or day == study.dates[-1]:
+            print(f"Checked IDA2 sizing forecasts through {label}", flush=True)
+    daily = pd.concat([known, pd.DataFrame(results)], ignore_index=True).sort_values(["date", "policy"])
+    return daily, audits
+
+
 def run(args):
     development = (args.start, args.end) == (START, DESIGN_END)
     curves = read_curves(args.curves)
@@ -144,45 +183,17 @@ def run(args):
             raise ValueError("The frozen policy selection and implementation must match")
     study = load_study(args)
     known = read_control(study, args.control_replay)
-    fixed = known.loc[known["policy"].eq(CONTROL)].set_index("date")
     if development:
         examples = training_examples(args.examples, curves, study.market_inputs[0])
         models = {day: fit(examples, day) for day in study.dates[::7]}
         final = fit(examples, pd.Timestamp(DESIGN_END) + pd.Timedelta(days=1))
         if final is None:
             raise ValueError("Too few eligible development dates to freeze a model")
-    forecasts, audits = forecast_months(study, adaptive_errors=True)
-    history = price_analogs(study)
-    costs = replace(study.costs, import_eur_mwh=study.costs.import_eur_mwh + study.auction.final_import_fee_eur_mwh)
-    results = []
-    for index, day in enumerate(study.dates):
-        label = day.strftime("%Y-%m-%d")
-        plan, battery = day_plan(study, day, forecasts[day], history, costs)
-        baseline = study.replay(day, plan, battery, auction_scenario_policy=auction_paths)
-        if abs(baseline["net_eur"].sum() - fixed.at[label, "net_eur"]) > .02:
-            raise ValueError(f"{label}: cannot reproduce the fixed forecast settlement")
+    def options_for_day(policy, day, index, stage):
         model = models[study.dates[index - index % 7]] if development else frozen["fit"]
-        opportunities = market_opportunities(study, day, plan, battery)
-        verify_auction_execution(study, day, plan, baseline, battery, opportunities)
-        snapshot = None
-        if study.costs.tax_fraction_for(Market.IDA1) == 0.:
-            snapshot = baseline.assign(scheduled_mwh=plan["exported_mwh"] - plan["imported_mwh"] + baseline["ida1_filled_mwh"])
-        stage = study.stages[Market.IDA2][day]
-        for policy in args.policies:
-            options = curve_hooks(policy, stage, curve_days.get(day), model)
-            replay = study.replay(day, plan, battery, ida1_snapshot=snapshot, **options)
-            check_earlier_auctions(baseline, replay)
-            execution = verify_auction_execution(study, day, plan, replay, battery, opportunities)
-            profit = float(replay["net_eur"].sum())
-            results.append({"date": label, "policy": policy, "net_eur": profit,
-                            "net_with_inventory_eur": profit + study.control.at[day, "inventory_value_change_eur"],
-                            "opening_soc_mwh": battery.initial_soc_mwh, "closing_soc_mwh": replay["soc_mwh"].iat[-1],
-                            "recovery_mwh": float(replay["deviation_mwh"].abs().sum()), **execution,
-                            "used_curve_forecast": options["auction_scenario_policy"] is not auction_paths and policy != "price_only",
-                            **{f"{m.lower()}_filled_mwh": float(replay[f"{m.lower()}_filled_mwh"].abs().sum()) for m in AUCTIONS}})
-        if index % 14 == 0 or day == study.dates[-1]:
-            print(f"Checked IDA1 curve forecasts through {label}", flush=True)
-    daily = pd.concat([known, pd.DataFrame(results)], ignore_index=True).sort_values(["date", "policy"])
+        return curve_hooks(policy, stage, curve_days.get(day), model)
+
+    daily, audits = replay_cases(study, known, args.policies, options_for_day)
     bounds = linked_benchmark(args.benchmark, study, daily) if args.benchmark else None
     metrics = score(daily, bounds)
     source = {"code_sha256": code_fingerprint(), "curves_sha256": fingerprint(args.curves),
