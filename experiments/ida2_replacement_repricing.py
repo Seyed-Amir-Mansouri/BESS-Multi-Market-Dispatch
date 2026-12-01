@@ -28,6 +28,8 @@ from experiments.ida2_recovery_risk import cash_under_prices, risk_adjusted_gain
 from experiments.ida2_recovery_search import ordinary_delivery
 from experiments.ida2_recovery_signal import PUBLICATION_BUFFER_DAYS, published_context
 from experiments.ida2_replacement_attribution import HALF_RESPONSE, bid_from_changes, choices, inventory_impact, load_replacements, reconstruct_gate
+from experiments.ida2_settlement_forecast import POLICIES as FIT_POLICIES, SETTINGS as FIT_SETTINGS, UPDATED, forecasts as fit_settlement, prices_for_gate
+from experiments.ida2_weather_recovery import AFTERNOON, MORNING, weather_context
 
 
 FIXED, MEAN, DISTRIBUTION, BLEND = POLICIES = ("fixed_settlement", "matched_settlement_mean", "matched_settlement_paths", "blended_settlement_paths")
@@ -67,12 +69,28 @@ def half_response_paths(cash_without, deviation_without, cash_with, deviation_wi
     return .5 * (before + after)
 
 
-def score_day(study, day, schedule, battery, archived, stage, later, history, expected, library, market, conditions, *, audit_actual=False):
+def score_day(study, day, schedule, battery, archived, stage, later, history, expected, library, market, conditions,
+              *, audit_actual=False, fitted_prices=None):
     _, context, draws, pool, recovery, projected_rates, _ = reconstruct_gate(study, day, schedule, battery, stage, later, history, expected)
     eligible = np.arange(len(context.timeline))
     quotes = auction_quote_limits(stage[1], study.auction)
     ensemble, latest, dates = price_ensemble(day, stage, recovery, library, market, conditions)
     methods = price_variants(projected_rates, ensemble)
+    latest_training, training_days, error_days = None, 0, 0
+    updated_weather = False
+    if fitted_prices is not None:
+        fitted, morning, afternoon, policies = fitted_prices
+        if fitted is None:
+            methods.update(dict.fromkeys(policies, methods[FIXED]))
+        else:
+            gate = stage[0]["gate"].iat[0]
+            if morning >= gate or (afternoon is not None and afternoon >= gate):
+                raise ValueError("The weather forecasts must be available before IDA2")
+            updated_weather = afternoon is not None
+            _, latest_training, training_days, error_days = fitted
+            anchor = stage[0]["da_price"].to_numpy()[recovery:]
+            quarters = stage[0]["quarter"].to_numpy()[recovery:]
+            methods.update(prices_for_gate(fitted, anchor, quarters))
     actual_available = False
     if audit_actual:
         actual = tuple(schedule[column].to_numpy()[None, recovery:] for column in ("imbalance_up", "imbalance_down"))
@@ -102,7 +120,9 @@ def score_day(study, day, schedule, battery, archived, stage, later, history, ex
             raise ValueError(f"{candidate.date}: repricing must reproduce the archived fixed settlement score")
         records.append({"date": candidate.date, "window": candidate.window, "changed_orders": candidate.changed_orders,
                         "settled_gain_eur": candidate.settled_gain_eur, "settlement_analog_days": dates,
-                        "latest_settlement_day": latest, "actual_delivery_prices_available": actual_available, **gains})
+                        "latest_settlement_day": latest, "model_training_days": training_days, "latest_training_day": latest_training,
+                        "model_error_days": error_days, "afternoon_weather_used": updated_weather,
+                        "actual_delivery_prices_available": actual_available, **gains})
     return records
 
 
@@ -129,27 +149,43 @@ def run(args):
     context = partial_market_context(panel, context)
     library = spread_library(panel, study.market_inputs[1])
     conditions = recent_conditions(library, context.index)
+    fitted, receipt, weather_hashes = {}, {}, {}
+    fit_policies = ()
+    if args.morning_weather is not None:
+        weather, weather_hashes, receipt = weather_context(panel, args.morning_weather, args.afternoon_weather)
+        afternoon = weather[AFTERNOON] if args.afternoon_weather is not None else None
+        fitted = fit_settlement(library, context, conditions, weather[MORNING], afternoon)
+        fit_policies = (*FIT_POLICIES, UPDATED) if afternoon is not None else FIT_POLICIES
     costs = replace(study.costs, import_eur_mwh=study.costs.import_eur_mwh + study.auction.final_import_fee_eur_mwh)
     records = []
     for i, (date, candidates) in enumerate(archive.groupby("date", sort=True)):
         day = pd.Timestamp(date)
         schedule, battery = day_plan(study, day, forecasts[day], analogs, costs)
+        prices = (fitted.get(day), receipt.get((MORNING, day)), receipt.get((AFTERNOON, day)), fit_policies) if fit_policies else None
         records.extend(score_day(study, day, schedule, battery, candidates, study.stages[ROOT][day], forwards[day], history,
-                                 fixed.at[date, "net_eur"], library, context, conditions, audit_actual=args.audit_actual_prices))
+                                 fixed.at[date, "net_eur"], library, context, conditions,
+                                 audit_actual=args.audit_actual_prices, fitted_prices=prices))
         if i % 7 == 0:
             print(f"Repriced charge-recovery cash through {date}", flush=True)
     outcomes = pd.DataFrame(records)
-    policies = (*POLICIES, ACTUAL) if args.audit_actual_prices else POLICIES
+    policies = (*POLICIES, *fit_policies)
+    if args.audit_actual_prices:
+        policies = (*policies, ACTUAL)
     daily = choices(outcomes, policies, "settled_gain_eur")
     totals = daily.groupby(["window", "information"])["settled_gain_eur"].sum().unstack()
     for window in totals.index:
         np.testing.assert_allclose(totals.at[window, FIXED], report["gain_eur"][window][HALF_RESPONSE], atol=.002, rtol=0.)
     support = outcomes.loc[outcomes["settlement_analog_days"].gt(0)].groupby("window")["date"].nunique()
+    fit_support = outcomes.loc[outcomes["model_training_days"].gt(0)].groupby("window")["date"].nunique()
+    later_weather = outcomes.loc[outcomes["afternoon_weather_used"]].groupby("window")["date"].nunique()
     delivered = outcomes.loc[outcomes["actual_delivery_prices_available"]].groupby("window")["date"].nunique()
     write_json(args.output / "summary.json", {**study.contract, "dates": [START, DESIGN_END],
                "forecast_audit": {**audits, "stages": stage_audit}, "fixed_replay_sha256": fixed_hash, "replacement_sha256": hashes,
                "prior_scores_sha256": fingerprint(score_file), "settlement_buffer_days": PUBLICATION_BUFFER_DAYS, "blend_weight": BLEND_WEIGHT,
                "alternatives": outcomes.groupby("window").size().to_dict(), "historical_price_days": support.to_dict(),
+               "fitted_price_days": fit_support.to_dict(), "weather_sha256": weather_hashes,
+               "afternoon_weather_days": later_weather.to_dict(),
+               "forecast_fit_settings": FIT_SETTINGS if fit_policies else None,
                "uses_actual_delivery_prices": [ACTUAL] if args.audit_actual_prices else [], "actual_price_days": delivered.to_dict(),
                "gain_eur": totals.to_dict(orient="index"),
                "monthly_gain_eur": {f"{window} {month}": rows.groupby("information")["settled_gain_eur"].sum().to_dict()
@@ -166,9 +202,14 @@ def main():
         parser.add_argument(f"--{name}", type=Path, required=True)
     for field in MARKET_INPUT_DEFAULTS:
         parser.add_argument(f"--{field}", type=Path)
+    parser.add_argument("--morning-weather", type=Path, help="Use archived morning runs for the matched settlement regressions")
+    parser.add_argument("--afternoon-weather", type=Path, help="Also apply the morning-trained model to the later weather runs")
     parser.add_argument("--audit-actual-prices", action="store_true", help="Test ideal delivery prices in a separate hindsight case")
     parser.add_argument("--solver", choices=("gurobi", "highs"), default="gurobi")
-    run(parser.parse_args())
+    args = parser.parse_args()
+    if args.afternoon_weather is not None and args.morning_weather is None:
+        parser.error("--afternoon-weather requires --morning-weather")
+    run(args)
 
 
 if __name__ == "__main__":
