@@ -8,6 +8,7 @@ from bess_optimizer.dispatch import Battery
 from bess_optimizer.ida1 import AuctionAssumptions, clear_bids
 from experiments.ida2_dispatch_study import ida2_paths
 from experiments.ida2_execution_calibration import QUARTERS, price_and_depth
+from experiments.ida2_fill_stress import stressed_paths
 from experiments.ida2_later_value import later_edge
 from experiments.ida2_joint_planning import stage_opportunities
 from experiments.ida2_market_prints import price_change, wide_price_snapshot
@@ -92,3 +93,13 @@ class Ida2DispatchStudyTests(unittest.TestCase):
         settled = clear_bids(np.array([-1.]), np.array([55.]), np.array([55.]), depth[:, 1], depth[:, 0], .25, auction)
         self.assertAlmostEqual(capacity[0].buy_mwh, -settled[0])
         self.assertEqual(factors, {(0, -1): (.5, 3)})
+
+    def test_downside_paths_include_buys_and_sales_filling_separately(self):
+        auction = AuctionAssumptions()
+        estimates = np.full((2, 9), 50.)
+        scenario = stressed_paths(estimates, np.full((32, 2), 50.), auction)
+        self.assertEqual(scenario.shape, (32, 2))
+        buy = clear_bids(np.full(2, -1.), np.full(2, 55.), scenario[-2], np.full(2, 100.), np.full(2, 100.), .25, auction)
+        sell = clear_bids(np.full(2, 1.), np.full(2, 45.), scenario[-2], np.full(2, 100.), np.full(2, 100.), .25, auction)
+        np.testing.assert_array_equal(buy, [-.25, -.25])
+        np.testing.assert_array_equal(sell, [0., 0.])
