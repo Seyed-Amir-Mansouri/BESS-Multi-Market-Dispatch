@@ -10,7 +10,7 @@ The reference case is a 20 MW / 40 MWh battery in mainland Spain. You can change
 - **Continuous intraday** · Test orders against historical transactions with limits on fill price and volume.
 - **aFRR** · Study reserve capacity awards, balancing energy, activation, and the cost of restoring the battery's state of charge.
 
-## Six components, from forecasts to backtest results
+## How the Proposed Multi-Market Battery Dispatch Tool Works
 
 1. **Forecast prices and uncertainty.** LightGBM estimates lower, middle, and upper price quantiles for each 15-minute period. The tool calibrates those quantiles using earlier forecast errors. Each decision uses the information available at the modeled market deadline.
 2. **Turn the forecasts into market scenarios.** Monte Carlo sampling uses historical forecast-error patterns to generate price paths. Prices can move together across quarter-hours and, in joint studies, across markets. The optimizer considers all paths together to choose one set of bids for the current auction.
