@@ -6,8 +6,9 @@ import pandas as pd
 
 from bess_optimizer.dispatch import Battery, TradingCosts
 from bess_optimizer.ida1 import AuctionAssumptions, AuctionScenarios
-from experiments.ida2_buyback_guard import LATER, ROOT, buyback_orders, portfolio_value, sell_weights
-from experiments.ida2_charge_trace import trace
+from experiments.ida2_buyback_guard import LATER, ROOT, buyback_orders, earlier_buyback_shift, portfolio_value, sell_weights
+from experiments.ida2_buyback_price_screen import implied_buy_acceptance
+from experiments.ida2_charge_trace import charge_coverage, single_contract_buyback, trace
 
 
 class Ida2BuybackGuardTests(unittest.TestCase):
@@ -69,3 +70,41 @@ class Ida2BuybackGuardTests(unittest.TestCase):
         self.assertAlmostEqual(observed["ida3_change_in_stored_charge_mwh"], .38)
         self.assertAlmostEqual(observed["delivery_change_in_stored_charge_mwh"], .57)
         self.assertAlmostEqual(observed["net_eur"], 22.25)
+
+    def test_coverage_respects_a_full_charge_later_in_the_schedule(self):
+        battery = Battery(usable_mwh=4., initial_soc_mwh=3., terminal_soc_mwh=4.,
+                          charge_efficiency=1., discharge_efficiency=1.)
+        committed = np.array([0., -1., 1., 0.])
+        self.assertAlmostEqual(charge_coverage(committed, np.array([1., 0., 0., 0.]), battery, 3), 0.)
+        self.assertAlmostEqual(charge_coverage(committed, np.array([1., 0., .6, .9]), battery, 3), 1.)
+
+    def test_conditional_repair_uses_the_original_quote_and_recovery_cost(self):
+        cap = np.array([0., 1.5, 1.5, 0.])
+        quotes = np.array([np.nan, 40., 100., np.nan])
+        prices = np.array([np.nan, 41., 60., np.nan])
+        supply = np.array([0., 1000., 1000., 0.])
+        buyback = np.array([np.nan, np.nan, 75., 80.])
+        release = np.full(4, 50.)
+        actual = single_contract_buyback(self.study, self.nominal, self.battery, 2, cap, quotes, prices, supply, buyback, release)
+        self.assertEqual(actual["best_single_period"], 2)
+        self.assertAlmostEqual(actual["best_single_buy_mwh"], 1.1)
+        self.assertGreater(actual["best_single_gain_eur"], 0.)
+        cheaper_recovery = np.array([np.nan, np.nan, 5., 8.])
+        actual = single_contract_buyback(self.study, self.nominal, self.battery, 2, cap, quotes, prices, supply,
+                                         cheaper_recovery, release)
+        self.assertIsNone(actual["best_single_period"])
+
+    def test_buy_acceptance_at_a_fixed_quote_falls_when_the_price_forecast_rises(self):
+        quote = np.array([45., 45., 45.])
+        prices = np.vstack((np.arange(5., 95., 10.), np.full(9, 45.), np.full(9, 70.)))
+        original = implied_buy_acceptance(quote, prices)
+        higher = implied_buy_acceptance(quote, prices + 10.)
+        np.testing.assert_allclose(original, [.5, .5, 0.])
+        np.testing.assert_allclose(higher, [.25, 0., 0.])
+
+    def test_buyback_scenarios_only_use_observed_evening_quarters(self):
+        index = pd.date_range("2026-03-01 20:30", periods=4, freq="15min", tz="UTC")
+        rows = pd.DataFrame({"quarter": [79, 80, 81]}, index=index[1:])
+        quotes = np.full((3, 9), 40.)
+        snapshot = index, np.array([60., 55., 50., 70.]), np.ones(4), np.array([1, 2])
+        np.testing.assert_allclose(earlier_buyback_shift((rows, quotes, None), snapshot), [0., 7.5, 0.])

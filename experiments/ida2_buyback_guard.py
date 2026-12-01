@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from bess_optimizer.auction_holdout import read_json
+from bess_optimizer.auction_holdout import fingerprint, read_json
 from bess_optimizer.auction_learning_study import load_study
 from bess_optimizer.auction_lsmc import draw_paths, recovery_index, robust_portfolio
 from bess_optimizer.auction_scenario_paths import project_joint_fills
@@ -24,6 +24,7 @@ from bess_optimizer.reserve_commitment import charge_change
 from experiments.auction_timing_carry import DESIGN_END, HISTORICAL_END, PRIMARY_DATES, linked_benchmark
 from experiments.auction_timing_confidence import read_control, score, target_checks
 from experiments.ida2_curve_replay import START, replay_cases
+from experiments.ida2_market_prints import earlier_prints, price_change
 from experiments.ida2_paired_cycles import net_for_charge, physical_cost, safe_leg_caps
 from experiments.ida2_recourse import recourse_inputs
 from experiments.ida2_recovery_search import code_fingerprint as recovery_fingerprint, ordinary_delivery
@@ -31,6 +32,7 @@ from experiments.ida2_recovery_search import code_fingerprint as recovery_finger
 
 ROOT, LATER = Market.IDA2, Market.IDA3
 GUARDS = ("guard_without_buyback", "guard_with_buyback")
+TAPE_GUARD = "guard_with_earlier_buyback_prices"
 PROBES = {"half_sales": .5, "omit_sales": 0.}
 POLICIES = (*GUARDS, *PROBES)
 PATHS = 32
@@ -40,7 +42,9 @@ MIN_GAIN_EUR = 2.
 
 
 def code_fingerprint():
-    code = Path(__file__).read_text(encoding="utf-8") + Path(__file__).with_name("ida2_recourse.py").read_text(encoding="utf-8")
+    source = Path(__file__)
+    files = (source, source.with_name("ida2_recourse.py"), source.with_name("ida2_market_prints.py"))
+    code = "".join(path.read_text(encoding="utf-8") for path in files)
     return sha256((code + recovery_fingerprint()).encode()).hexdigest()
 
 
@@ -125,6 +129,16 @@ def sell_weights(offered, share):
     return np.where(offered > 0., share, 1.)
 
 
+def earlier_buyback_shift(forward, snapshot):
+    rows, quantiles, _ = forward
+    timeline, prices, depth, known = snapshot
+    locations = timeline.get_indexer(rows.index)
+    if (locations < 0).any():
+        raise ValueError("IDA3 and earlier trade records must align by delivery quarter")
+    seen = np.flatnonzero(np.isin(locations, known) & (rows["quarter"].to_numpy() >= 80))
+    return price_change(quantiles[:, 4], prices[locations], depth[locations], seen, False)
+
+
 def choose_order(study, delivery, position, battery, stage, later, paths, pool, offered, limits):
     if not np.any(offered > 0.):
         return (offered, limits), {"choice": "current", "reason": "no sale"}
@@ -179,6 +193,11 @@ def run(args):
     development = (args.start, args.end) == (START, DESIGN_END)
     settings = {"development_dates": [START, DESIGN_END], "policies": args.policies, "code_sha256": code_fingerprint(),
                 "paths": PATHS, "shortage_mwh": SHORTAGE_MWH, "minimum_risk": MIN_RISK, "minimum_gain_eur": MIN_GAIN_EUR}
+    with_tape = TAPE_GUARD in args.policies
+    if with_tape:
+        if not args.print_archives:
+            raise ValueError("The earlier buyback price guard requires timestamped trade archives")
+        settings["trade_archive_sha256"] = [fingerprint(path) for path in args.print_archives]
     if not development:
         if not (DESIGN_END < args.start <= args.end <= HISTORICAL_END and args.selection and args.benchmark):
             raise ValueError("Later replays require a frozen guard and the linked historical benchmark")
@@ -189,6 +208,7 @@ def run(args):
     study = load_study(args)
     control = read_control(study, args.control_replay)
     history, forwards, history_audit = recourse_inputs(study)
+    tape, tape_audit = earlier_prints(study, args.print_archives) if with_tape else ({}, [])
     decisions, cache = [], {}
 
     def options(policy, day, _i, stage):
@@ -211,13 +231,21 @@ def run(args):
         paths, pool = cache[day]
         if paths is None:
             return {"auction_scenario_policy": auction_paths}
+        date_prices = tape.get(day, {}).get("wide") if policy == TAPE_GUARD else None
+        adjustment_count = 0
+        if date_prices is not None:
+            shift = earlier_buyback_shift(future, date_prices)
+            adjustment_count = int(np.count_nonzero(shift))
+            paths = {**paths, LATER: replace(paths[LATER], prices=paths[LATER].prices + shift)}
+            pool = replace(pool, prices=pool.prices + shift)
         target = study.control.loc[day]
         battery = replace(study.battery, initial_soc_mwh=target["opening_soc_mwh"], terminal_soc_mwh=target["closing_soc_mwh"])
 
         def review(_market, delivery, position, offered, limits):
             result, audit = choose_order(study, delivery, position, battery, stage, future, paths,
-                                         pool if policy == GUARDS[1] else None, offered, limits)
-            decisions.append({"date": day.strftime("%Y-%m-%d"), "policy": policy, **audit})
+                                         pool if policy != GUARDS[0] else None, offered, limits)
+            decisions.append({"date": day.strftime("%Y-%m-%d"), "policy": policy,
+                              "trade_adjusted_quarters": adjustment_count, **audit})
             return result
 
         return {"auction_scenario_policy": auction_paths, "auction_order_policies": {ROOT: review}}
@@ -228,7 +256,7 @@ def run(args):
     write_json(args.output / "summary.json", {**study.contract, "dates": [args.start, args.end], "days": len(study.dates),
                "perfect_foresight_eur": benchmark, "results": metrics, "selection": settings,
                "targets": {p: target_checks(metrics[p]) for p in args.policies} if (args.start, args.end) == PRIMARY_DATES else {}})
-    write_json(args.output / "forecasts.json", {**audit, "joint_history": history_audit})
+    write_json(args.output / "forecasts.json", {**audit, "joint_history": history_audit, "earlier_trade_cutoffs": tape_audit})
     atomic_write(args.output / "daily.csv", daily.to_csv(index=False).encode())
     atomic_write(args.output / "decisions.csv", pd.DataFrame(decisions).to_csv(index=False).encode())
     if development:
@@ -247,7 +275,8 @@ def main():
         parser.add_argument(f"--{field}", type=Path)
     for field in ("start", "end"):
         parser.add_argument(f"--{field}", type=lambda value: pd.Timestamp(value).strftime("%Y-%m-%d"), required=True)
-    parser.add_argument("--policies", choices=POLICIES, nargs="+", default=list(POLICIES))
+    parser.add_argument("--policies", choices=(*POLICIES, TAPE_GUARD), nargs="+", default=list(POLICIES))
+    parser.add_argument("--print-archives", type=Path, nargs="+")
     parser.add_argument("--solver", choices=("gurobi", "highs"), default="gurobi")
     run(parser.parse_args())
 
