@@ -69,10 +69,22 @@ def half_response_paths(cash_without, deviation_without, cash_with, deviation_wi
     return .5 * (before + after)
 
 
+def half_response_states(study, context, battery, stage, later, draws, pool, recovery, offers, limits, cache):
+    eligible = np.arange(len(context.timeline))
+    fills, immediate = project_joint_fills(ROOT, eligible, offers, limits, draws[ROOT], study.costs, study.auction)
+    commitment = context.position + fills
+    physical = ordinary_delivery(commitment, battery, recovery)
+    costs = physical_cost(physical, study.costs, 0.) + study.auction.final_import_fee_eur_mwh * np.maximum(0., -commitment)
+    cash = immediate - costs.sum(axis=1)
+    deviation = physical[:, recovery:] - commitment[:, recovery:]
+    repaired_cash, repaired_deviation = settlement_exposure(study, context.position, battery, recovery, stage, later, draws,
+                                                            pool, offers, limits, cache)
+    return cash, deviation, repaired_cash, repaired_deviation
+
+
 def score_day(study, day, schedule, battery, archived, stage, later, history, expected, library, market, conditions,
               *, audit_actual=False, fitted_prices=None):
     _, context, draws, pool, recovery, projected_rates, _ = reconstruct_gate(study, day, schedule, battery, stage, later, history, expected)
-    eligible = np.arange(len(context.timeline))
     quotes = auction_quote_limits(stage[1], study.auction)
     ensemble, latest, dates = price_ensemble(day, stage, recovery, library, market, conditions)
     methods = price_variants(projected_rates, ensemble)
@@ -99,15 +111,8 @@ def score_day(study, day, schedule, battery, archived, stage, later, history, ex
     cache = {}
 
     def values(offers, limits):
-        fills, immediate = project_joint_fills(ROOT, eligible, offers, limits, draws[ROOT], study.costs, study.auction)
-        commitment = context.position + fills
-        physical = ordinary_delivery(commitment, battery, recovery)
-        costs = physical_cost(physical, study.costs, 0.) + study.auction.final_import_fee_eur_mwh * np.maximum(0., -commitment)
-        cash = immediate - costs.sum(axis=1)
-        deviation = physical[:, recovery:] - commitment[:, recovery:]
-        repaired_cash, repaired_deviation = settlement_exposure(study, context.position, battery, recovery, stage, later, draws,
-                                                                pool, offers, limits, cache)
-        return {name: half_response_paths(cash, deviation, repaired_cash, repaired_deviation, up, down)
+        state = half_response_states(study, context, battery, stage, later, draws, pool, recovery, offers, limits, cache)
+        return {name: half_response_paths(*state, up, down)
                 for name, (up, down, _) in methods.items()}
 
     baseline = values(context.offered, context.limits)
