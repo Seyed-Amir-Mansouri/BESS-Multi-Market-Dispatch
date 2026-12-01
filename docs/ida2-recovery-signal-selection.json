@@ -1,0 +1,8 @@
+{
+  "development_dates": ["2026-03-01", "2026-04-27"],
+  "policies": ["earlier_auction_analogs"],
+  "code_sha256": "844846b40bccc96de409232954349871bd5b46930977044dd354f43d76c79bb7",
+  "forecast_paths": 32,
+  "charge_recovery_price_estimate": "signed_median",
+  "alternatives": "trim_skip_or_move_a_single_leg"
+}
