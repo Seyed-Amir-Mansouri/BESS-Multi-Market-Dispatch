@@ -1,0 +1,7 @@
+{
+  "development_dates": ["2026-03-01", "2026-04-27"],
+  "policies": ["reserve_later", "reserve_and_reroute"],
+  "code_sha256": "6dfd5f1bfe81636deab9f8492150fc6850c2c6e6b1c36695a81d43a254a2f385",
+  "reserve_fraction": 0.65,
+  "forward_paths": 12
+}

@@ -147,7 +147,7 @@ def replay_cases(study, known, policies, options_for_day):
         stage = study.stages[Market.IDA2][day]
         for policy in policies:
             options = options_for_day(policy, day, index, stage)
-            adjusted = options["auction_scenario_policy"] is not auction_paths
+            adjusted = options != {"auction_scenario_policy": auction_paths}
             replay, execution = baseline, baseline_execution
             if adjusted:
                 replay = study.replay(day, plan, battery, ida1_snapshot=snapshot, **options)
