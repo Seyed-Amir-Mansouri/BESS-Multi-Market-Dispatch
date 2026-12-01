@@ -1,0 +1,26 @@
+{
+  "development_dates": [
+    "2026-03-01",
+    "2026-04-27"
+  ],
+  "policies": [
+    "recent_imbalance_analogs"
+  ],
+  "solver": "gurobi",
+  "paths": 32,
+  "minimum_analogs": 20,
+  "regime_scale": [
+    18.0,
+    18.0,
+    0.15,
+    0.15
+  ],
+  "regime_weight": 1.5,
+  "regime_window_days": 14,
+  "minimum_regime_days": 7,
+  "settlement_lookback_days": 120,
+  "settlement_buffer_days": 3,
+  "max_extra_recovery_mwh": 0.05,
+  "minimum_gain_eur": 2.0,
+  "code_sha256": "a7b0e6e92bbf2f869db1f6ec5362c1af6907e83d3759615dd4dea14c885b8031"
+}
