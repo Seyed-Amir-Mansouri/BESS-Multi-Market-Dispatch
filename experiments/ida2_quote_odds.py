@@ -1,6 +1,8 @@
 """Calibrate IDA2 sizing around the existing buy and sell quotes."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
 from hashlib import sha256
 from pathlib import Path
 
@@ -21,9 +23,12 @@ from bess_optimizer.overnight_target_study import auction_paths
 from experiments.auction_timing_carry import DESIGN_END, HISTORICAL_END, PRIMARY_DATES, linked_benchmark
 from experiments.auction_timing_confidence import read_control, score, target_checks
 from experiments.ida2_curve_replay import START, code_fingerprint as replay_fingerprint, replay_cases
+from experiments.ida2_round_prices import BUFFER, get_rounds
+from experiments.ida2_round_replay import code_fingerprint as round_fingerprint, recent_shift
 
 
 POLICIES = ("quote_odds", "quote_odds_centered")
+ROUND_POLICIES = ("round_quote_odds", "round_quote_odds_centered")
 EARLIEST = "2026-01-01"
 BLEND = .75
 CENTERING = .50
@@ -31,7 +36,7 @@ CENTERING = .50
 
 def code_fingerprint():
     code = Path(__file__).read_text(encoding="utf-8").encode()
-    return sha256(code + replay_fingerprint().encode()).hexdigest()
+    return sha256(code + replay_fingerprint().encode() + round_fingerprint().encode()).hexdigest()
 
 
 def quote_distribution(estimates, lower, upper):
@@ -73,7 +78,32 @@ def calibration_labels(price, lower, upper, marginal):
     return indices, np.r_[labels, rejected], np.r_[weight, np.full(len(touch), 1. - marginal)]
 
 
-def training_material(study):
+def round_contexts(first, last, caches, download):
+    dates = pd.date_range(first, last)
+    load = partial(get_rounds, cache=caches, download=download)
+    output = {}
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for day, (rows, _) in zip(dates, pool.map(load, dates - pd.Timedelta(days=1)), strict=True):
+            if rows is None:
+                continue
+            cut = pd.Timestamp(Market.IDA2.auction_gate(day.date())).tz_convert("UTC") - BUFFER
+            age = (cut - rows["round_end_utc"]).dt.total_seconds() / 3600.
+            short = rows.loc[age.lt(2.)].assign(age=age).sort_values("round_end_utc")
+            newest = short.drop_duplicates("delivery_utc", keep="last").set_index("delivery_utc")
+            weight = np.exp(-age / 2.)
+            totals = rows.assign(weight=weight, weighted=weight * rows["price_eur_mwh"]).groupby("delivery_utc")[["weighted", "weight"]].sum()
+            wide = totals["weighted"] / totals["weight"]
+            output[day] = newest[["price_eur_mwh", "age"]].join(wide.rename("wide"), how="outer"), rows["source_sha256"].iat[0]
+    return output
+
+
+def round_features(index, estimates, context):
+    values = np.full((len(index), 3), np.nan) if context is None else context[0].reindex(index).to_numpy(dtype=float, copy=True)
+    values[:, [0, 2]] -= estimates[:, 4, None]
+    return values
+
+
+def training_material(study, rounds=None):
     settings = {**study.settings, "test_start": EARLIEST, "test_end": DESIGN_END}
     prepared = prepare_auction_forecast(*study.market_inputs, Market.IDA2, study.imbalance, settings)
     stages = make_auction_stages(prepared, 1)
@@ -84,6 +114,8 @@ def training_material(study):
         published = rows["ida_published_at"]
         price = rows["ida_price"].to_numpy()
         features, (_, _, _, sell, buy) = distribution_features(rows, estimates, inputs[0], study.auction)
+        if rounds is not None:
+            features = np.column_stack((features, round_features(rows.index, estimates, rounds.get(day))))
         valid = rows["ida_status"].eq("cleared").to_numpy() & published.notna().to_numpy() & (sell < buy) & np.isfinite(price)
         if not valid.any():
             continue
@@ -137,25 +169,38 @@ def calibrated_paths(issued, estimates, distribution, probabilities, *, center=F
     return result
 
 
-def hooks(policy, stage, model, assumptions):
+def hooks(policy, stage, model, assumptions, context=None):
     rows = stage[0]
-    if stage[2] is None:
+    use_rounds = policy in ROUND_POLICIES
+    if stage[2] is None or (use_rounds and context is None):
         return {"auction_scenario_policy": auction_paths}
 
     def paths(market, timeline, position, anchor, estimates, volume, issued):
         if market != Market.IDA2:
             return auction_paths(market, timeline, position, anchor, estimates, volume, issued)
         features, distribution = distribution_features(rows, estimates, volume, assumptions)
+        if use_rounds:
+            signals = round_features(rows.index, estimates, context)
+            features = np.column_stack((features, signals))
+            median = estimates[:, 4]
+            short, age, wide = signals.T
+            adjustment = recent_shift(median, median + short, age)
+            supported = np.isfinite(short) | np.isfinite(wide) | (adjustment != 0.)
+            shift = np.where(np.isfinite(short) | (adjustment != 0.), adjustment, .66 * np.nan_to_num(np.clip(wide, -35., 35.)))
+            sell, buy = distribution[-2:]
+            distribution = (*quote_distribution(estimates + shift[:, None], sell, buy), sell, buy)
         probabilities = model.predict(features, num_threads=2)
-        return calibrated_paths(issued, estimates, distribution, probabilities, center=policy == "quote_odds_centered")
+        prices = calibrated_paths(issued, estimates, distribution, probabilities, center=policy.endswith("centered"))
+        return np.where(supported, prices, estimates[:, 4]) if use_rounds else prices
 
     return {"auction_scenario_policy": paths}
 
 
 def run(args):
     development = (args.start, args.end) == (START, DESIGN_END)
+    policies = ROUND_POLICIES if args.round_cache else POLICIES
     settings = {"development_dates": [START, DESIGN_END], "warmup_start": EARLIEST,
-                "code_sha256": code_fingerprint(), "policies": list(POLICIES), "blend": BLEND, "centering": CENTERING}
+                "code_sha256": code_fingerprint(), "policies": list(policies), "blend": BLEND, "centering": CENTERING}
     if not development:
         if not DESIGN_END < args.start <= args.end <= HISTORICAL_END or args.selection is None or args.benchmark is None:
             raise ValueError("Historical evaluation requires a frozen fit and matched benchmark")
@@ -168,16 +213,17 @@ def run(args):
         model = lgb.Booster(model_file=str(model_path))
     study = load_study(args)
     known = read_control(study, args.control_replay)
+    rounds = round_contexts(EARLIEST if development else args.start, args.end, args.round_cache, args.download) if args.round_cache else None
     if development:
-        material, pricing_fit_audit = training_material(study)
+        material, pricing_fit_audit = training_material(study, rounds)
         fitted = {first.to_period("M"): fit(material, first) for first in study.dates.to_period("M").start_time.unique()}
         final, final_audit = fit(material, pd.Timestamp(DESIGN_END) + pd.Timedelta(days=1))
 
     def options_for_day(policy, day, index, stage):
         learned = fitted[day.to_period("M")][0] if development else model
-        return hooks(policy, stage, learned, study.auction)
+        return hooks(policy, stage, learned, study.auction, rounds.get(day) if rounds is not None else None)
 
-    daily, audit = replay_cases(study, known, POLICIES, options_for_day)
+    daily, audit = replay_cases(study, known, policies, options_for_day)
     bounds = linked_benchmark(args.benchmark, study, daily) if args.benchmark else None
     metrics = score(daily, bounds)
     if development:
@@ -187,12 +233,15 @@ def run(args):
         write_json(args.output / "development_settings.json", selection)
         audit["fixed_quantiles"] = pricing_fit_audit
         audit["quote_calibrations"] = [item[1] for item in fitted.values()]
+    if rounds is not None:
+        audit["round_sources"] = {day.strftime("%Y-%m-%d"): sha for day, (_, sha) in rounds.items()}
+        audit["historical_live_receipt_verified"] = False
     write_json(args.output / "summary.json", {**study.contract, "dates": [args.start, args.end], "days": len(study.dates),
                "perfect_foresight_eur": bounds, "results": metrics, "selection": selection,
-               "targets": {p: target_checks(metrics[p]) for p in POLICIES} if (args.start, args.end) == PRIMARY_DATES else {}})
+               "targets": {p: target_checks(metrics[p]) for p in policies} if (args.start, args.end) == PRIMARY_DATES else {}})
     write_json(args.output / "forecasts.json", audit)
     atomic_write(args.output / "daily.csv", daily.to_csv(index=False).encode())
-    for policy in POLICIES:
+    for policy in policies:
         result = metrics[policy]
         print(f"{policy}: {result['gain_vs_fixed_eur']:+.2f} EUR vs fixed, weakest days {result['worst_days_change_vs_fixed_eur']:+.2f} EUR")
 
@@ -206,6 +255,8 @@ def main():
     for field in ("start", "end"):
         parser.add_argument(f"--{field}", type=lambda value: pd.Timestamp(value).strftime("%Y-%m-%d"), required=True)
     parser.add_argument("--solver", choices=("gurobi", "highs"), default="gurobi")
+    parser.add_argument("--round-cache", type=Path, nargs="+")
+    parser.add_argument("--download", action="store_true", help="Download missing OMIE round price archives")
     run(parser.parse_args())
 
 

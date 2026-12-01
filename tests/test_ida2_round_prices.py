@@ -3,7 +3,7 @@ import unittest
 import numpy as np
 import pandas as pd
 
-from experiments.ida2_quote_odds import calibrated_paths, calibration_labels, quote_distribution
+from experiments.ida2_quote_odds import calibrated_paths, calibration_labels, quote_distribution, round_features
 from experiments.ida2_round_prices import completed_rounds, round_calendar
 from experiments.ida2_round_replay import recent_shift
 
@@ -66,3 +66,10 @@ class Ida2QuoteOddsTests(unittest.TestCase):
         np.testing.assert_array_equal(generic < low, centered < low)
         np.testing.assert_array_equal(generic > high, centered > high)
         np.testing.assert_array_equal(np.argsort(paths, axis=0), np.argsort(generic, axis=0))
+
+    def test_round_features_are_price_errors_with_missing_contracts_preserved(self):
+        index = pd.date_range("2026-03-10T23:00Z", periods=2, freq="15min")
+        context = pd.DataFrame({"price_eur_mwh": [70.], "age": [1.], "wide": [65.]}, index=index[1:]), "sample"
+        estimates = np.full((2, 9), 60.)
+        features = round_features(index, estimates, context)
+        np.testing.assert_array_equal(features, [[np.nan, np.nan, np.nan], [10., 1., 5.]])
