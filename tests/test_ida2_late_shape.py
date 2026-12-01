@@ -5,6 +5,7 @@ import pandas as pd
 
 from bess_optimizer.market import Market
 from experiments.ida2_late_shape import BLOCKS, MAX_CORRECTION, POLICIES, design_blocks, fit_before, late_paths
+from experiments.ida2_late_shape_attribution import POLICIES as PROBES, outcome_paths
 
 
 class Ida2LateShapeTests(unittest.TestCase):
@@ -39,3 +40,16 @@ class Ida2LateShapeTests(unittest.TestCase):
         fit = fit_before(records, decision)
         delayed = (deliveries[-1] + pd.Timedelta(days=1), 0, gate, design, np.linspace(-100., 100., 8))
         self.assertEqual(fit_before([*records, delayed], decision), fit)
+
+    def test_outcome_probe_separates_the_mean_and_relative_quarter_prices(self):
+        forecasts = np.full((96, 9), 60.)
+        rows = pd.DataFrame({"quarter": np.arange(96), "da_price": 60., "ida1_known_spread": 0.,
+                             "ida_status": "cleared", "ida_published_at": pd.Timestamp("2026-03-01T22:00Z"),
+                             "ida_price": np.r_[np.full(80, 60.), [40., 50.] * 4, np.full(8, 90.)]})
+        rows.loc[95, "ida_published_at"] = pd.NaT
+        paths, covered = outcome_paths((rows, forecasts, None))
+        self.assertEqual(covered, 8)
+        expected = ([55., 65.] * 4, [45.] * 8, [40., 50.] * 4)
+        for label, block in zip(PROBES, expected, strict=True):
+            np.testing.assert_array_equal(paths[label][80:88], block)
+            np.testing.assert_array_equal(paths[label][88:], np.full(8, 60.))
