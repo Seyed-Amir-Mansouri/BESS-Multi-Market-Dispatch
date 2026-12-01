@@ -134,13 +134,13 @@ def sell_weights(offered, share):
     return np.where(offered > 0., share, 1.)
 
 
-def earlier_buyback_shift(forward, snapshot):
+def earlier_buyback_shift(forward, snapshot, from_quarter=80):
     rows, quantiles, _ = forward
     timeline, prices, depth, known = snapshot
     locations = timeline.get_indexer(rows.index)
     if (locations < 0).any():
         raise ValueError("IDA3 and earlier trade records must align by delivery quarter")
-    seen = np.flatnonzero(np.isin(locations, known) & (rows["quarter"].to_numpy() >= 80))
+    seen = np.flatnonzero(np.isin(locations, known) & (rows["quarter"].to_numpy() >= from_quarter))
     return price_change(quantiles[:, 4], prices[locations], depth[locations], seen, False)
 
 
@@ -172,7 +172,7 @@ def choose_order(study, delivery, position, battery, stage, later, paths, pool, 
     return choice, audit
 
 
-def move_or_trim_order(study, delivery, position, battery, stage, later, paths, pool, offered, limits):
+def move_or_trim_order(study, delivery, position, battery, stage, later, paths, pool, offered, limits, *, moves_only=False):
     if not delivery.equals(stage[0].index) or (delivery.get_indexer(later[0].index) < 0).any():
         raise ValueError("Auction periods must align with the fixed charge plan")
     recovery = recovery_index(delivery)
@@ -190,7 +190,7 @@ def move_or_trim_order(study, delivery, position, battery, stage, later, paths, 
     tail = np.clip(tail_size - np.arange(len(baseline)), 0., 1.) / tail_size
     risk_weight = study.settings["risk_weight"]
     for action, proposed, proposed_quotes in candidates:
-        if action == "current":
+        if action == "current" or (moves_only and action != "move"):
             continue
         audit["alternatives"] += 1
         audit["move_alternatives"] += int(action == "move")
