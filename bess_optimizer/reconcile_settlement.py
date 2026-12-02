@@ -22,6 +22,10 @@ PRICE_FIELDS = ["imbalance_up", "imbalance_down"]
 AFRR_VOLUMES = ["settled_reserve_up_mw", "settled_reserve_down_mw", "settled_activation_up_mwh", "settled_activation_down_mwh"]
 AFRR_STATEMENT = ["energy_market_eur", "imbalance_adjustment_mwh", "reserve_eur", "activation_eur", "afrr_penalties_eur"]
 AFRR_PRICES = ["reserve_up_eur_mw", "reserve_down_eur_mw", "activation_up_eur_mwh", "activation_down_eur_mwh"]
+MFRR_VOLUMES = ["settled_mfrr_scheduled_up_mwh", "settled_mfrr_scheduled_down_mwh"]
+MFRR_PRICES = ["mfrr_scheduled_up_eur_mwh", "mfrr_scheduled_down_eur_mwh"]
+MFRR_CASH = ["mfrr_scheduled_up_eur", "mfrr_scheduled_down_eur"]
+MFRR_STATEMENT = [*MFRR_CASH, "mfrr_penalties_eur"]
 ENERGY_MARKETS = ("DA", "IDA1", "IDA2", "IDA3", "Continuous")
 ENERGY_TRADE_FIELDS = ["settled_mwh", "trade_eur", "fee_eur"]
 
@@ -40,9 +44,9 @@ def interval_data(records, fields):
     return data.set_index(timeline).sort_index()
 
 
-def afrr_amount(volume, price, name):
+def balancing_amount(volume, price, name, service):
     if not np.isfinite(price[volume != 0]).all():
-        raise ValueError(f"Missing {name} price for nonzero aFRR settlement volume")
+        raise ValueError(f"Missing {name} price for nonzero {service} settlement volume")
     return volume * price.where(volume != 0, 0.)
 
 
@@ -113,14 +117,22 @@ def energy_trade_totals(records, timeline):
     return totals, by_market
 
 
-def reconcile(actual, prices, costs, final_import_fee_eur_mwh, *, afrr=False, counterfactual=None,
+def reconcile(actual, prices, costs, final_import_fee_eur_mwh, *, afrr=False, mfrr=False, counterfactual=None,
               revenue_tax_statement=None, required_period=None, energy_trades=None):
     if not isfinite(final_import_fee_eur_mwh) or final_import_fee_eur_mwh < 0:
         raise ValueError("The final scheduled import fee must be finite and nonnegative")
     if counterfactual is not None and not afrr:
         raise ValueError("A balancing comparison requires aFRR statement fields")
-    extras = AFRR_VOLUMES + AFRR_STATEMENT if afrr else (["energy_market_eur"] if energy_trades is not None else [])
-    calculate_profit = afrr or energy_trades is not None
+    if counterfactual is not None and mfrr:
+        raise ValueError("The aFRR control comparison requires a statement without mFRR")
+    extras = AFRR_VOLUMES + AFRR_STATEMENT if afrr else []
+    if mfrr:
+        extras = [*extras, *MFRR_VOLUMES, *MFRR_STATEMENT]
+        if not afrr:
+            extras.extend(("energy_market_eur", "imbalance_adjustment_mwh"))
+    elif not afrr and energy_trades is not None:
+        extras.append("energy_market_eur")
+    calculate_profit = afrr or mfrr or energy_trades is not None
     subinterval_wear = calculate_profit and costs.high_power_wear_eur_mwh > 0 and "high_power_export_mwh" in actual
     if subinterval_wear:
         extras = [*extras, "high_power_export_mwh"]
@@ -136,12 +148,14 @@ def reconcile(actual, prices, costs, final_import_fee_eur_mwh, *, afrr=False, co
             missing = len(expected.difference(data.index))
             extra = len(data.index.difference(expected))
             raise ValueError(f"Delivery period {start} to {end} has {missing} missing intervals and {extra} extra intervals")
-    nonnegative = ["imported_mwh", "exported_mwh", *(AFRR_VOLUMES if afrr else [])]
+    nonnegative = ["imported_mwh", "exported_mwh", *(AFRR_VOLUMES if afrr else []),
+                   *([*MFRR_VOLUMES, "mfrr_penalties_eur"] if mfrr else [])]
     if (data.empty or not np.isfinite(data.to_numpy()).all()
             or data[nonnegative].lt(0).any().any()):
         raise ValueError("Provide finite statement values and nonnegative meter and settlement volumes")
     tax = reconcile_revenue_tax(data, revenue_tax_statement, tax_columns, costs) if revenue_tax_statement is not None else None
-    prices = interval_data(prices, PRICE_FIELDS + (AFRR_PRICES if afrr else [])).reindex(data.index)
+    price_fields = PRICE_FIELDS + (AFRR_PRICES if afrr else []) + (MFRR_PRICES if mfrr else [])
+    prices = interval_data(prices, price_fields).reindex(data.index)
     imported, exported = (data[field].to_numpy() for field in ("imported_mwh", "exported_mwh"))
     scheduled = data["scheduled_mwh"].to_numpy()
     if energy_trades is not None:
@@ -149,19 +163,25 @@ def reconcile(actual, prices, costs, final_import_fee_eur_mwh, *, afrr=False, co
         scheduled = trades["settled_mwh"].to_numpy()
     estimated = energy_settlement(imported, exported, scheduled, prices["imbalance_up"], prices["imbalance_down"],
                                   costs, final_import_fee_eur_mwh,
-                                  imbalance_adjustment_mwh=data["imbalance_adjustment_mwh"].to_numpy() if afrr else 0.)
+                                  imbalance_adjustment_mwh=data["imbalance_adjustment_mwh"].to_numpy() if afrr or mfrr else 0.)
     charges = ["grid_charge_eur", "energy_tax_eur", "final_import_fee_eur"]
     estimated["net_adjustment_eur"] = estimated["imbalance_eur"] - sum(estimated[name] for name in charges)
     data["net_adjustment_eur"] = data["imbalance_eur"] - data[charges].sum(axis=1)
     if afrr:
         capacity_up, capacity_down, activation_up, activation_down = (
-            afrr_amount(data[volume], prices[price], price) for volume, price in zip(AFRR_VOLUMES, AFRR_PRICES, strict=True)
+            balancing_amount(data[volume], prices[price], price, "aFRR")
+            for volume, price in zip(AFRR_VOLUMES, AFRR_PRICES, strict=True)
         )
         estimated["reserve_eur"] = capacity_up + capacity_down
         estimated["activation_eur"] = activation_up - activation_down
         estimated["net_afrr_eur"] = estimated["reserve_eur"] + estimated["activation_eur"] - data["afrr_penalties_eur"]
         data["net_afrr_eur"] = data["reserve_eur"] + data["activation_eur"] - data["afrr_penalties_eur"]
-        extras = [*AFRR_VOLUMES, "imbalance_adjustment_mwh", "energy_market_eur", "afrr_penalties_eur"]
+    if mfrr:
+        for volume, price, cash in zip(MFRR_VOLUMES, MFRR_PRICES, MFRR_CASH, strict=True):
+            estimated[cash] = balancing_amount(data[volume], prices[price], price, "mFRR")
+        up, down = MFRR_CASH
+        estimated["net_mfrr_eur"] = estimated[up] - estimated[down] - data["mfrr_penalties_eur"]
+        data["net_mfrr_eur"] = data[up] - data[down] - data["mfrr_penalties_eur"]
     if calculate_profit:
         if subinterval_wear:
             high_power = data["high_power_export_mwh"].to_numpy()
@@ -170,7 +190,7 @@ def reconcile(actual, prices, costs, final_import_fee_eur_mwh, *, afrr=False, co
         else:
             high_power = high_power_export(exported, .25, costs)
         data["wear_eur"] = exported * costs.wear_eur_mwh_discharged + high_power * costs.high_power_wear_eur_mwh
-        data["net_profit_after_wear_eur"] = (data["energy_market_eur"] + data.get("net_afrr_eur", 0.)
+        data["net_profit_after_wear_eur"] = (data["energy_market_eur"] + data.get("net_afrr_eur", 0.) + data.get("net_mfrr_eur", 0.)
                                              + data["net_adjustment_eur"] - data["wear_eur"])
         extras = [*extras, "wear_eur", "net_profit_after_wear_eur"]
         if costs.high_power_wear_eur_mwh > 0:
@@ -180,8 +200,9 @@ def reconcile(actual, prices, costs, final_import_fee_eur_mwh, *, afrr=False, co
         estimated["scheduled_mwh"] = scheduled
         estimated["energy_market_eur"] = trades["trade_eur"] - trades["fee_eur"]
         estimated["net_profit_after_wear_eur"] = (estimated["energy_market_eur"] + estimated.get("net_afrr_eur", 0.)
+                                                  + estimated.get("net_mfrr_eur", 0.)
                                                   + estimated["net_adjustment_eur"] - data["wear_eur"])
-    comparison = data[METER_FIELDS + extras + list(tax_columns.values())].join(prices)
+    comparison = data[METER_FIELDS + [key for key in extras if key not in estimated] + list(tax_columns.values())].join(prices)
     if energy_trades is not None:
         comparison["energy_trade_gross_eur"] = trades["trade_eur"]
         comparison["energy_trade_fee_eur"] = trades["fee_eur"]
@@ -228,6 +249,13 @@ def reconcile(actual, prices, costs, final_import_fee_eur_mwh, *, afrr=False, co
         if counterfactual is not None:
             before_revenue_tax = bool(tax is not None or (costs.revenue_tax_fraction and costs.revenue_tax_markets))
             summary["afrr"]["energy_only_comparison"] = compare_control(data, counterfactual, before_revenue_tax=before_revenue_tax)
+    if mfrr:
+        summary["mfrr"] = {name: float(data[name].sum()) for name in (*MFRR_STATEMENT, "net_mfrr_eur")}
+        if not afrr:
+            profit = float(data["net_profit_after_wear_eur"].sum())
+            summary["mfrr"]["net_profit_after_wear_eur"] = profit
+            if tax is not None:
+                summary["mfrr"]["net_profit_after_wear_and_revenue_tax_eur"] = profit - tax["statement_eur"]
     return comparison, summary
 
 
@@ -238,6 +266,7 @@ def main():
     parser.add_argument("--settings", type=Path, required=True, help="Saved auction run settings or a local asset config")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--afrr", action="store_true", help="Audit aFRR awards, energy payments and adjusted imbalance")
+    parser.add_argument("--mfrr", action="store_true", help="Audit scheduled mFRR assignments, energy payments and adjusted imbalance")
     parser.add_argument("--counterfactual", type=Path, help="Energy-only interval profit CSV for the same asset and dates")
     parser.add_argument("--energy-trades", type=Path, help="Settled five-market quantities, trade cash and fees per delivery quarter")
     parser.add_argument("--revenue-tax-statement", type=Path, help="JSON with the asset's total tax and its Madrid delivery date range")
@@ -265,7 +294,7 @@ def main():
     try:
         intervals, summary = reconcile(parse_csv_source(sources["statement"][0], args.statement),
                                        parse_csv_source(sources["prices"][0], args.prices), costs,
-                                       assumptions["final_import_fee_eur_mwh"], afrr=args.afrr, counterfactual=control,
+                                       assumptions["final_import_fee_eur_mwh"], afrr=args.afrr, mfrr=args.mfrr, counterfactual=control,
                                        revenue_tax_statement=tax, required_period=args.require_complete_period, energy_trades=trades)
     except ValueError as error:
         parser.error(str(error))

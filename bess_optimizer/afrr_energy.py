@@ -131,6 +131,9 @@ def offer_updates(day, timeline, initial, settled, orders, awards, position_know
     updates = []
     for t in np.flatnonzero(awards.any(axis=1)):
         decision = pd.Timestamp(afrr_energy_gate(timeline[t])) - pd.Timedelta(minutes=1)
+        if pd.isna(position_known_at) or position_known_at >= decision:
+            updates.append(OfferUpdate(t, decision, pd.NaT, None))
+            continue
         position = initial.copy()
         confirmed = position_known_at
         for gate, release, fills in auction_results:

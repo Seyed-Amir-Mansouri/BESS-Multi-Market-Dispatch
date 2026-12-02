@@ -1,0 +1,86 @@
+{
+  "settings": {
+    "development_dates": [
+      "2026-03-01",
+      "2026-04-27"
+    ],
+    "policy": "charge_sale_review_then_recent_imbalance",
+    "priority": [
+      "retain_likely_late_sales_against_import",
+      "recent_imbalance_analogs"
+    ],
+    "primary_selection": {
+      "development_dates": [
+        "2026-03-01",
+        "2026-04-27"
+      ],
+      "policy": "retain_likely_late_sales_against_import",
+      "solver": "gurobi",
+      "paths": 32,
+      "seeds": [
+        173,
+        643
+      ],
+      "protection_probability": 0.5,
+      "minimum_gain_eur": 2.0,
+      "max_extra_recovery_mwh": 0.05,
+      "code_sha256": "7fbea7947c98fc065b30baee0d4b4b4961ea2cb0016eba74fc9a77cf431b93d7"
+    },
+    "fallback_selection": {
+      "development_dates": [
+        "2026-03-01",
+        "2026-04-27"
+      ],
+      "policies": [
+        "recent_imbalance_analogs"
+      ],
+      "solver": "gurobi",
+      "paths": 32,
+      "minimum_analogs": 20,
+      "regime_scale": [
+        18.0,
+        18.0,
+        0.15,
+        0.15
+      ],
+      "regime_weight": 1.5,
+      "regime_window_days": 14,
+      "minimum_regime_days": 7,
+      "settlement_lookback_days": 120,
+      "settlement_buffer_days": 3,
+      "max_extra_recovery_mwh": 0.05,
+      "minimum_gain_eur": 2.0,
+      "code_sha256": "a7b0e6e92bbf2f869db1f6ec5362c1af6907e83d3759615dd4dea14c885b8031"
+    },
+    "code_sha256": "54edb8384732c6915f9921b90025c59d01fa9677fb62918f9537ba3641186d0a"
+  },
+  "development": {
+    "net_profit_eur": 201740.54536736518,
+    "gain_eur": 5607.616877908645,
+    "worst_10pct_cash_eur": 659.3077004338094,
+    "worst_10pct_inventory_adjusted_eur": 614.3525381372951,
+    "monthly_gain_eur": {
+      "2026-03": 2804.67274982648,
+      "2026-04": 2802.944128082164
+    },
+    "positive_months": 2,
+    "better_days": 40,
+    "worse_days": 18,
+    "ida2_filled_mwh": 33.15,
+    "ida3_filled_mwh": 10.625,
+    "recovery_mwh": 11.962257617728543,
+    "gain_vs_fixed_eur": 460.13024814403616,
+    "gain_vs_fixed_fraction": 0.002286015993515786,
+    "monthly_gain_vs_fixed_eur": {
+      "2026-03": 284.5289018628848,
+      "2026-04": 175.60134628116668
+    },
+    "positive_months_vs_fixed": 2,
+    "worst_days_change_vs_fixed_eur": 24.490128126542004
+  },
+  "development_inputs_sha256": {
+    "primary_daily": "e7df4ea8f070f7e2b810b16e21ad77fd00777ee72b6513459d3f14d83bd9d6e7",
+    "fallback_daily": "9d20343934e056f295738e7724f1b3579630ce66af1f7d3b79732c2875056c91",
+    "gate_decisions": "58cbb41adebe15c78fbe4de167838651f5dad6f4ff88e31c4aa2ee4f3a249dca"
+  }
+}

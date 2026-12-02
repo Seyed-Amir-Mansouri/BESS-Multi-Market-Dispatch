@@ -31,6 +31,21 @@ from .reserve_commitment import ReserveCommitment, charge_change
 from .rolling_continuous import ADAPTIVE, RECENT, STEP, archive_days, continuous_windows, fills_in_window, read_tape, reopening_time
 
 LOT_MWH = 0.025
+MARKET_CASH_FIELDS = ("DA", "IDA1", "IDA2", "IDA3", "Continuous", "aFRR capacity", "aFRR energy", "Imbalance", "Battery costs")
+
+
+def replay_market_cash(dispatch, *, capacity_eur=0., activation_eur=0., imbalance_eur=None, net_eur=None):
+    cash = dict.fromkeys(MARKET_CASH_FIELDS, 0.)
+    for market in MARKET_CASH_FIELDS[:5]:
+        prefix = market.lower()
+        columns = [dispatch[column].sum() if column in dispatch else 0.
+                   for column in (f"{prefix}_trade_eur", f"{prefix}_fee_eur", f"{prefix}_revenue_tax_eur")]
+        cash[market] = float(columns[0] - columns[1] - columns[2])
+    imbalance = dispatch["imbalance_eur"].sum() if imbalance_eur is None else imbalance_eur
+    cash.update({"aFRR capacity": float(capacity_eur), "aFRR energy": float(activation_eur), "Imbalance": float(imbalance)})
+    total = dispatch["net_eur"].sum() if net_eur is None else net_eur
+    cash["Battery costs"] = float(total - sum(cash.values()))
+    return cash
 
 
 @dataclass(frozen=True)
@@ -61,6 +76,7 @@ class BenchmarkSolution:
     awarded_mw_intervals: float | None = None
     used_day_ahead_fallback: bool = False
     used_auction_floor: bool = False
+    market_cash: dict[str, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -293,6 +309,7 @@ def build_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
         da_profit = sum((prices[t] - da_tax[t]) * exports[t] - prices[t] * imports[t] for t in range(periods))
     model.batch = pyo.Block(range(len(batches)))
     trading_profit = 0
+    market_cash = {"DA": da_profit}
     pending_auctions = []
     lot_domain = pyo.NonNegativeReals if fractional_lots else pyo.NonNegativeIntegers
     if joint_reserve is not None:
@@ -335,6 +352,7 @@ def build_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
             before_awards()
             reserve_ready = True
         block = model.batch[index]
+        batch_cash = 0.
         orders = {order.period: order for order in batch.orders}
         def credit(price, order):
             return price - costs.sale_tax(price + order.fee_eur_mwh, batch.market)
@@ -361,7 +379,7 @@ def build_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
             for key, (volume, price) in tiers.items():
                 block.choice.add(block.tier_lots[key] <= volume * block.tier_selected[key])
                 unit_cash = credit(price, orders[key[0]]) if key[1] > 0 else -price
-                trading_profit += LOT_MWH * unit_cash * block.tier_lots[key]
+                batch_cash += LOT_MWH * unit_cash * block.tier_lots[key]
         total_lots = sum(block.buy.values()) + sum(block.sell.values())
         max_lots = sum(block.buy[t].ub + block.sell[t].ub for t in orders)
         if revisable_overnight_bounds is not None:
@@ -414,7 +432,9 @@ def build_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
                     block.choice.add(sum(block.tier_selected[key] for key in keys) <= 1)
                 else:
                     unit_cash = credit(price, order) if side > 0 else -price
-                    trading_profit += LOT_MWH * unit_cash * lots
+                    batch_cash += LOT_MWH * unit_cash * lots
+        trading_profit += batch_cash
+        market_cash[batch.market] = market_cash.get(batch.market, 0.) + batch_cash
 
         if joint_reserve is not None and reserve_ready:
             affected_reserve = sorted(set(orders).intersection(reserve_periods))
@@ -468,7 +488,8 @@ def build_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
     if joint_reserve is not None:
         active = sorted({t for t, side in joint_reserve.menus if joint_reserve.fractions[t, side] > 0})
         model.activation = pyo.Block(active)
-        trading_profit += sum(block.cash for block in model.capacity.values())
+        market_cash["aFRR capacity"] = sum(block.cash for block in model.capacity.values())
+        trading_profit += market_cash["aFRR capacity"]
         model.energy_and_capacity_eur = pyo.Expression(expr=da_profit + trading_profit)
         model.nominal = pyo.Expression(model.period, rule=lambda _, t: exports[t] - imports[t])
         model.recovery_below = pyo.Var(late, domain=pyo.Binary)
@@ -500,12 +521,17 @@ def build_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
                                                 joint_reserve.export_first, battery, costs)
         else:
             model.delivery.add(metered == scheduled)
-    net = da_profit + trading_profit + activation_income + sum(up[t] * model.over[t] - down[t] * model.under[t] for t in late)
+    market_cash["aFRR energy"] = activation_income
+    market_cash["Imbalance"] = sum(up[t] * model.over[t] - down[t] * model.under[t] for t in late)
+    net = da_profit + trading_profit + activation_income + market_cash["Imbalance"]
     add_power_wear(model, {t: model.discharge[t] for t in model.period if t not in activation_wear}, hours, costs)
     net -= sum(import_fee * imports[t] + costs.marginal_import_eur_mwh * model.charge[t]
                + costs.marginal_export_eur_mwh * model.discharge[t] + power_wear_at(model, t) for t in model.period)
     net -= sum(activation_wear.values())
     model.net_eur = pyo.Expression(expr=net)
+    if fixed_reserve is None:
+        market_cash["Battery costs"] = net - sum(market_cash.values())
+        model.market_cash = pyo.Expression(MARKET_CASH_FIELDS, rule=lambda _, market: market_cash.get(market, 0.))
     return model
 
 
@@ -524,7 +550,8 @@ def solve_benchmark_model(model, solver, *, known_upper_eur=None):
         return BenchmarkSolution(None, float(bound))
     model.solutions.load_from(result)
     feasible = float(pyo.value(model.objective))
-    return BenchmarkSolution(feasible, max(float(bound), feasible))
+    cash = {market: float(pyo.value(value)) for market, value in model.market_cash.items()} if hasattr(model, "market_cash") else None
+    return BenchmarkSolution(feasible, max(float(bound), feasible), market_cash=cash)
 
 
 def solve_benchmark(prices, up, down, batches, recovery_start, tolerance, battery, costs, import_fee, solver,
@@ -548,7 +575,11 @@ def solve_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
         feasible = float(plan.settle(prices, day_ahead_costs, hours=hours).sum())
         if feasible > result.upper_eur + .02:
             raise RuntimeError("The hindsight bound excludes a feasible day-ahead-only plan")
-        result = BenchmarkSolution(feasible, max(result.upper_eur, feasible), used_day_ahead_fallback=True)
+        cash = dict.fromkeys(MARKET_CASH_FIELDS, 0.)
+        tax = costs.sale_tax(prices, "DA")
+        cash["DA"] = float(((prices - tax) * plan.exported_mwh - prices * plan.imported_mwh).sum())
+        cash["Battery costs"] = feasible - cash["DA"]
+        result = BenchmarkSolution(feasible, max(result.upper_eur, feasible), used_day_ahead_fallback=True, market_cash=cash)
     if auction_floor_solver is not None and free_energy and (result.feasible_eur is None or result.feasible_eur < result.upper_eur - .02):
         auctions = tuple(batch for batch in batches if batch.market in AUCTIONS)
         if auctions and len(auctions) < len(batches):
@@ -557,11 +588,13 @@ def solve_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
                                          minimum_day_ahead_fill=minimum_day_ahead_fill,
                                          day_ahead_recovery_periods=day_ahead_recovery_periods)
             restricted.objective = pyo.Objective(expr=restricted.net_eur, sense=pyo.maximize)
-            feasible = solve_benchmark_model(restricted, auction_floor_solver, known_upper_eur=result.upper_eur).feasible_eur
+            auction_result = solve_benchmark_model(restricted, auction_floor_solver, known_upper_eur=result.upper_eur)
+            feasible = auction_result.feasible_eur
             if feasible is not None and (result.feasible_eur is None or feasible > result.feasible_eur):
                 if feasible > result.upper_eur + .02:
                     raise RuntimeError("The hindsight bound excludes a feasible auction-only plan")
-                result = replace(result, feasible_eur=feasible, upper_eur=max(result.upper_eur, feasible), used_auction_floor=True)
+                result = replace(result, feasible_eur=feasible, upper_eur=max(result.upper_eur, feasible),
+                                 used_auction_floor=True, market_cash=auction_result.market_cash)
     if joint_reserve is not None and result.feasible_eur is not None:
         schedule = np.array([pyo.value(model.nominal[t]) for t in model.period])
         pre_award = np.array([pyo.value(model.reserve_gate.nominal[t]) for t in model.period])
@@ -754,7 +787,7 @@ def run(args):
         auction_floor_solver[1].options["TimeLimit" if solver[0] == "gurobi" else "time_limit"] = args.auction_floor_seconds
     if args.time_limit is not None:
         solver[1].options["TimeLimit" if solver[0] == "gurobi" else "time_limit"] = args.time_limit
-    records, day_ahead_fallback_dates, auction_floor_dates = [], [], []
+    records, market_records, day_ahead_fallback_dates, auction_floor_dates = [], [], [], []
     with ZipFile(args.archive) as book:
         names = archive_days(book)
         for day, rows in data.loc[data["strategy"].eq(BASELINE)].groupby("date", sort=True):
@@ -825,6 +858,12 @@ def run(args):
             if full_floor > full_five.upper_eur + 0.02:
                 raise RuntimeError(f"Hindsight feasibility differs from the rolling replay on {day:%Y-%m-%d}")
             record.update(full_five_market_eur=max(full_five.upper_eur, full_floor), full_five_market_feasible_eur=full_floor)
+            if args.market_cash:
+                if full_five.market_cash is None or abs(full_five.feasible_eur - full_floor) > .005:
+                    raise RuntimeError(f"{day:%Y-%m-%d}: no attributable joint hindsight incumbent at the reported profit")
+                actual = replay_market_cash(delivered)
+                market_records.extend({"date": record["date"], "market": market, "strategy_eur": actual[market],
+                                       "hindsight_eur": full_five.market_cash[market]} for market in MARKET_CASH_FIELDS)
             if continuous_quote_levels:
                 record["adaptive_eur"] = adaptive
             records.append(record)
@@ -858,6 +897,8 @@ def run(args):
     if args.reuse_full is not None:
         report["saved_full_benchmark"] = args.reuse_full.name
     atomic_write(args.output / "five_market_daily.csv", ledger.to_csv(index=False).encode("utf-8"))
+    if args.market_cash:
+        atomic_write(args.output / "market_cash.csv", pd.DataFrame(market_records).to_csv(index=False).encode("utf-8"))
     atomic_write(args.output / "five_market_benchmark.json", json.dumps(report, indent=2).encode("utf-8"))
     print(json.dumps(report, indent=2))
 
@@ -879,6 +920,7 @@ def main():
     parser.add_argument("--time-limit", type=float, help="Seconds per solve. Save the solver's upper bound if time expires")
     parser.add_argument("--auction-floor-seconds", type=float, help="Extra seconds per day to tighten the lower bound using auctions only")
     parser.add_argument("--fractional-lots", action="store_true", help="Relax lot increments to compute a faster upper bound")
+    parser.add_argument("--market-cash", action="store_true", help="Save market cash for the full joint incumbent and rolling replay")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--full-only", action="store_true", help="Solve the full benchmark without the two fixed day-ahead diagnostics")
     modes.add_argument("--reuse-full", type=Path, help="Use a matching full benchmark directory and solve once at fixed day-ahead")
@@ -887,6 +929,8 @@ def main():
         parser.error("Solve time limits must be finite and positive")
     if args.reuse_full is not None and args.auction_floor_seconds is not None:
         parser.error("The auction-only lower bound requires a new full benchmark")
+    if args.market_cash and not args.full_only:
+        parser.error("Market cash attribution requires --full-only")
     if args.reuse_full is not None and args.reuse_full.resolve() == args.output.resolve():
         parser.error("Choose a separate folder to preserve the saved full benchmark")
     run(args)

@@ -61,8 +61,7 @@ def scenario_scores(profit, extra_recovery, risk):
             "positive_batches": sum(value > MIN_GAIN_EUR for value in per_batch), "pooled_extra_recovery_mwh": extra_recovery}
 
 
-def score_day(study, day, schedule, battery, archived, stage, later, history, expected, fitted, receipt):
-    _, context, draws, pool, recovery, rates, _ = reconstruct_gate(study, day, schedule, battery, stage, later, history, expected)
+def updated_rates(stage, day, recovery, rates, fitted, receipt):
     if day in fitted:
         gate = stage[0]["gate"].iat[0]
         morning = receipt[MORNING, day]
@@ -72,7 +71,13 @@ def score_day(study, day, schedule, battery, archived, stage, later, history, ex
         rows = stage[0]
         up, down, _ = prices_for_gate(fitted[day], rows["da_price"].to_numpy()[recovery:],
                                     rows["quarter"].to_numpy()[recovery:])[UPDATED]
-        rates = up, down
+        return up, down
+    return rates
+
+
+def score_day(study, day, schedule, battery, archived, stage, later, history, expected, fitted, receipt):
+    _, context, draws, pool, recovery, rates, _ = reconstruct_gate(study, day, schedule, battery, stage, later, history, expected)
+    rates = updated_rates(stage, day, recovery, rates, fitted, receipt)
     stages = {ROOT: stage, LATER: later}
     batches = [draws, *(draw_paths(history, stages, ROOT, PATHS, seed_offset=seed) for seed in EXTRA_SEEDS)]
     quotes = auction_quote_limits(stage[1], study.auction)
@@ -98,12 +103,7 @@ def score_day(study, day, schedule, battery, archived, stage, later, history, ex
     return records
 
 
-def run(args):
-    args.start, args.end = START, DESIGN_END
-    study = load_study(args)
-    control = read_control(study, args.control_replay)
-    fixed = control.loc[control["policy"].eq(CONTROL)].set_index("date").sort_index()
-    fixed_hash = fingerprint(args.control_replay / "daily.csv")
+def read_repriced_replacements(study, args, fixed_hash):
     archived, hashes = load_replacements(study, args.nearby, args.all_day, fixed_hash, FORECAST)
     previous = read_json(args.repricing / "summary.json")
     if previous["dates"] != [START, DESIGN_END] or previous["fixed_replay_sha256"] != fixed_hash or previous["replacement_sha256"] != hashes:
@@ -114,6 +114,10 @@ def run(args):
     archived = archived.merge(scores, on=key, validate="one_to_one")
     if len(archived) != len(scores) or archived.groupby("window").size().to_dict() != previous["alternatives"]:
         raise ValueError("The archived bid scores are incomplete")
+    return archived, hashes, previous, fingerprint(score_file)
+
+
+def weather_prices(study, args, previous):
     complete, panel = published_context(study.market_inputs[0], args.end)
     market = partial_market_context(panel, complete)
     library = spread_library(panel, study.market_inputs[1])
@@ -122,6 +126,17 @@ def run(args):
     if weather_hashes != previous["weather_sha256"]:
         raise ValueError("The weather cache differs from the original ranking")
     fitted = fit_settlement(library, market, conditions, weather[MORNING], weather[AFTERNOON])
+    return fitted, receipt
+
+
+def replay_repriced_replacements(args, policies, scorer, metadata, progress):
+    args.start, args.end = START, DESIGN_END
+    study = load_study(args)
+    control = read_control(study, args.control_replay)
+    fixed = control.loc[control["policy"].eq(CONTROL)].set_index("date").sort_index()
+    fixed_hash = fingerprint(args.control_replay / "daily.csv")
+    archived, hashes, previous, prior_scores_hash = read_repriced_replacements(study, args, fixed_hash)
+    fitted, receipt = weather_prices(study, args, previous)
     history, forwards, history_audit = recourse_inputs(study)
     forecasts, audits = forecast_months(study, adaptive_errors=True)
     analogs = price_analogs(study)
@@ -130,19 +145,18 @@ def run(args):
     for i, (date, candidates) in enumerate(archived.groupby("date", sort=True)):
         day = pd.Timestamp(date)
         schedule, battery = day_plan(study, day, forecasts[day], analogs, costs)
-        records.extend(score_day(study, day, schedule, battery, candidates, study.stages[ROOT][day], forwards[day], history,
-                                 fixed.at[date, "net_eur"], fitted, receipt))
+        records.extend(scorer(study, day, schedule, battery, candidates, study.stages[ROOT][day], forwards[day], history,
+                              fixed.at[date, "net_eur"], fitted, receipt))
         if i % 7 == 0:
-            print(f"Checked IDA2 scenario sensitivity through {date}", flush=True)
+            print(f"{progress} through {date}", flush=True)
     outcomes = pd.DataFrame(records)
-    daily = choices(outcomes, POLICIES, "settled_gain_eur")
+    daily = choices(outcomes, policies, "settled_gain_eur")
     totals = daily.groupby(["window", "information"])["settled_gain_eur"].sum().unstack()
     for window in totals.index:
         np.testing.assert_allclose(totals.at[window, ORIGINAL], previous["gain_eur"][window][UPDATED], atol=.002, rtol=0.)
     write_json(args.output / "summary.json", {**study.contract, "dates": [START, DESIGN_END],
                "forecast_audit": {**audits, "stages": history_audit}, "fixed_replay_sha256": fixed_hash, "replacement_sha256": hashes,
-               "prior_scores_sha256": fingerprint(score_file), "extra_scenario_seed_offsets": EXTRA_SEEDS,
-               "paths_per_batch": PATHS, "active_eur": ACTIVE_EUR, "upper_quantile": UPPER_QUANTILE,
+               "prior_scores_sha256": prior_scores_hash, **metadata,
                "alternatives": outcomes.groupby("window").size().to_dict(), "gain_eur": totals.to_dict(orient="index"),
                "monthly_gain_eur": {f"{window} {month}": rows.groupby("information")["settled_gain_eur"].sum().to_dict()
                                     for (window, month), rows in daily.groupby(["window", daily["date"].str[:7]])},
@@ -152,15 +166,18 @@ def run(args):
     print(totals.round(2).to_string())
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def study_args(description):
+    parser = argparse.ArgumentParser(description=description)
     for name in ("baseline", "control", "control-replay", "nearby", "all-day", "repricing", "morning-weather", "afternoon-weather", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
     for field in MARKET_INPUT_DEFAULTS:
         parser.add_argument(f"--{field}", type=Path)
     parser.add_argument("--solver", choices=("gurobi", "highs"), default="gurobi")
-    run(parser.parse_args())
+    return parser.parse_args()
 
 
 if __name__ == "__main__":
-    main()
+    replay_repriced_replacements(study_args(__doc__), POLICIES, score_day,
+                                 {"extra_scenario_seed_offsets": EXTRA_SEEDS, "paths_per_batch": PATHS,
+                                  "active_eur": ACTIVE_EUR, "upper_quantile": UPPER_QUANTILE},
+                                 "Checked IDA2 scenario sensitivity")

@@ -91,6 +91,17 @@ class AFRREnergyTest(unittest.TestCase):
         self.assertTrue(ledger[0]["used_backup"])
         self.assertEqual(ledger[0]["limit_eur_mwh"], backup[0, 0])
 
+    def test_initial_fill_cannot_change_energy_offer_without_confirmation(self):
+        position = np.zeros(len(self.timeline))
+        position[0] = 1.
+        settled = self.empty_settlement().assign(scheduled_mwh=position)
+        decision = pd.Timestamp(afrr_energy_gate(self.timeline[0])) - pd.Timedelta(minutes=1)
+        for issue in (pd.NaT, decision, decision + pd.Timedelta(minutes=1)):
+            update, = offer_updates(self.day, self.timeline, position, settled, [], self.awards, issue)
+            self.assertIsNone(update.schedule)
+        update, = offer_updates(self.day, self.timeline, position, settled, [], self.awards, decision - pd.Timedelta(minutes=1))
+        np.testing.assert_array_equal(update.schedule, position)
+
     def test_rolling_offer_only_uses_prior_accepted_calls_for_battery_charge(self):
         self.awards[4] = [0., 2.]
         backup, _ = self.plan()

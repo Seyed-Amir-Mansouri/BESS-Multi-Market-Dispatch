@@ -20,7 +20,7 @@ from .auction_stack import AUCTIONS, STACK_LABELS, fit_auction, replay_auction_d
 from .balancing import CAPACITY_GATE, CAPACITY_QUANTILE_FIELDS
 from .continuous_forecast_study import CALIBRATION_ARCHIVE, TRAIN_ARCHIVE, digest, reproduce_model
 from .dispatch import DELIVERY_SOC_COLUMNS, Battery, TradingCosts, battery_for_delivery, make_solver
-from .five_market_benchmark import FixedReserve, available_batches, check_continuous_fills, solve_benchmark
+from .five_market_benchmark import FixedReserve, available_batches, check_continuous_fills, replay_market_cash, solve_benchmark
 from .fundamental_history import ARCHIVE_KEY
 from .ida1 import BASELINE, AuctionAssumptions, dispatch_after_fills
 from .market import afrr_backup_deadline, afrr_capacity_times, continuous_gate
@@ -471,15 +471,18 @@ def run_replay(args, book):
             periods = pd.DatetimeIndex(rows["delivery_utc"])
             prices = forecast_recovery_prices(history, day, periods, rows["price_eur_mwh"].to_numpy(), recovery)
             decision = pd.Timestamp(afrr_backup_deadline(day.date())).tz_convert("UTC") - pd.Timedelta(minutes=5)
-            quotes, ledger = backup_offers(
-                day.date(), periods, booked["scheduled_mwh"].to_numpy(), awarded, battery, costs, prices[recovery:],
-                energy_limits, award_received_at=reserve_award_time(day),
-                position_known_at=pd.Timestamp(issue_times.at[delivery_date]), decision_at=decision,
-            )
+            position_time = pd.Timestamp(issue_times.at[delivery_date])
+            if not awarded.any() and pd.isna(position_time):
+                quotes, ledger = np.full(awarded.shape, np.nan), []
+            else:
+                quotes, ledger = backup_offers(
+                    day.date(), periods, booked["scheduled_mwh"].to_numpy(), awarded, battery, costs, prices[recovery:],
+                    energy_limits, award_received_at=reserve_award_time(day), position_known_at=position_time, decision_at=decision,
+                )
             energy_quotes.extend(ledger)
             if args.roll_energy_offers:
                 updates = offer_updates(day.date(), periods, booked["scheduled_mwh"].to_numpy(), direct_protected,
-                                        protected_orders, awarded, pd.Timestamp(issue_times.at[delivery_date]))
+                                        protected_orders, awarded, position_time)
             if args.joint_curves and delivery_date in profiles:
                 qualified = (screen["max_up_mw"], screen["max_down_mw"])
                 menus = capacity_menus(periods, capacity_books, capacity_replay, sizes, qualified, recovery, benchmark_quotes)
@@ -502,7 +505,7 @@ def run_replay(args, book):
                 activation_cases.append({**keys, **summary, "margin_eur": margin if summary["fully_delivered"] else None})
                 if energy_limits is not None:
                     filtered = effective_price_profile(profile, quotes)
-                    priced, _ = replay_profile(direct_protected, awarded, filtered, battery, costs, recovery,
+                    priced, backup_ledger = replay_profile(direct_protected, awarded, filtered, battery, costs, recovery,
                                                export_first=export_first)
                     energy_cases.append({**keys, **priced, "original_fully_delivered": summary["fully_delivered"],
                                          "original_requested_mwh": summary["requested_mwh"],
@@ -553,6 +556,18 @@ def run_replay(args, book):
                                                     "strategy_capacity_eur": receipts, "solver_capacity_eur": solution.capacity_eur,
                                                     "strategy_awarded_mw_intervals": float(awarded.sum()),
                                                     "solver_awarded_mw_intervals": solution.awarded_mw_intervals})
+                                if args.market_cash:
+                                    actual = replay_market_cash(direct_protected, capacity_eur=receipts,
+                                                                activation_eur=rolled["activation_eur"],
+                                                                imbalance_eur=rolling_ledger["imbalance_eur"].sum(),
+                                                                net_eur=policy["rolling_profit_eur"])
+                                    reference = solution.market_cash
+                                    if solution.feasible_eur is None or solution.feasible_eur < floor:
+                                        reference = actual if floor == policy["rolling_profit_eur"] else replay_market_cash(
+                                            direct_protected, capacity_eur=receipts, activation_eur=priced["activation_eur"],
+                                            imbalance_eur=backup_ledger["imbalance_eur"].sum(), net_eur=floor)
+                                    joint_cases[-1].update({f"strategy_{field}_eur": value for field, value in actual.items()})
+                                    joint_cases[-1].update({f"hindsight_{field}_eur": value for field, value in reference.items()})
                             if args.energy_price_hindsight and rolled["fully_delivered"] and priced["fully_delivered"]:
                                 price_bound, oracle = price_hindsight(direct_protected, awarded, profile, battery, costs,
                                                                       recovery, energy_limits, solver, export_first=export_first)
@@ -826,6 +841,7 @@ def main():
     parser.add_argument("--joint-capacity-forecasts", type=Path, nargs="+", help="Allow a common menu of forecast capacity quotes")
     parser.add_argument("--joint-capacity-offers", type=Path, nargs="+", help="Add quotes from both policies' saved reserve_intervals.csv files")
     parser.add_argument("--joint-fractional-lots", action="store_true", help="Relax intraday trade lots in the joint benchmark")
+    parser.add_argument("--market-cash", action="store_true", help="Save market cash for the joint benchmark and planned dispatch")
     parser.add_argument("--soc-feedback", action="store_true", help="Compare trading with simulated charge observations at each decision")
     correction = parser.add_mutually_exclusive_group()
     correction.add_argument("--corrective-trades", action="store_true", help="Test risk-reducing bids when the charge guard flags existing commitments")

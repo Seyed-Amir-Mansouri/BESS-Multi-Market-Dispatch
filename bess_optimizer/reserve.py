@@ -275,7 +275,8 @@ def run(args):
         price = rows[list(PRICE_FIELDS)].to_numpy()
         if not prior_known:
             skipped.append({"date": day.date().isoformat(), "reason": "Energy position unverified at reserve cutoff"})
-            continue
+            if not getattr(args, "retain_unconfirmed", False):
+                continue
         if not np.isfinite(price).all():
             skipped.append({"date": day.date().isoformat(), "reason": "Missing reserve price forecast"})
             continue
@@ -284,7 +285,7 @@ def run(args):
         if abs(terminal - battery.target_soc_mwh) > args.terminal_margin + 1e-6:
             skipped.append({"date": day.date().isoformat(), "reason": "Energy schedule already uses more than the terminal charge margin"})
             continue
-        last_issue = pd.concat([rows["da_available_at"], ida_published.loc[ida_submitted]]).max()
+        last_issue = pd.concat([rows["da_available_at"], ida_published.loc[ida_submitted]]).max() if prior_known else pd.NaT
         evidence = rows[["date", "delivery_utc", "scheduled_mwh", *(c for c in DELIVERY_SOC_COLUMNS if c in rows)]]
         menu = None
         if at_capacity_gate:
@@ -311,13 +312,17 @@ def run(args):
             book_audit.append({"date": day.date().isoformat(), **used})
         for minutes in args.minutes:
             audit = {} if args.solve_seconds is not None else None
-            up, down, (physical, terminal) = reserve_plan(schedule, price, battery, minutes // 15,
-                                                          args.terminal_margin, solver, allow_mode_switch=args.allow_mode_switch,
-                                                          qualified_mw=qualified, recovery_periods=args.recovery_quarters,
-                                                          repeat_fractions=duty, offer_menu=menu,
-                                                          combine_full_call=args.combined_call_guard,
-                                                          mode_specific_efficiency=args.mode_specific_efficiency,
-                                                          solve_seconds=args.solve_seconds, solve_audit=audit)
+            if prior_known:
+                up, down, (physical, terminal) = reserve_plan(
+                    schedule, price, battery, minutes // 15, args.terminal_margin, solver,
+                    allow_mode_switch=args.allow_mode_switch, qualified_mw=qualified, recovery_periods=args.recovery_quarters,
+                    repeat_fractions=duty, offer_menu=menu, combine_full_call=args.combined_call_guard,
+                    mode_specific_efficiency=args.mode_specific_efficiency, solve_seconds=args.solve_seconds, solve_audit=audit)
+            else:
+                up = down = np.zeros(len(rows), dtype=int)
+                physical, terminal = stress_margins(schedule, up, down, battery, minutes // 15, args.terminal_margin)
+                if audit is not None:
+                    audit.update(solver_status="position unconfirmed", planning_seconds=0.)
             bids = evidence.assign(duration_minutes=minutes, reserve_up_mw=up, reserve_down_mw=down)
             if menu is not None:
                 selected_quotes = quotes.copy()
@@ -383,6 +388,7 @@ def main():
     parser.add_argument("--max-up-mw", type=float, help="Site's qualified upward capacity")
     parser.add_argument("--max-down-mw", type=float, help="Site's qualified downward capacity")
     parser.add_argument("--recovery-quarters", type=int, default=0, help="Leave these final periods free of reserve awards")
+    parser.add_argument("--retain-unconfirmed", action="store_true", help="Keep energy-only days with no confirmed pre-reserve position")
     parser.add_argument("--activation-history", type=Path, help="Guard against repeated calls using prior public system activations")
     parser.add_argument("--repeat-call-quantile", type=float, default=REPEAT_CALL_QUANTILE,
                         help="Quantile of earlier activation fractions for each quarter and direction")

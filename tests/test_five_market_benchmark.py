@@ -52,6 +52,21 @@ class FiveMarketBenchmarkTest(unittest.TestCase):
                               "Continuous")
         self.assertAlmostEqual(self.plan([window]), 48.0)
 
+    def test_market_cash_matches_one_joint_solution_and_deducts_shared_wear(self):
+        zeros = np.zeros(4)
+        battery = Battery(charge_efficiency=1., discharge_efficiency=1.)
+        costs = TradingCosts(wear_eur_mwh_discharged=5.)
+        auction = TradingBatch(pd.Timestamp("2026-08-01T13:00Z"),
+                               (Opportunity(0, 1., 0., 10., 0.), Opportunity(1, 0., 1., 0., 30.)), "IDA1")
+        continuous = TradingBatch(pd.Timestamp("2026-08-01T17:00Z"),
+                                  (Opportunity(2, 1., 0., 10., 0.), Opportunity(3, 0., 1., 0., 100.)), "Continuous")
+        result = solve_benchmark(zeros, zeros, zeros, (auction, continuous), 3, 0., battery, costs,
+                                 0., self.solver, fixed_day_ahead=zeros)
+        self.assertAlmostEqual(result.market_cash["IDA1"], 20.)
+        self.assertAlmostEqual(result.market_cash["Continuous"], 90.)
+        self.assertAlmostEqual(result.market_cash["Battery costs"], -10.)
+        self.assertAlmostEqual(sum(result.market_cash.values()), result.feasible_eur)
+
     def test_full_hindsight_uses_the_same_day_ahead_fill_and_recovery_limits(self):
         battery = Battery(20, 20, 20, 10, 1., 1.)
         prices = np.tile([0., 100.], 4)
@@ -82,6 +97,8 @@ class FiveMarketBenchmarkTest(unittest.TestCase):
         self.assertAlmostEqual(timed.feasible_eur, exact.feasible_eur)
         self.assertEqual(timed.upper_eur, bound)
         self.assertTrue(timed.used_day_ahead_fallback)
+        self.assertAlmostEqual(sum(timed.market_cash.values()), timed.feasible_eur)
+        self.assertAlmostEqual(timed.market_cash["Continuous"], 0.)
 
     def test_gurobi_time_limit_can_report_a_placeholder_without_an_incumbent(self):
         result = SolverResults()
