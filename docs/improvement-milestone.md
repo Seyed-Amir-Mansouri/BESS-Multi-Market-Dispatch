@@ -88,9 +88,11 @@ automatically an upper bound on the new policy.
 
 The [registered plan](forecast-calibration-plan.json), preparation, replay and
 reporting code are ready for review. Seventeen focused tests passed. Automatic
-approval review stopped the full run because of an unverified external telemetry
-request, including after switching to a local solver and blocking Python socket
-calls. No new forecast accuracy or profit result is claimed. See the
+approval review identified PowerShell startup usage telemetry, which runs before
+the project script can disable it. The user opt-out must be present before the
+shell starts; this session is not permitted to save user environment variables.
+The original solver has been restored. No new forecast accuracy or profit result
+is claimed. See the
 [current execution status](forecast-calibration-status.md).
 
 Rebuild the report from the saved verified blocks:

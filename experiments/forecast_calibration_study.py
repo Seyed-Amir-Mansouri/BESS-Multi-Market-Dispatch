@@ -61,7 +61,7 @@ def run(args):
     known = known.set_index(["date", "export_first"])
     if not known.index.is_unique:
         raise ValueError("The control contains duplicate cases")
-    manifest = {"mode": args.mode, "start": args.start, "end": args.end, "variants": VARIANTS, "solver": "highs",
+    manifest = {"mode": args.mode, "start": args.start, "end": args.end, "variants": VARIANTS, "solver": "gurobi",
         "prepared_manifest_sha256": fingerprint(folder / "manifest.json"), "prepared_audit_sha256": fingerprint(folder / "audit.json"),
         "plan_sha256": fingerprint(PLAN), "references": {str(path): fingerprint(path) for path in references},
         "code": {str(path): fingerprint(path) for path in [Path(__file__), Path("experiments/recovery_budget_study.py"),
@@ -80,7 +80,7 @@ def run(args):
     complete = {row["date"] for row in records}
     battery, costs, auction = Battery(**settings["battery"]), TradingCosts(**settings["costs"]), AuctionAssumptions(**settings["auction_assumptions"])
     continuous = AuctionAssumptions(**{**settings["auction_assumptions"], "quote_buffer_eur_mwh": 3.})
-    solver = make_solver("highs")
+    solver = make_solver("gurobi")
     selected = {name: select_stages(stages, markets) for name, markets in VARIANTS.items()}
     days = pd.date_range(args.start, args.end)
     pilot = history = book = None
@@ -120,6 +120,8 @@ def run(args):
                 extra = {"variant": variant, "day_ahead_only_eur": float(plan.net_eur.sum())}
                 if args.mode == "auctions":
                     extra["published_control_eur"] = float(control.strategy_eur)
+                    if variant == "current" and abs(actual.net_eur.sum() - control.strategy_eur) > .02:
+                        raise RuntimeError(f"{date}: the original auction control did not reproduce")
                     daily.append(metrics(day, 2., args.mode, actual, asset, perf_counter() - start, export_first=False, **extra))
                     continue
                 common = (plan, day, study.stages, tape, recovery_premiums(history, day), asset, costs, auction,
@@ -144,6 +146,8 @@ def run(args):
                                                       "capacity_eur": 0., "activation_eur": 0., "status": "aFRR unavailable"}
                     if not case["fully_delivered"] or case["status"] == "unverified clearing":
                         raise RuntimeError("The calibrated candidate failed reserve delivery")
+                    if variant == "current" and abs(case["net_eur"] - known.loc[(date, order)].strategy_eur) > .02:
+                        raise RuntimeError(f"{date}: the original combined-market control did not reproduce")
                     daily.append(metrics(day, 2., args.mode, energy, asset, perf_counter() - start,
                         export_first=order, net_eur=case["net_eur"], energy_only_net_eur=float(energy.net_eur.sum()),
                         capacity_eur=case["capacity_eur"], activation_eur=case["activation_eur"], fully_delivered=True,

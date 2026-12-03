@@ -3,7 +3,7 @@
   "annual_dates": ["2025-11-01", "2026-10-31"],
   "joint_validation_dates": ["2026-07-01", "2026-08-31"],
   "baseline": "runs/two_day_day_ahead",
-  "execution": "Local HiGHS solves with Python socket connections disabled. Compare fixed and recent calibration under the same solver; separately report any difference from the published Gurobi baseline. Reproduce the local control at matched shorter-window boundaries.",
+  "execution": "Use the original Gurobi backend with Python socket connections disabled. Require the original fixed-forecast control to reproduce before accepting comparisons. Shell usage telemetry must be disabled before the execution shell starts.",
   "variants": {
     "current": [],
     "da_recent": ["DA"],

@@ -13,16 +13,21 @@ The preparation, replay and reporting entry points are:
 - `experiments/forecast_calibration_study.py`
 - `experiments/forecast_calibration_report.py`
 
-Automatic approval review stopped execution because it reported an HTTPS
-telemetry request to an unverified host with an unknown payload. Replacing the
-solver with local HiGHS and blocking Python socket calls did not clear the
-reported request. The source and destination remain unverified. Do not retry the
-full experiment until this is resolved.
+Automatic approval review identified PowerShell startup usage telemetry to
+`dc.services.visualstudio.com`. The shell's telemetry client was confirmed enabled
+and pointed to that destination. A process-level telemetry switch is too late to
+prevent the startup request. Python network guards also cannot stop a request
+made by the parent shell. Security checks remain enabled.
 
-The local solver also selected different frozen-forecast dispatches from the
-published solver. The study therefore uses a paired local frozen control and
-records its difference from the published baseline separately. It does not
-attribute solver-related differences to calibration.
+The documented fix is to set the user environment variable
+`POWERSHELL_TELEMETRY_OPTOUT=1` before the shell starts. This session cannot save
+user environment variables because registry access is denied. On the PC, run
+`setx POWERSHELL_TELEMETRY_OPTOUT 1` in Command Prompt, then fully close and reopen
+the execution app. Verify that a fresh process sees the opt-out before retrying.
+
+The original Gurobi solver was restored after the blocker was identified as shell
+telemetry. The original control must reproduce before a calibration comparison
+is accepted. No solver-related difference is attributed to calibration.
 
 Seventeen focused tests passed. They cover publication-time filtering, exclusion of
 the decision day's outcome, isolated market changes, matched charge boundaries,

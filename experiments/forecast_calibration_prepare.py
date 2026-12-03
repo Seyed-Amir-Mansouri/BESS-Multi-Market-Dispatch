@@ -30,7 +30,7 @@ VARIANTS = json.loads(PLAN.read_text())["variants"]
 
 
 def require_local_execution():
-    """Reject Python network I/O; the experiment uses the local HiGHS backend."""
+    """Reject Python network I/O during the local experiment."""
     def reject_network(event, arguments):
         if event in {"socket.connect", "socket.getaddrinfo", "socket.sendto"}:
             raise RuntimeError("Network I/O is disabled for this local experiment")
@@ -111,7 +111,7 @@ def prepare(args):
         return
     options = SimpleNamespace(baseline=BASELINE, start="2025-11-01", end="2026-10-31", seconds=2.)
     settings, _, auctions, imbalance, ledger, battery, auction, study, _, _, _, _ = study_inputs(
-        options, with_reserve=False, solver_name="highs")
+        options, with_reserve=False, solver_name="gurobi")
     fundamentals = pd.read_csv(INPUTS / "esios.csv")
     gas = pd.read_csv(INPUTS / "mibgas.csv")
     history = feature_frame(auctions, fundamentals, gas, as_of=Market.DAY_AHEAD)
@@ -130,16 +130,20 @@ def prepare(args):
     forward, _, forward_audit = forward_forecast((auctions, fundamentals, gas), settings, pd.DatetimeIndex(planning.delivery_utc))
     costs = TradingCosts(**settings["costs"])
     fees = auction.final_import_fee_eur_mwh
+    print("Replaying the full-year fixed-forecast DA control", flush=True)
     reproduced = simulate_da(planning, fixed, forward, ledger, battery, costs, fees, study.solver, "2025-11-01", "2026-10-31")
+    verify_control(reproduced, ledger)
     solver_difference = {column: float(np.max(np.abs(reproduced[column].to_numpy() - ledger[column].to_numpy())))
                          for column in ("imported_mwh", "exported_mwh", "soc_mwh", "net_eur")}
     solver_difference["annual_net_change_eur"] = float(reproduced.net_eur.sum() - ledger.net_eur.sum())
+    print("Replaying the full-year recently calibrated DA candidate", flush=True)
     revised = simulate_da(planning, recent, forward, ledger, battery, costs, fees, study.solver, "2025-11-01", "2026-10-31")
     annual_control = reproduced
     atomic_write(folder / "da_current_annual.csv", annual_control.to_csv(index=False).encode())
     atomic_write(folder / "da_recent_annual.csv", revised.to_csv(index=False).encode())
     summer = annual_control.loc[annual_control.date.between("2026-07-01", "2026-08-31")].reset_index(drop=True)
     opening, closing = float(summer.opening_soc_mwh.iat[0]), float(summer.target_soc_mwh.iat[-1])
+    print("Checking matched summer DA boundaries", flush=True)
     reproduced = simulate_da(planning, fixed, forward, ledger, battery, costs, fees, study.solver, "2026-07-01", "2026-08-31",
                              opening=opening, closing=closing)
     verify_control(reproduced, summer)
@@ -167,7 +171,7 @@ def prepare(args):
     write_json(folder / "settings.json", settings)
     write_json(folder / "audit.json", {"day_ahead_fit": audit, "second_day_fit": forward_audit,
         "summer_opening_soc_mwh": opening, "summer_closing_soc_mwh": closing,
-        "solver": "highs", "published_solver_difference": solver_difference,
+        "solver": "gurobi", "published_solver_difference": solver_difference,
         "day_ahead_only_profit": {"current": float(annual_control.net_eur.sum()), "recent": float(revised.net_eur.sum()),
                                   "published_gurobi": float(ledger.net_eur.sum())},
         "prepared_files": {path.name: fingerprint(path) for path in folder.iterdir() if path.name not in ("manifest.json", "audit.json")}})

@@ -1,4 +1,4 @@
-"""Summarize paired local-solver calibration replays after both windows finish."""
+"""Summarize paired calibration replays after both windows finish."""
 
 import json
 from pathlib import Path
@@ -79,9 +79,9 @@ def main():
     result = pd.concat([summary(annual), summary(joint)], ignore_index=True)
     scores = pd.read_csv(ROOT / "prepared/forecast_scores.csv")
     lines = ["# Forecast calibration study", "", "Status: complete; historical development results only.", "",
-        "All calibration comparisons use the same local HiGHS backend. Published Gurobi results are reported separately; "
-        "solver-related differences are not attributed to calibration. The fitted trees, two-day horizon, second-day point forecast, "
-        "2 MWh recovery allowance, battery limits, fees and risk weight remain fixed. Short-window boundaries share the local control's charge.", "",
+        "All calibration comparisons use the original Gurobi backend and require the fixed-forecast control to reproduce. "
+        "The fitted trees, two-day horizon, second-day point forecast, "
+        "2 MWh recovery allowance, battery limits, fees and risk weight remain fixed. Short-window boundaries share the control's charge.", "",
         "## Price forecasts", "", "| Market | Calibration | Median MAE EUR/MWh | Q10–Q90 coverage |", "|---|---|---:|---:|"]
     for row in scores.itertuples():
         lines.append(f"| {row.market} | {row.calibration} | {row.median_mae_eur_mwh:.2f} | {100 * row.q10_q90_coverage:.1f}% |")
