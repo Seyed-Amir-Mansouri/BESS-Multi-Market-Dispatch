@@ -1,0 +1,6 @@
+unlocked,relative_to,gain_lower_eur,gain_upper_eur
+recovery_only,strategy,621.4898268700136,621.521189071313
+free_ida3,recovery_only,55606.922612269096,56119.44882055817
+free_ida2_ida3,free_ida3,158374.18012569164,171811.33174904797
+free_all_auctions,free_ida2_ida3,144149.54000981187,197161.27145212976
+free_day_ahead,free_all_auctions,523161.4446285258,574981.8329638313

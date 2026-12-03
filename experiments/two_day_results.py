@@ -77,7 +77,7 @@ def day_ahead(args):
     backtest.run(SimpleNamespace(**options))
 
 
-def study_inputs(args):
+def study_inputs(args, *, with_reserve=True):
     settings = json.loads((args.baseline / "run.json").read_text())
     if settings.get("planning", {}).get("lookahead_days") != 2 or not settings["planning"]["carry_soc"]:
         raise ValueError("Select a rolling two-day baseline with a recorded overnight handoff")
@@ -112,9 +112,11 @@ def study_inputs(args):
         engine[1].options["Threads"] = 1
     benchmark[1].options["TimeLimit"] = args.seconds
     study = AnnualStudy(stages, costs, auction, solver, settings)
-    quotes = pd.read_csv(HISTORICAL / "capacity_forecast/intervals.csv")
-    quotes["delivery_utc"] = pd.to_datetime(quotes.delivery_utc, utc=True, format="mixed")
-    pilot, availability, clearings = reserve_inputs(pd.date_range(args.start, args.end), quotes.set_index("delivery_utc"))
+    pilot, availability, clearings = None, {}, {}
+    if with_reserve:
+        quotes = pd.read_csv(HISTORICAL / "capacity_forecast/intervals.csv")
+        quotes["delivery_utc"] = pd.to_datetime(quotes.delivery_utc, utc=True, format="mixed")
+        pilot, availability, clearings = reserve_inputs(pd.date_range(args.start, args.end), quotes.set_index("delivery_utc"))
     return settings, hashes, auctions, imbalance, ledger, asset, auction, study, benchmark, pilot, availability, clearings
 
 
