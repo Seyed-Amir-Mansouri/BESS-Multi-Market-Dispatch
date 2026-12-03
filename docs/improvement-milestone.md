@@ -84,6 +84,15 @@ evaluate gains after recovery costs. A new perfect-foresight capture claim for
 the broader budget needs a matched reference; the former 2 MWh oracle is not
 automatically an upper bound on the new policy.
 
+## Milestone 3: forecast calibration (execution blocked)
+
+The [registered plan](forecast-calibration-plan.json), preparation, replay and
+reporting code are ready for review. Seventeen focused tests passed. Automatic
+approval review stopped the full run because of an unverified external telemetry
+request, including after switching to a local solver and blocking Python socket
+calls. No new forecast accuracy or profit result is claimed. See the
+[current execution status](forecast-calibration-status.md).
+
 Rebuild the report from the saved verified blocks:
 
 ```powershell

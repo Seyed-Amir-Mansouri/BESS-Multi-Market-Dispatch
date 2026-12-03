@@ -1,0 +1,22 @@
+{
+  "status": "registered before replay",
+  "annual_dates": ["2025-11-01", "2026-10-31"],
+  "joint_validation_dates": ["2026-07-01", "2026-08-31"],
+  "baseline": "runs/two_day_day_ahead",
+  "execution": "Local HiGHS solves with Python socket connections disabled. Compare fixed and recent calibration under the same solver; separately report any difference from the published Gurobi baseline. Reproduce the local control at matched shorter-window boundaries.",
+  "variants": {
+    "current": [],
+    "da_recent": ["DA"],
+    "ida2_recent": ["IDA2"],
+    "ida3_recent": ["IDA3"],
+    "all_recent": ["DA", "IDA2", "IDA3"]
+  },
+  "day_ahead": "Existing rolling-offsets calibration: 21-day history, 85% recent offsets and 15% frozen offsets; frozen fitted trees; original second-day point forecast",
+  "intraday": "Existing recent calibration: 28-day history, ten complete confirmed days required, width-scaled 85% recent correction; frozen fitted trees and scenario rank paths",
+  "information": "Calibration targets must have a confirmed publication strictly before the applicable decision gate; exclude the decision day's own outcome",
+  "fixed_settings": ["two-day lookahead", "2 MWh terminal tolerance", "battery limits", "wear and fees", "risk weight", "liquidity assumptions", "capacity and activation safeguards"],
+  "joint_boundaries": "Same opening and closing charge as the frozen control; retain the normal second-day planning target; constrain the final committed day to the control target available from its frozen forecast at the same final DA gate",
+  "metrics": ["net profit", "gain EUR and percent", "worst daily profit", "worst-decile daily average", "monthly consistency", "corrective MWh", "turnover", "solve time", "price MAE", "quantile coverage"],
+  "selection": "Evaluate all five predeclared variants. A historical winner remains a development candidate until an unseen-period evaluation. No automatic default change.",
+  "reference": "The existing global DA foresight reference remains valid for DA-only dispatch. Revised auction quotes require a matched multimarket reference before claiming a new capture percentage."
+}

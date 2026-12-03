@@ -77,7 +77,7 @@ def day_ahead(args):
     backtest.run(SimpleNamespace(**options))
 
 
-def study_inputs(args, *, with_reserve=True):
+def study_inputs(args, *, with_reserve=True, solver_name="gurobi"):
     settings = json.loads((args.baseline / "run.json").read_text())
     if settings.get("planning", {}).get("lookahead_days") != 2 or not settings["planning"]["carry_soc"]:
         raise ValueError("Select a rolling two-day baseline with a recorded overnight handoff")
@@ -107,10 +107,10 @@ def study_inputs(args, *, with_reserve=True):
     if not pd.DatetimeIndex(ledger.date.unique()).equals(pd.date_range(args.start, args.end)):
         raise ValueError("The two-day baseline must cover every requested day")
     costs, asset, auction = TradingCosts(**settings["costs"]), Battery(**settings["battery"]), AuctionAssumptions(**settings["auction_assumptions"])
-    solver, benchmark = make_solver("gurobi"), make_solver("gurobi")
+    solver, benchmark = make_solver(solver_name), make_solver(solver_name)
     for engine in (solver, benchmark):
-        engine[1].options["Threads"] = 1
-    benchmark[1].options["TimeLimit"] = args.seconds
+        engine[1].options["Threads" if engine[0] == "gurobi" else "threads"] = 1
+    benchmark[1].options["TimeLimit" if benchmark[0] == "gurobi" else "time_limit"] = args.seconds
     study = AnnualStudy(stages, costs, auction, solver, settings)
     pilot, availability, clearings = None, {}, {}
     if with_reserve:
