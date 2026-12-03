@@ -191,7 +191,7 @@ def fixed_mode_call_shifts(block, capacity, reserve, battery, count, availabilit
 
 
 def guard_single_call(block, capacity, imports, exports, inventory, battery, recovery_start, *, availability,
-                      allow_mode_switch, terminal_margin_mwh):
+                      allow_mode_switch, terminal_margin_mwh, target_soc=None):
     """Protect the full nominal SOC trajectory against any one full 15-minute call."""
     count = len(inventory)
     block.loss = pyo.Var(range(count), domain=pyo.NonNegativeReals)
@@ -228,7 +228,7 @@ def guard_single_call(block, capacity, imports, exports, inventory, battery, rec
                 block.call_soc.add(block.gain[t] >= charge * down)
                 block.call_soc.add(block.gain[t] >= discharge * down - slack * (1 - block.export_mode[t]))
     last = count - 1
-    target, margin = battery.target_soc_mwh, terminal_margin_mwh
+    target, margin = battery.target_soc_mwh if target_soc is None else target_soc, terminal_margin_mwh
     block.call_soc.add(inventory[last] >= target - margin + block.loss[last])
     block.call_soc.add(inventory[last] <= target + margin - block.gain[last])
     if recovery_start:

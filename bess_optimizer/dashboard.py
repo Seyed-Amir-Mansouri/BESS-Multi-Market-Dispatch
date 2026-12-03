@@ -1760,11 +1760,15 @@ def main() -> None:
         horizontal=True, label_visibility="collapsed",
     )
     options = sorted((ROOT / "runs").glob("*/run.json"))
+    current = [path for path in options if json.loads(path.read_text(encoding="utf-8")).get("planning", {}).get("lookahead_days") == 2]
+    if current and not st.sidebar.checkbox("Include historical runs", value=False):
+        options = current
     if not options and section in ("Performance", "Dispatch", "Run details"):
         st.info("Run the day-ahead backtest to see battery performance.")
     if options and section != "Settlement":
         with st.sidebar:
-            labels = {"day_ahead": "Day-ahead · Fixed calibration", "day_ahead_rolling": "Day-ahead · Rolling calibration",
+            labels = {"two_day_day_ahead": "Day-ahead, two-day lookahead (full year)",
+                      "day_ahead": "Day-ahead · Fixed calibration", "day_ahead_rolling": "Day-ahead · Rolling calibration",
                       "ida1": REPLAY, "day_ahead_november": "Day-ahead · November holdout",
                       "ida1_recovery_november": "IDA1 recovery costs · November holdout",
                       "ida1_recovery_development": "IDA1 recovery costs · August–October development",
@@ -1781,7 +1785,7 @@ def main() -> None:
                       "rolling_continuous_august_sessions": "Rolling continuous trading · August 1–16 · Both session files",
                       "rolling_continuous_august_extended": "Rolling continuous trading · August 1–26"}
             indices = {path.parent.name: i for i, path in enumerate(options)}
-            preferred = next((indices[key] for key in ("auction_stack_november", "ida1_recovery_november", "ida1")
+            preferred = next((indices[key] for key in ("two_day_day_ahead", "day_ahead", "auction_stack_november", "ida1_recovery_november", "ida1")
                               if key in indices), 0)
             selected = st.selectbox("Backtest", options, index=preferred, key="backtest",
                                     format_func=lambda path: labels.get(path.parent.name, path.parent.name))
@@ -1796,6 +1800,35 @@ def main() -> None:
             dispatch_path = selected.parent / "dispatch.csv"
             data = read_csv(dispatch_path, dispatch_path.stat().st_mtime_ns)
         if section == "Performance":
+            summary_path = ROOT / "runs" / "two_day_results" / "summary.csv"
+            comparison_path = summary_path.with_name("comparison.csv")
+            if comparison_path.is_file():
+                with st.expander("Full-year one-day and two-day comparison", expanded=True):
+                    comparison = pd.read_csv(comparison_path)
+                    comparison["foresight_eur"] = [f"{low:,.2f}" if abs(high - low) < .02 else f"{low:,.2f}-{high:,.2f}"
+                        for low, high in zip(comparison.foresight_feasible_eur, comparison.foresight_upper_eur, strict=True)]
+                    st.dataframe(comparison[["markets", "one_day_eur", "two_day_eur", "foresight_eur",
+                                             "one_day_capture_percent", "two_day_capture_percent"]],
+                        hide_index=True, width="stretch", column_config={
+                            "markets": "Markets", "one_day_eur": st.column_config.NumberColumn("One-day (EUR)", format="%.2f"),
+                            "two_day_eur": st.column_config.NumberColumn("Two-day (EUR)", format="%.2f"),
+                            "foresight_eur": "Shared perfect foresight (EUR)",
+                            "one_day_capture_percent": "One-day capture (%)", "two_day_capture_percent": "Two-day capture (%)"})
+                    st.caption("One-day resets charge daily; two-day carries charge overnight. Both use the same dates, "
+                               "market availability, battery limits, costs and full-period foresight reference. "
+                               "Ranges cover optimization gaps and the tested aFRR activation orders.")
+            elif summary_path.is_file():
+                with st.expander("Full-year results with two-day lookahead", expanded=True):
+                    summary = pd.read_csv(summary_path)
+                    st.dataframe(summary[["markets", "strategy_eur", "foresight_feasible_eur", "foresight_upper_eur", "capture_percent"]],
+                        hide_index=True, width="stretch", column_config={
+                            "markets": "Markets", "strategy_eur": st.column_config.NumberColumn("Strategy (EUR)", format="%.2f"),
+                            "foresight_feasible_eur": st.column_config.NumberColumn("Foresight feasible (EUR)", format="%.2f"),
+                            "foresight_upper_eur": st.column_config.NumberColumn("Foresight upper bound (EUR)", format="%.2f"),
+                            "capture_percent": "Capture (%)"})
+                    st.caption("One year of delivery, with overnight charge carried between days. "
+                               "Foresight uses the same market availability, battery limits and costs. "
+                               "Ranges cover remaining optimization gaps and the tested aFRR activation orders.")
             st.caption(f"{metadata['market']} · {metadata['test_start']} to {metadata['test_end']} · "
                        f"{metadata['battery']['export_mw']:g} MW / {metadata['battery']['usable_mwh']:g} MWh")
             if rolling:
@@ -1842,7 +1875,11 @@ def main() -> None:
             fields += (("auction_stack", "continuous_recovery", "rolling_continuous") if stack else
                        ("ida1_assumptions", "ida1_recovery_model") if intraday else ("scenarios", "risk_weight"))
             st.json({key: metadata[key] for key in fields if key in metadata})
-            st.caption("State of charge returns to the initial level at the end of each delivery day.")
+            if metadata.get("planning", {}).get("carry_soc"):
+                st.caption("Two-day lookahead: commit one delivery day and carry its closing charge into the next. "
+                           "The full evaluation ends at the configured charge target.")
+            else:
+                st.caption("Historical run: its original horizon and charge-target settings are retained.")
     if section == "Auction explorer":
         auction_explorer()
     elif section == "Balancing":

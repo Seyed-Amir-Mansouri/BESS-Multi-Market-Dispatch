@@ -40,10 +40,38 @@ def asset_settings(args):
 
 
 def evaluate(frame, forecasts, predicted, battery, costs, solver, risk_weight, scenario_count, *,
-             minimum_day_ahead_fill=1., day_ahead_recovery_periods=None, final_import_fee_eur_mwh=0.):
+             minimum_day_ahead_fill=1., day_ahead_recovery_periods=None, final_import_fee_eur_mwh=0.,
+             lookahead_days=2, forward=None, evaluation_end=None, progress=False):
+    """Plan two delivery days, commit the first, and preserve its closing charge."""
+    if lookahead_days not in (1, 2):
+        raise ValueError("Lookahead must be one or two delivery days")
+    if lookahead_days == 2 and forward is None:
+        raise ValueError("Two-day planning requires forecasts made before the first day's auction")
     objective_costs = replace(costs, import_eur_mwh=costs.import_eur_mwh + final_import_fee_eur_mwh)
+    dates = pd.DatetimeIndex(frame["date"].unique()).sort_values()
+    end = pd.Timestamp(evaluation_end) if evaluation_end is not None else dates[-1]
+    evaluated = dates[dates <= end]
+    if not len(evaluated) or not dates.equals(pd.date_range(dates[0], dates[-1])):
+        raise ValueError("Planning requires contiguous delivery days")
+    if lookahead_days == 2 and end + pd.Timedelta(days=1) not in dates:
+        raise ValueError("Include the following delivery day to complete the final two-day planning window")
+    opening = dict.fromkeys(STRATEGIES, battery.initial_soc_mwh)
+    observed = frame.loc[frame.date.le(end)]
+    # This reference knows the entire evaluation window and shares only the
+    # physical starting and final charge, never the strategy's midnight targets.
+    if progress and lookahead_days == 2:
+        print("Solving the full-window day-ahead reference.", flush=True)
+    oracle = solve_dispatch(observed.price_eur_mwh.to_numpy(), observed.duration_minutes.to_numpy() / 60,
+                            battery, objective_costs, solver,
+                            minimum_day_ahead_fill=minimum_day_ahead_fill,
+                            day_ahead_recovery_periods=day_ahead_recovery_periods) if lookahead_days == 2 else None
+    oracle_offset = 0
     output = []
-    for day, rows in frame.groupby("date", sort=True):
+    groups = dict(tuple(frame.groupby("date", sort=True)))
+    for day in evaluated:
+        if progress and (day == evaluated[0] or day.day == 1):
+            print(f"Planning delivery from {day:%Y-%m-%d}.", flush=True)
+        rows = groups[day]
         rows = rows.copy()
         actual = rows["price_eur_mwh"].to_numpy()
         if not np.isfinite(actual).all():
@@ -58,11 +86,30 @@ def evaluate(frame, forecasts, predicted, battery, costs, solver, risk_weight, s
             forecasts[0].scenarios(values, quarters, scenario_count, seed),
             forecasts[1].scenarios(gas_values, quarters, scenario_count, seed),
         )
+        following = groups.get(day + pd.Timedelta(days=1)) if lookahead_days == 2 else None
+        future_hours = np.concatenate([hours, following.duration_minutes.to_numpy() / 60]) if following is not None else hours
         for strategy, paths in zip(STRATEGIES, scenarios, strict=True):
             risk = risk_weight if paths.ndim == 2 else 0.0
-            decision = solve_dispatch(paths, hours, battery, objective_costs, solver, risk_weight=risk,
-                                      minimum_day_ahead_fill=minimum_day_ahead_fill,
-                                      day_ahead_recovery_periods=day_ahead_recovery_periods)
+            start = opening[strategy] if lookahead_days == 2 else battery.initial_soc_mwh
+            asset = replace(battery, initial_soc_mwh=start, terminal_soc_mwh=battery.target_soc_mwh)
+            if oracle is not None and strategy == STRATEGIES[0]:
+                portion = slice(oracle_offset, oracle_offset + len(rows))
+                decision = replace(oracle, imported_mwh=oracle.imported_mwh[portion],
+                                   exported_mwh=oracle.exported_mwh[portion], soc_mwh=oracle.soc_mwh[portion])
+            else:
+                if following is not None:
+                    future = np.asarray(forward)[following.index]
+                    if not np.isfinite(future).all():
+                        raise ValueError("Every second-day interval needs a finite gate-safe forecast")
+                    paths = np.concatenate([paths, np.broadcast_to(future, (*paths.shape[:-1], len(future)))], axis=-1)
+                boundary = (len(rows) - 1, battery.target_soc_mwh, battery.target_soc_mwh) if following is not None and day == end else None
+                decision = solve_dispatch(paths, future_hours, asset, objective_costs, solver, risk_weight=risk,
+                                          interim_soc_bounds=boundary, minimum_day_ahead_fill=minimum_day_ahead_fill,
+                                          day_ahead_recovery_periods=day_ahead_recovery_periods)
+                decision = replace(decision, imported_mwh=decision.imported_mwh[:len(rows)],
+                                   exported_mwh=decision.exported_mwh[:len(rows)], soc_mwh=decision.soc_mwh[:len(rows)])
+            closing = float(np.clip(decision.soc_mwh[-1], 0., battery.usable_mwh))
+            opening[strategy] = closing
             net = decision.settle(actual, objective_costs, hours=hours)
             output.append(pd.DataFrame({
                 "date": rows["date"].to_numpy(), "delivery_utc": rows["delivery_utc"].to_numpy(),
@@ -71,11 +118,16 @@ def evaluate(frame, forecasts, predicted, battery, costs, solver, risk_weight, s
                 "gas_q10": gas_values[:, 2], "gas_q50": gas_values[:, 4], "gas_q90": gas_values[:, 6],
                 "imported_mwh": decision.imported_mwh, "exported_mwh": decision.exported_mwh,
                 "soc_mwh": decision.soc_mwh, "net_eur": net,
+                "opening_soc_mwh": start, "target_soc_mwh": closing,
+                "lookahead_days": lookahead_days,
+                "decision_utc": pd.Timestamp(Market.DAY_AHEAD.auction_gate(day.date())),
+                "planning_last_delivery_date": str((day + pd.Timedelta(days=lookahead_days - 1)).date()),
                 "wear_eur": wear_charges(decision.exported_mwh, hours, costs),
                 "final_import_fee_eur": decision.imported_mwh * final_import_fee_eur_mwh,
                 "da_revenue_tax_eur": decision.exported_mwh * costs.sale_tax(actual, "DA"),
                 **metered_charges(decision.imported_mwh, decision.exported_mwh, costs),
             }))
+        oracle_offset += len(rows)
     return pd.concat(output, ignore_index=True)
 
 
@@ -92,13 +144,19 @@ def run(args):
     frame["known_at"] = confirmed_prices(frame)
     one_day = pd.Timedelta(days=1)
     train, calibration, audit = published_history(frame, train_end + one_day, calibration_end + one_day)
-    test = frame.loc[frame["date"].between(test_start, test_end)].reset_index(drop=True)
+    planning_end = test_end + pd.Timedelta(days=args.lookahead_days - 1)
+    planning = frame.loc[frame["date"].between(test_start, planning_end)].reset_index(drop=True)
+    test = planning.loc[planning.date.le(test_end)].copy()
     if min(len(train), len(calibration), len(test)) == 0:
         raise ValueError("Missing input data in training, calibration, or test period")
     expected = pd.DatetimeIndex([period for day in pd.date_range(test_start, test_end)
                                  for period in Market.DAY_AHEAD.periods(day.date())])
     if not pd.DatetimeIndex(test["delivery_utc"]).equals(expected) or not test["duration_minutes"].eq(15).all():
         raise ValueError("The holdout must contain every quarter-hour delivery interval in the requested window")
+    planning_timeline = pd.DatetimeIndex([period for day in pd.date_range(test_start, planning_end)
+                                         for period in Market.DAY_AHEAD.periods(day.date())])
+    if not pd.DatetimeIndex(planning.delivery_utc).equals(planning_timeline):
+        raise ValueError("Two-day planning needs complete input coverage through the day after the evaluation ends")
     if not train["duration_minutes"].eq(15).all():
         if not args.allow_hourly_training or not train["duration_minutes"].isin((15, 60)).all():
             raise ValueError("The day-ahead model requires quarter-hour training prices unless hourly training is enabled")
@@ -117,15 +175,21 @@ def run(args):
     )
     # Preserve the frozen fit, then allow the rolling policy to use newly published results before the holdout starts.
     residual_history = frame.loc[frame["date"].gt(train_end) & frame["date"].lt(test_start)]
-    predicted = tuple(model.predict(test, residual_history, update_offsets=update_offsets) for model in forecasts)
+    predicted = tuple(model.predict(planning, residual_history, update_offsets=update_offsets) for model in forecasts)
+    forward, forward_audit = None, None
+    if args.lookahead_days == 2:
+        from .day_ahead_horizon import forward_forecast
+        forward, _, forward_audit = forward_forecast((auctions, fundamentals, gas),
+            {"train_end": args.train_end, "calibration_end": args.calibration_end}, planning_timeline)
     print(f"Forecasts fitted on {train['date'].nunique()} days. Running {test['date'].nunique()} days with {solver[0]}.", flush=True)
-    results = evaluate(test, forecasts, predicted, battery, costs, solver, args.risk_weight, args.scenarios,
+    results = evaluate(planning, forecasts, predicted, battery, costs, solver, args.risk_weight, args.scenarios,
                        minimum_day_ahead_fill=args.minimum_day_ahead_fill,
                        day_ahead_recovery_periods=args.day_ahead_recovery_periods,
-                       final_import_fee_eur_mwh=assumptions.final_import_fee_eur_mwh if assumptions else 0.)
+                       final_import_fee_eur_mwh=assumptions.final_import_fee_eur_mwh if assumptions else 0.,
+                       lookahead_days=args.lookahead_days, forward=forward, evaluation_end=test_end, progress=True)
     metrics = {}
     for name, estimate in zip(("without_gas", "with_gas"), predicted, strict=True):
-        error = test["price_eur_mwh"].to_numpy()[:, None] - estimate
+        error = test["price_eur_mwh"].to_numpy()[:, None] - estimate[:len(test)]
         metrics[name] = {
             "pinball_eur_mwh": float(np.maximum(QUANTILES * error, (QUANTILES - 1) * error).mean()),
             "median_mae_eur_mwh": float(np.abs(error[:, 4]).mean()),
@@ -139,6 +203,11 @@ def run(args):
         "price_anchor_model": anchored,
         "day_ahead_market_inputs_sha256": fingerprints,
         "published_history": audit,
+        "planning": {"lookahead_days": args.lookahead_days, "commit_days": 1,
+                     "carry_soc": args.lookahead_days == 2, "planning_end": str(planning_end.date()),
+                     "final_evaluation_soc_mwh": battery.target_soc_mwh,
+                     "second_day_forecast_history": forward_audit,
+                     "reference": "Full-window perfect foresight" if args.lookahead_days == 2 else "Daily reset perfect foresight"},
     }
     if update_offsets:
         metadata["rolling_calibration"] = {"window_days": ROLLING_WINDOW_DAYS, "history_starts_after": args.train_end,
@@ -176,7 +245,10 @@ def main():
     parser.add_argument("--train-end", default="2026-05-31")
     parser.add_argument("--calibration-end", default="2026-07-31")
     parser.add_argument("--test-start", default="2026-08-01")
-    parser.add_argument("--test-end", default="2026-10-31")
+    parser.add_argument("--test-end", default="2026-10-30",
+                        help="Last evaluated delivery date; retain the following day in the input files")
+    parser.add_argument("--lookahead-days", type=int, choices=(1, 2), default=2,
+                        help="Delivery-day planning horizon; commit one day and carry charge (default: 2)")
     parser.add_argument("--allow-hourly-training", action="store_true",
                         help="Include native hourly results in training, with actual quarter-hour calibration and evaluation")
     parser.add_argument("--asset-config", type=Path, help="JSON battery, costs, and optional auction or continuous trading assumptions")

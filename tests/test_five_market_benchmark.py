@@ -24,6 +24,15 @@ class FiveMarketBenchmarkTest(unittest.TestCase):
     def setUpClass(cls):
         cls.solver = make_solver("highs")
 
+    def test_reference_precision_keeps_the_callers_trading_options(self):
+        solver = make_solver("highs")
+        solver[1].options["primal_feasibility_tolerance"] = 1e-6
+        original = dict(solver[1].options)
+        prices = np.array([10., 20., 30.])
+        result = solve_benchmark(prices, prices, prices, (), 3, 0., Battery(), TradingCosts(), 0., solver)
+        self.assertIsNotNone(result.feasible_eur)
+        self.assertEqual(dict(solver[1].options), original)
+
     def test_market_input_hashes_allow_copies_and_reject_a_revised_csv(self):
         with TemporaryDirectory() as folder:
             auctions, esios, gas, copy = (Path(folder) / name for name in ("auctions.csv", "esios.csv", "gas.csv", "copy.csv"))
@@ -107,7 +116,7 @@ class FiveMarketBenchmarkTest(unittest.TestCase):
         result.problem.number_of_solutions = 0
         result.solution.add()
         model = Mock()
-        backend = Mock()
+        backend = Mock(options={})
         backend.solve.return_value = result
         self.assertEqual(solve_benchmark_model(model, ("gurobi", backend)), BenchmarkSolution(None, 120.))
         model.solutions.load_from.assert_not_called()
@@ -243,7 +252,7 @@ class FiveMarketBenchmarkTest(unittest.TestCase):
         results.problem.upper_bound = 250.0
         prices = np.zeros(4)
         result = solve_benchmark(prices, prices, prices, [], 3, 0, Battery(), TradingCosts(), 0,
-                                 ("highs", Mock(solve=Mock(return_value=results))), fixed_day_ahead=prices)
+                                 ("highs", Mock(options={}, solve=Mock(return_value=results))), fixed_day_ahead=prices)
         self.assertIsNone(result.feasible_eur)
         self.assertEqual(result.upper_eur, 250.0)
 

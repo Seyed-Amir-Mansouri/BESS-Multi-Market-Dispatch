@@ -2,6 +2,14 @@
 
 These commands reproduce the mainland Spain studies. Run them from the repository root with the market archives available locally.
 
+## Current default: two-day lookahead
+
+`bess_optimizer.backtest` now defaults to `--lookahead-days 2`. It plans two consecutive delivery days, commits the first day's trades, and carries the closing state of charge into the next day's opening state. The input archives must include the delivery day after `--test-end`; the default example therefore evaluates through October 30 with input files that end on October 31. Use `--lookahead-days 1` only to reproduce a daily-reset comparison.
+
+Intraday auctions, continuous trading and aFRR replays preserve the overnight target selected by the two-day day-ahead plan. The dashboard selects the current two-day annual baseline and offers older backtests through **Include historical runs**.
+
+See [two-day validation and results](two-day-results.md) for the current full-year comparisons and reproduction commands. The studies below retain their original planning policies and figures; they are historical comparisons unless they explicitly describe rolling two-day planning.
+
 ## Open the dashboard
 
 From PowerShell in the project directory:

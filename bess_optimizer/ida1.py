@@ -12,7 +12,7 @@ import pyomo.environ as pyo
 
 from .auction_history import confirmed_issues, gate_times, intraday_fit_history
 from .dispatch import (
-    Battery, Dispatch, TradingCosts, battery_model, load_solution, make_solver, power_wear_at,
+    Battery, Dispatch, TradingCosts, battery_for_delivery, battery_model, load_solution, make_solver, power_wear_at,
     relax_unprofitable_cycles, trade_profit,
 )
 from .forecast import QUANTILES, feature_frame, fit_forecast
@@ -645,9 +645,11 @@ def run(args):
     results = []
     for day, rows in test.groupby("date"):
         original = baseline.loc[rows["delivery_utc"]].reset_index()
+        delivery_battery = battery_for_delivery(battery, original)
         original["strategy"] = BASELINE
         original["final_import_fee_eur"] = original["imported_mwh"] * assumptions.final_import_fee_eur_mwh
-        original["net_eur"] -= original["final_import_fee_eur"]
+        original["net_eur"] -= original["imported_mwh"] * (
+            assumptions.final_import_fee_eur_mwh - source_metadata.get("day_ahead_final_import_fee_eur_mwh", 0.))
         dispatch = Dispatch(*(original[key].to_numpy() for key in ("imported_mwh", "exported_mwh", "soc_mwh")), solver[0])
         if not np.allclose(original["price_eur_mwh"], rows["da_price"], atol=1e-8, rtol=0):
             raise ValueError(f"{day:%Y-%m-%d}: day-ahead prices differ from the baseline archive")
@@ -661,12 +663,12 @@ def run(args):
                     volume, premiums = recovery_inputs(frame, day, rows["gate"].iloc[0], quarters)
                     paths = forecast.scenarios(quantiles, quarters, source_metadata["scenarios"], int(day.strftime("%Y%m%d")))
                     economics = estimate_bid_economics(
-                        rows["da_price"].to_numpy(), quantiles, paths, volume, premiums, battery, costs, assumptions,
+                        rows["da_price"].to_numpy(), quantiles, paths, volume, premiums, delivery_battery, costs, assumptions,
                     )
                 policies.append((RECOVERY, economics))
             results.append(original)
             for strategy, economics in policies:
-                ledger = replay_day(rows, dispatch, quantiles, battery, costs, assumptions, solver, economics)
+                ledger = replay_day(rows, dispatch, quantiles, delivery_battery, costs, assumptions, solver, economics)
                 results.append(original.assign(**ledger, strategy=strategy, ida1_q10=quantiles[:, 2],
                                                ida1_q50=quantiles[:, 4], ida1_q90=quantiles[:, 6]))
         except (ValueError, RuntimeError) as exc:

@@ -4,6 +4,7 @@ from dataclasses import dataclass, field, replace
 
 import numpy as np
 import pandas as pd
+import pyomo.environ as pyo
 
 from .market import MADRID, Market
 from .reserve import QUARTER_HOURS
@@ -80,21 +81,46 @@ def recovery_soc_bounds(battery, hours_left):
     return floor, ceiling
 
 
-def clamp_recovery_soc(rules, proposed, actual, below, above, battery, hours_left, max_change):
+def clamp_recovery_soc(rules, proposed, actual, below, above, battery, hours_left, max_change, *, target_soc=None):
     """Keep the scheduled SOC change unless reaching the target requires a correction."""
-    floor, ceiling = recovery_soc_bounds(battery, hours_left)
-    actual.setlb(floor)
-    actual.setub(ceiling)
-    if floor == ceiling:
-        below.fix(0)
-        above.fix(0)
-        return
+    if target_soc is None:
+        floor, ceiling = recovery_soc_bounds(battery, hours_left)
+        actual.setlb(floor)
+        actual.setub(ceiling)
+        if floor == ceiling:
+            below.fix(0)
+            above.fix(0)
+            return
+    else:
+        # The linked hindsight chooses its midnight inventory. Linearize the
+        # exact same reachable interval and projection used in physical replay.
+        parent = rules.parent_block()
+        bounds = pyo.Block(concrete=True)
+        parent.add_component(f"recovery_bounds_{len(rules)}", bounds)
+        bounds.floor = pyo.Var(bounds=(0., battery.usable_mwh))
+        bounds.ceiling = pyo.Var(bounds=(0., battery.usable_mwh))
+        bounds.positive = pyo.Var(domain=pyo.Binary)
+        bounds.capped = pyo.Var(domain=pyo.Binary)
+        lower = target_soc - hours_left * battery.import_mw * battery.charge_efficiency
+        upper = target_soc + hours_left * battery.export_mw / battery.discharge_efficiency
+        big = battery.usable_mwh + hours_left * max(battery.import_mw, battery.export_mw) / battery.discharge_efficiency
+        floor, ceiling = bounds.floor, bounds.ceiling
+        rules.add(floor >= lower)
+        rules.add(floor <= battery.usable_mwh * bounds.positive)
+        rules.add(floor <= lower + big * (1 - bounds.positive))
+        rules.add(ceiling <= upper)
+        rules.add(ceiling >= battery.usable_mwh * bounds.capped)
+        rules.add(ceiling >= upper - big * bounds.capped)
+        rules.add(actual >= floor)
+        rules.add(actual <= ceiling)
     big = battery.usable_mwh + max_change
     rules.add(below + above <= 1)
     rules.add(actual - proposed >= -big * above)
     rules.add(actual - proposed <= big * below)
-    rules.add(actual <= floor + (ceiling - floor) * (1 - below))
-    rules.add(actual >= ceiling - (ceiling - floor) * (1 - above))
+    # A constant bound keeps the linked target formulation linear.
+    span = ceiling - floor if target_soc is None else battery.usable_mwh
+    rules.add(actual <= floor + span * (1 - below))
+    rules.add(actual >= ceiling - span * (1 - above))
 
 
 def activation_dispatch(schedule, awards, fractions, battery, recovery_start, *, export_first, power_wear=None):

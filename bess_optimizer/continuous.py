@@ -13,7 +13,7 @@ import numpy as np
 import pandas as pd
 
 from .auction_stack import STACK_LABELS, settle
-from .dispatch import Battery, TradingCosts, make_solver
+from .dispatch import Battery, TradingCosts, battery_for_delivery, make_solver
 from .ida1 import AuctionAssumptions, scheduled_dispatch
 from .market import MADRID, continuous_gate
 from .omie import atomic_write
@@ -183,7 +183,7 @@ def main():
     timelines = {day: pd.DatetimeIndex(rows["delivery_utc"]) for day, rows in days.items()}
     results = []
     for day, trades in read_trades(args.archive, timelines, near_gate=args.near_gate):
-        results.append(recover(days[day], trades, battery, costs, assumptions, solver,
+        results.append(recover(days[day], trades, battery_for_delivery(battery, days[day]), costs, assumptions, solver,
                                args.limit_buffer, args.share, args.slippage, near_gate=args.near_gate))
     if not results:
         raise ValueError("The transaction archive contains no overlapping auction days")

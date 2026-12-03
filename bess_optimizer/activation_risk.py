@@ -70,7 +70,8 @@ def fixed_mode_charge_rates(position, battery):
 
 
 def protect_repeated_calls(block, soc, up, down, fractions, battery, terminal_margin, recovery_start, *,
-                           combine_full_call=False, allow_mode_switch=False, full_call_shifts=None):
+                           combine_full_call=False, allow_mode_switch=False, full_call_shifts=None, target_soc=None,
+                           opening_soc=None):
     """Keep charge available for cumulative same-direction calls across the day."""
     count = len(soc)
     fraction = validate_fractions(fractions, count)
@@ -81,7 +82,7 @@ def protect_repeated_calls(block, soc, up, down, fractions, battery, terminal_ma
     if combine_full_call:
         block.extra_call = pyo.Var(range(count), range(2), domain=pyo.NonNegativeReals)
     block.repeat_limits = pyo.ConstraintList()
-    target = battery.target_soc_mwh
+    target = battery.target_soc_mwh if target_soc is None else target_soc
     for t in range(count):
         loss, gain = block.cumulative[t, 0], block.cumulative[t, 1]
         for side, shifts in enumerate(full_call_shifts):
@@ -99,7 +100,7 @@ def protect_repeated_calls(block, soc, up, down, fractions, battery, terminal_ma
         block.repeat_limits.add(soc[t] <= battery.usable_mwh - physical_gain)
         if combine_full_call and allow_mode_switch:
             # A reversal can reach an extreme before the end-of-quarter charge.
-            opening = soc[t - 1] if t else battery.initial_soc_mwh
+            opening = soc[t - 1] if t else battery.initial_soc_mwh if opening_soc is None else opening_soc
             block.repeat_limits.add(opening >= physical_loss)
             block.repeat_limits.add(opening <= battery.usable_mwh - physical_gain)
         if t == count - 1:

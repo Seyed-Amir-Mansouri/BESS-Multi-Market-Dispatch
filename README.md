@@ -4,7 +4,7 @@ How much should a battery commit in the day-ahead auction? How much capacity sho
 
 The reference case is a 20 MW / 40 MWh battery in mainland Spain. You can change the battery size, efficiency, charging limits, wear costs, and applicable fees and taxes. The current market rules and data adapters are for Spain. Other regions need their own data and market rules.
 
-The optimizer supports day-ahead, IDA1–3, continuous intraday, and aFRR capacity and balancing energy. Full-year historical backtests captured **89.5% of perfect-foresight net profit in day-ahead trading** and **60.3–61.7% across day-ahead and the three intraday auctions**, with additional combined replays incorporating continuous trading and aFRR.
+The optimizer supports day-ahead, IDA1-3, continuous intraday, and aFRR capacity and balancing energy. Full-year historical backtests with rolling two-day lookahead captured **85.8% of perfect-foresight net profit in day-ahead trading** and **58.5-61.9% across day-ahead and the three intraday auctions**, with additional combined replays incorporating continuous trading and aFRR.
 
 ## Markets covered
 

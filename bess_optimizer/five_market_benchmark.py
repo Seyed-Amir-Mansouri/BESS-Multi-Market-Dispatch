@@ -211,7 +211,7 @@ def check_continuous_fills(day, timeline, baseline, delivered, batches, orders, 
         raise ValueError(f"{day:%Y-%m-%d}: calibrated order fills do not reconcile to the benchmark's starting position")
 
 
-def reserve_meter(model, t, scheduled, fractions, calls, export_first, battery, costs):
+def reserve_meter(model, t, scheduled, fractions, calls, export_first, battery, costs, *, opening_soc=None):
     up, down = fractions
     sequence = [(up, calls[0]), (max(0., 1 - up - down), 0.), (down, -calls[1])]
     if not export_first:
@@ -224,7 +224,7 @@ def reserve_meter(model, t, scheduled, fractions, calls, export_first, battery, 
     add_power_wear(block, block.discharge, [fraction * .25 for fraction, _ in segments], costs)
     block.charging = pyo.Var(block.segment, domain=pyo.Binary)
     block.balance = pyo.ConstraintList()
-    soc = model.soc[t - 1] if t else battery.initial_soc_mwh
+    soc = model.soc[t - 1] if t else battery.initial_soc_mwh if opening_soc is None else opening_soc
     for index, (fraction, delta_mw) in enumerate(segments):
         duration = fraction * 0.25
         charge, discharge = block.charge[index], block.discharge[index]
@@ -249,8 +249,8 @@ def build_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
         raise ValueError("Variable charge endpoints require a free day-ahead schedule")
     if joint_reserve is not None and (fixed_reserve is not None or fixed_day_ahead is not None
             or any(t >= recovery_start for t, _ in joint_reserve.menus)
-            or opening_bounds is not None or closing_bounds is not None):
-        raise ValueError("Joint capacity hindsight needs free energy bids, known charge endpoints and reserve-free recovery")
+            ):
+        raise ValueError("Joint capacity hindsight needs free energy bids and reserve-free recovery")
     if revisable_overnight_bounds is not None:
         low_soc, high_soc = revisable_overnight_bounds
         if (any(stage is not None for stage in (fixed_day_ahead, fixed_reserve, joint_reserve))
@@ -327,7 +327,8 @@ def build_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
                 protect_repeated_calls(block, inventory, up, down, joint_reserve.repeat_fractions,
                                        battery, joint_reserve.terminal_margin_mwh, recovery_start,
                                        combine_full_call=joint_reserve.combine_full_call,
-                                       allow_mode_switch=joint_reserve.allow_mode_switch, full_call_shifts=shifts)
+                                       allow_mode_switch=joint_reserve.allow_mode_switch, full_call_shifts=shifts,
+                                       target_soc=target, opening_soc=opening)
 
         def before_awards():
             positions = {t: exports[t] - imports[t] for t in reserve_periods}
@@ -336,7 +337,7 @@ def build_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
                            availability="offered", allow_mode_switch=joint_reserve.allow_mode_switch)
             guard_single_call(model.reserve_gate, model.capacity, imports, exports, inventory, battery, recovery_start,
                               availability="offered", allow_mode_switch=joint_reserve.allow_mode_switch,
-                              terminal_margin_mwh=joint_reserve.terminal_margin_mwh)
+                              terminal_margin_mwh=joint_reserve.terminal_margin_mwh, target_soc=target)
             protect_repeat(model.reserve_gate, "offered")
             model.reserve_gate.pending = pyo.ConstraintList()
             for t, side in joint_reserve.menus:
@@ -472,7 +473,7 @@ def build_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
                        availability="award", allow_mode_switch=joint_reserve.allow_mode_switch)
         guard_single_call(model.reserve_delivery, model.capacity, imports, exports, inventory, battery, recovery_start,
                           availability="award", allow_mode_switch=joint_reserve.allow_mode_switch,
-                          terminal_margin_mwh=joint_reserve.terminal_margin_mwh)
+                          terminal_margin_mwh=joint_reserve.terminal_margin_mwh, target_soc=target)
         protect_repeat(model.reserve_delivery, "award")
     # Always close physical delivery at the target SOC. Allow only real imbalance in the recovery window.
     late = range(recovery_start, periods)
@@ -511,14 +512,15 @@ def build_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
                             - exports[t] / battery.discharge_efficiency)
                 max_change = max(max_buy * battery.charge_efficiency, max_sell / battery.discharge_efficiency)
                 clamp_recovery_soc(model.delivery, proposed, model.soc[t], model.recovery_below[t], model.recovery_above[t],
-                                   battery, (periods - t - 1) * hours[t], max_change)
+                                   battery, (periods - t - 1) * hours[t], max_change,
+                                   target_soc=target if closing_bounds is not None else None)
         elif fixed_reserve is not None and t in model.activation:
             activation_wear[t] = reserve_meter(model, t, scheduled, fixed_reserve.fractions[t], fixed_reserve.award_mw[t],
                                                 fixed_reserve.export_first, battery, costs)
         elif joint_reserve is not None and t in model.activation:
             calls = [model.capacity[t, side].call if (t, side) in model.capacity else 0. for side in range(2)]
             activation_wear[t] = reserve_meter(model, t, scheduled, joint_reserve.fractions[t], calls,
-                                                joint_reserve.export_first, battery, costs)
+                                                joint_reserve.export_first, battery, costs, opening_soc=opening)
         else:
             model.delivery.add(metered == scheduled)
     market_cash["aFRR energy"] = activation_income
@@ -537,7 +539,18 @@ def build_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
 
 def solve_benchmark_model(model, solver, *, known_upper_eur=None):
     name, backend = solver
-    result = backend.solve(model, load_solutions=False)
+    # Reference incumbents must pass the independent 1e-7 MWh activation audit,
+    # including empty/full overnight boundaries. Restore the caller's options
+    # so these reference tolerances do not change its trading solves.
+    precise = {"FeasibilityTol": 1e-9, "IntFeasTol": 1e-9} if name == "gurobi" else {
+        "primal_feasibility_tolerance": 1e-9, "mip_feasibility_tolerance": 1e-9}
+    original = dict(backend.options)
+    try:
+        result = backend.solve(model, load_solutions=False, options=precise)
+    finally:
+        # Some persistent adapters retain per-call options in their config.
+        backend.options.clear()
+        backend.options.update(original)
     termination = result.solver.termination_condition
     if termination not in (pyo.TerminationCondition.optimal, pyo.TerminationCondition.maxTimeLimit):
         raise RuntimeError(f"{name} returned {termination} while solving the hindsight benchmark")
@@ -631,7 +644,11 @@ def solve_benchmark(prices, up, down, batches, recovery_start, tolerance, batter
         proceeds = cash[["activation_eur", "imbalance_eur", "grid_charge_eur", "energy_tax_eur", "wear_eur"]].sum().to_numpy()
         value = pyo.value(model.energy_and_capacity_eur) + proceeds @ [1, 1, -1, -1, -1] - import_fee * np.maximum(-schedule, 0).sum()
         if not audit["fully_delivered"] or abs(value - result.feasible_eur) > .02:
-            raise RuntimeError("The joint hindsight schedule did not reproduce delivery and cash in replay")
+            raise RuntimeError("The joint hindsight schedule did not reproduce delivery and cash in replay: "
+                               f"cash difference={value - result.feasible_eur:.8f}, "
+                               f"missed MWh={audit['missed_mwh']:.9f}, "
+                               f"terminal error MWh={audit['terminal_error_mwh']:.9f}, "
+                               f"pre-recovery deviation MWh={audit['pre_recovery_deviation_mwh']:.9f}")
         return replace(result, capacity_eur=sum(float(pyo.value(block.cash)) for block in model.capacity.values()),
                        awarded_mw_intervals=float(awards.sum()))
     return result

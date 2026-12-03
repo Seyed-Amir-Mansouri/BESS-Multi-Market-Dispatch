@@ -12,7 +12,7 @@ import pyomo.environ as pyo
 from .auction_calibration import rolling_quantiles
 from .auction_history import confirmed_issues, gate_times, intraday_fit_history, report_times
 from .dispatch import (
-    Battery, TradingCosts, add_day_ahead_fill_guard, battery_model, load_solution, make_solver, power_wear_at, solve_dispatch,
+    Battery, TradingCosts, add_day_ahead_fill_guard, battery_for_delivery, battery_model, load_solution, make_solver, power_wear_at, solve_dispatch,
 )
 from .forecast import QUANTILES, fit_forecast
 from .fundamental_history import coverage, saved_archive
@@ -493,16 +493,17 @@ def run(args):
     oracle_costs = replace(costs, import_eur_mwh=costs.import_eur_mwh + assumptions.final_import_fee_eur_mwh)
     for day, original in baseline.sort_values("delivery_utc").groupby("date"):
         rows = original.join(archive, on="delivery_utc", validate="one_to_one").reset_index(drop=True)
+        delivery_battery = battery_for_delivery(battery, rows)
         timeline = pd.DatetimeIndex(rows["delivery_utc"])
         prices = rows["price_eur_mwh"].to_numpy()
         hours = rows["duration_minutes"].to_numpy() / 60
-        results.extend(replay_auction_day(rows, stages, day, battery, costs, assumptions, solver, args.risk_weight,
+        results.extend(replay_auction_day(rows, stages, day, delivery_battery, costs, assumptions, solver, args.risk_weight,
                                           args.max_terminal_error_mwh,
                                           quote_quantiles=ADAPTIVE_QUOTE_QUANTILES if args.adaptive_quotes else (),
                                           quote_seconds=args.quote_seconds))
-        hindsight = solve_dispatch(prices, hours, battery, oracle_costs, solver, **guard_options)
+        hindsight = solve_dispatch(prices, hours, delivery_battery, oracle_costs, solver, **guard_options)
         oracle_eur += float(hindsight.settle(prices, oracle_costs, hours=hours).sum())
-        auction_oracle_eur += auction_oracle(prices, timeline, stages, day, battery, costs, assumptions, solver, **guard_options)
+        auction_oracle_eur += auction_oracle(prices, timeline, stages, day, delivery_battery, costs, assumptions, solver, **guard_options)
     output = pd.concat(results, ignore_index=True)
     metadata = {**settings, "market": "Sequential auction replay", "solver": solver[0],
                 "auction_market_inputs_sha256": fingerprints,
@@ -513,6 +514,7 @@ def run(args):
                 "auction_stack": {"strategies": [*reversed(STACK_LABELS), BASELINE], "risk_weight": args.risk_weight,
                                   "assumptions": asdict(assumptions), "day_ahead_oracle_eur": oracle_eur,
                                   "auction_oracle_eur": auction_oracle_eur,
+                                  "oracle_charge_targets": "Conditional on the recorded day-ahead overnight commitments",
                                   "quote_quantiles": ADAPTIVE_QUOTE_QUANTILES if args.adaptive_quotes else (),
                                   "quote_seconds": args.quote_seconds,
                                   "max_terminal_error_mwh": args.max_terminal_error_mwh}}

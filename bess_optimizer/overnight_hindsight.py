@@ -20,6 +20,8 @@ from .five_market_benchmark import TradingBatch, available_batches, build_benchm
 from .ida1 import AuctionAssumptions, BASELINE
 from .market import Market, continuous_gate
 from .omie import atomic_write
+from .reserve import stress_margins
+from .reserve_activation import activation_ledger
 from .rolling_continuous import CALIBRATED, RECENT, archive_days, read_tape
 
 
@@ -35,6 +37,7 @@ class DeliveryDay:
     closing_mwh: float
     net_eur: float
     revisable_overnight_bounds: tuple[float, float] | None = None
+    joint_reserve: object | None = None
 
 
 def linked_model(days, bounds, battery, costs, fee, tolerance, solver, *, fractional_lots=False,
@@ -51,6 +54,7 @@ def linked_model(days, bounds, battery, costs, fee, tolerance, solver, *, fracti
             opening_bounds=bounds if i or opening_mark is not None else None,
             closing_bounds=bounds if i < len(days) - 1 or closing_mark is not None else None,
             revisable_overnight_bounds=day.revisable_overnight_bounds,
+            joint_reserve=day.joint_reserve,
         )
         model.day[i].transfer_attributes_from(block)
         if i:
@@ -65,27 +69,92 @@ def linked_model(days, bounds, battery, costs, fee, tolerance, solver, *, fracti
     return model
 
 
+def verify_linked_delivery(model, days, battery, costs, fee):
+    """Reconstruct linked physical charge and aFRR cash outside the solver model."""
+    previous = None
+    for i, day in enumerate(days):
+        block = model.day[i]
+        opening = float(pyo.value(block.opening_soc)) if hasattr(block, "opening_soc") else day.opening_mwh
+        charge, discharge, inventory = (np.array([pyo.value(v[t]) for t in block.period])
+                                        for v in (block.charge, block.discharge, block.soc))
+        closing = float(inventory[-1])
+        asset = replace(battery, initial_soc_mwh=opening, terminal_soc_mwh=closing)
+        reconstructed = opening + np.cumsum(charge * asset.charge_efficiency - discharge / asset.discharge_efficiency)
+        plain = [t for t in block.period if not hasattr(block, "activation") or t not in block.activation]
+        if (previous is not None and abs(opening - previous) > 1e-6
+                or not np.allclose(inventory, reconstructed, atol=1e-5, rtol=0)
+                or charge.min() < -1e-6 or discharge.min() < -1e-6
+                or charge.max() > asset.import_mw / 4 + 1e-6 or discharge.max() > asset.export_mw / 4 + 1e-6
+                or (plain and np.minimum(charge[plain], discharge[plain]).max() > 1e-6)
+                or inventory.min() < -1e-6 or inventory.max() > asset.usable_mwh + 1e-6):
+            overlap = float(np.minimum(charge[plain], discharge[plain]).max()) if plain else 0.
+            raise RuntimeError(f"{day.date:%Y-%m-%d}: linked hindsight failed physical charge verification: "
+                               f"inventory difference={np.max(np.abs(inventory - reconstructed)):.9f}, "
+                               f"handoff difference={opening - previous if previous is not None else 0.:.9f}, "
+                               f"simultaneous charge/discharge MWh={overlap:.9f}")
+        previous = closing
+        reserve = day.joint_reserve
+        if reserve is None:
+            continue
+        position = np.array([pyo.value(block.nominal[t]) for t in block.period])
+        pre_award = np.array([pyo.value(block.reserve_gate.nominal[t]) for t in block.period])
+        awards, offered, fractions = (np.zeros((len(position), 2)) for _ in range(3))
+        for (t, side), bid in block.capacity.items():
+            offered[t, side] = round(pyo.value(bid.offered))
+            awards[t, side] = round(pyo.value(bid.award))
+            if awards[t, side] > 0 and pyo.value(bid.call) > .5:
+                fractions[t, side] = reserve.fractions[t, side]
+        for schedule, obligations in ((pre_award, offered), (position, awards)):
+            if min(stress_margins(schedule, *obligations.T, asset, 1, reserve.terminal_margin_mwh)) < -1e-5:
+                raise RuntimeError(f"{day.date:%Y-%m-%d}: linked hindsight failed its full-call check")
+        rows = pd.DataFrame({"delivery_utc": range(len(position)), "scheduled_mwh": position,
+                             "imbalance_up": day.imbalance_up, "imbalance_down": day.imbalance_down})
+        audit, cash = activation_ledger(rows, awards, (fractions, reserve.rates), asset, costs, day.recovery_start,
+                                       export_first=reserve.export_first)
+        changes = cash[["activation_eur", "imbalance_eur", "grid_charge_eur", "energy_tax_eur", "wear_eur"]].sum().to_numpy()
+        reconstructed_net = pyo.value(block.energy_and_capacity_eur) + changes @ [1, 1, -1, -1, -1] - fee * np.maximum(-position, 0).sum()
+        if not audit["fully_delivered"] or abs(reconstructed_net - pyo.value(block.net_eur)) > .02:
+            raise RuntimeError(f"{day.date:%Y-%m-%d}: linked hindsight failed its activation and cash replay")
+
+
 def compare(days, block_days, bounds, battery, costs, fee, tolerance, solver, *, fractional_lots=False,
-            opening_mark=None, closing_mark=None):
+            opening_mark=None, closing_mark=None, checkpoint=None):
     """Join feasible blocks and sum dual bounds with canceling boundary charges."""
     cuts = {i: float(np.median(days[i].prices[:16])) * battery.discharge_efficiency
             for i in range(block_days, len(days), block_days)}
     cuts[0], cuts[len(days)] = opening_mark, closing_mark
     records = []
+    saved = pd.read_csv(checkpoint).to_dict("records") if checkpoint is not None and checkpoint.is_file() else []
+    saved = {row["first"]: row for row in saved}
     shared = (bounds, battery, costs, fee, tolerance, solver)
     for start in range(0, len(days), block_days):
         stop = min(len(days), start + block_days)
         window = days[start:stop]
         left, right = cuts.get(start), cuts.get(stop)
         observed = sum(day.net_eur for day in window)
+        first, last = window[0].date.date().isoformat(), window[-1].date.date().isoformat()
+        if first in saved:
+            row = saved[first]
+            matches = lambda a, b: (pd.isna(a) and pd.isna(b)) or (not pd.isna(a) and not pd.isna(b) and abs(a - b) < 1e-8)
+            if (row["last"] != last or abs(row["strategy_eur"] - observed) > .02
+                    or not matches(row["opening_mark_eur_mwh"], left) or not matches(row["closing_mark_eur_mwh"], right)
+                    or abs(row["opening_soc_mwh"] - window[0].opening_mwh) > 1e-6
+                    or abs(row["closing_soc_mwh"] - window[-1].closing_mwh) > 1e-6):
+                raise ValueError("Linked reference checkpoint differs from the requested replay")
+            records.append(row)
+            print(f"Restored linked reference {first} to {last}", flush=True)
+            continue
         model = linked_model(window, *shared, fractional_lots=fractional_lots)
         feasible = solve_benchmark_model(model, solver)
+        if feasible.feasible_eur is not None:
+            verify_linked_delivery(model, window, battery, costs, fee)
         lower = max(observed, feasible.feasible_eur) if feasible.feasible_eur is not None else observed
         if lower < feasible.upper_eur - .02 and any(day.batches for day in window):
             # The simpler plan can find a better profit floor when the full solve hits its time limit.
             base = linked_model([replace(day, batches=()) for day in window], *shared, fractional_lots=fractional_lots)
             day_ahead = solve_benchmark_model(base, solver).feasible_eur
             if day_ahead is not None:
+                verify_linked_delivery(base, window, battery, costs, fee)
                 lower = max(lower, day_ahead)
         if feasible.upper_eur < lower - .02:
             raise RuntimeError(f"{window[0].date:%Y-%m-%d}: hindsight excludes the reference trades")
@@ -102,6 +171,8 @@ def compare(days, block_days, bounds, battery, costs, fee, tolerance, solver, *,
                         "strategy_eur": observed, "hindsight_feasible_eur": lower, "priced_upper_eur": upper,
                         "opening_mark_eur_mwh": left, "closing_mark_eur_mwh": right,
                         "opening_soc_mwh": window[0].opening_mwh, "closing_soc_mwh": window[-1].closing_mwh})
+        if checkpoint is not None:
+            atomic_write(checkpoint, pd.DataFrame(records).to_csv(index=False).encode())
         print(f"{window[0].date:%Y-%m-%d} to {window[-1].date:%Y-%m-%d} linked, feasible profit €{lower:.2f}", flush=True)
     return pd.DataFrame(records)
 

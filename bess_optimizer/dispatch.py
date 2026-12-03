@@ -332,7 +332,8 @@ def solve_dispatch(
         cash_prices = add_cash_limit(model, model, cash_limit, tail_probability, costs)
         if cash_prices.shape[1] >= len(hours):
             raise ValueError("Cash limit must cover less than the full horizon")
-    if risk_weight or cash_limit is not None or forecast_group_sizes is not None:
+    if (risk_weight or cash_limit is not None or forecast_group_sizes is not None
+            or continuation_eur_per_mwh is None and minimum_day_ahead_fill == 1.):
         minimum = prices.min(axis=0)
         if cash_limit is not None:
             prefix = cash_prices.shape[1]
