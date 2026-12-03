@@ -1,0 +1,15 @@
+{
+  "status": "registered before replay",
+  "baseline": "runs/two_day_day_ahead",
+  "annual_dates": ["2025-11-01", "2026-10-31"],
+  "joint_validation_dates": ["2026-07-01", "2026-08-31"],
+  "late_recovery_budgets_mwh": [2, 4, 6],
+  "ida1_tolerance_mwh": 2,
+  "awarded_reserve_protection": "Keep the current reserve buffer and activation checks",
+  "changed_decisions": "Later auctions and unreserved continuous orders may use the selected recovery budget",
+  "unchanged": ["two-day DA commitments", "overnight SOC targets", "forecasts", "quote rules", "liquidity caps", "fees", "risk weight"],
+  "checks": ["independent buy-only and sell-only fills", "physical power and SOC", "reachable closing target", "cash and observed fills", "overnight handoffs", "aFRR delivery under both activation orders"],
+  "metrics": ["net profit", "gain EUR and percent", "worst daily profit", "worst-decile daily profit", "monthly consistency", "corrective MWh", "turnover", "solve time"],
+  "promotion": "No automatic default change; require repeatable gains after costs, acceptable downside and a genuinely unseen evaluation",
+  "benchmark": "Do not reuse the former 2 MWh hindsight reference as a proven bound on a broader recovery budget"
+}

@@ -45,7 +45,19 @@ changing those targets. Realized prices and fills are diagnostic inputs only.
 - Report monthly results and an explicit next experiment based on the findings.
 - Leave `bess_optimizer/reconcile_settlement.py` and the default policy unchanged.
 
-## Following milestone: recovery-aware auction bidding
+## Milestone 2: recovery-aware auction bidding (complete)
+
+The registered 2, 4 and 6 MWh policies were tested on the full year, followed by
+62 combined-market dates in July and August. Actual annual auction profit rose
+by EUR 1,768.34 (0.1165%) with 4 MWh and EUR 3,081.74 (0.2030%) with 6 MWh.
+The combined-market gains were EUR 103.07 and EUR 150.77 respectively. Both
+activation orders gave the same paired gains. The combined-market improvement
+was concentrated on two dates and was zero on aFRR-eligible dates.
+
+The 2 MWh default remains unchanged. See [the results](recovery-budget-results.md)
+and the immutable [registered plan](recovery-budget-plan.json). Physical charge,
+independent fills, daily cash, chronology, closing targets and applicable reserve
+delivery were checked before the results were aggregated.
 
 Test a deployable change against this control after the diagnostics identify its
 target. Reuse existing forecast recalibration, continuation-value and overnight
@@ -54,7 +66,8 @@ with independent fill and delivery protections, daily loss risk and solve time.
 Historical development results do not replace a genuinely unseen evaluation.
 Continuous and aFRR require separate matched execution and activation studies.
 
-Start with predeclared terminal tolerances of 2 MWh (control), 4 MWh and 6 MWh.
+The tested late-stage terminal tolerances were 2 MWh (control), 4 MWh and 6 MWh.
+IDA1 and awarded reserve retained their original 2 MWh protection.
 Keep the DA schedule, overnight charge commitments, fees, quote choices and
 liquidity assumptions fixed. Preserve worst-case physical feasibility for
 independent fills and reachability of the closing target; include the actual
@@ -63,6 +76,13 @@ same year, then validate any candidate with continuous and aFRR enabled on
 matching verified dates. Report total net profit, corrective MWh, daily and
 worst-decile losses, turnover, monthly consistency and solve time. These dates
 are development data; no historical winner becomes the default automatically.
+
+The next development milestone is decision-time forecast calibration and
+accepted-fill economics. Compare the existing calibration options before
+introducing another predictor, retain the present physical protections, and
+evaluate gains after recovery costs. A new perfect-foresight capture claim for
+the broader budget needs a matched reference; the former 2 MWh oracle is not
+automatically an upper bound on the new policy.
 
 Rebuild the report from the saved verified blocks:
 
