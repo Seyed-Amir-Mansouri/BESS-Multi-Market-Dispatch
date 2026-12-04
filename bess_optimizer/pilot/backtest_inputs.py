@@ -53,12 +53,30 @@ class BacktestRequest:
     reserve_prices: Path | None = None
     reserve_curves: Path | None = None
     reserve_activation: Path | None = None
+    forecast_version: Path | None = None
+    saved_calibration_end: date | None = None
 
     @classmethod
     def parse(cls, raw, base):
         data = dict(raw)
         if data.pop("version") != 1:
             raise ValueError("Unsupported owner backtest request version")
+        data.pop("saved_calibration_end", None)
+        if data.get("forecast_version"):
+            from .forecast_models import load_manifest
+
+            folder = (base / data["forecast_version"]).resolve()
+            manifest = load_manifest(folder)
+            calibration_end = date.fromisoformat(manifest["calibration_end"])
+            earliest = max(date.fromisoformat(manifest["first_delivery_date"]), calibration_end + ONE_DAY)
+            data.update(forecast_version=folder, history_start=manifest["history_start"], train_end=manifest["train_end"],
+                        saved_calibration_end=calibration_end)
+            if date.fromisoformat(data["start"]) < earliest:
+                raise BacktestError("The saved forecast version uses data from this backtest period.",
+                                    f"Start on or after {earliest}, choose an earlier version, "
+                                    "or select Fit for these backtest dates.")
+        else:
+            data["forecast_version"] = None
         for field in ("history_start", "train_end", "start", "end"):
             data[field] = date.fromisoformat(data[field])
         for field in ("trades", "reserve_prices", "reserve_curves", "reserve_activation"):
@@ -84,7 +102,7 @@ class BacktestRequest:
             raise ValueError("Quarter-hour backtesting starts on 2025-10-01")
         if (request.train_end - request.history_start).days < MIN_TRAINING_DAYS - 1:
             raise BacktestError("Training history is too short.", f"Move Training starts earlier so the period contains at least {MIN_TRAINING_DAYS} calendar days.")
-        if (request.start - request.train_end).days <= MIN_CALIBRATION_DAYS:
+        if (request.calibration_end - request.train_end).days < MIN_CALIBRATION_DAYS:
             raise BacktestError("Calibration history is too short.", f"Move Training ends earlier or the backtest start later. Allow at least {MIN_CALIBRATION_DAYS} days between training and the backtest.")
         if request.scope in CONTINUOUS_SCOPES and request.trades is None:
             raise BacktestError("Continuous intraday needs a trade archive.", "Under Market data, enter the path to an OMIE trades ZIP or a folder of monthly trade ZIPs. See Data access for the download link.")
@@ -98,14 +116,14 @@ class BacktestRequest:
             data[key] = data[key].isoformat()
         if self.inputs is not None:
             data["inputs"] = {key: str(path) for key, path in self.inputs.items()}
-        for key in ("trades", "reserve_prices", "reserve_curves", "reserve_activation"):
+        for key in ("trades", "reserve_prices", "reserve_curves", "reserve_activation", "forecast_version", "saved_calibration_end"):
             if data[key] is not None:
                 data[key] = str(data[key])
         return {"version": 1, **data}
 
     @property
     def calibration_end(self):
-        return self.start - ONE_DAY
+        return self.saved_calibration_end or self.start - ONE_DAY
 
     @property
     def planning_end(self):
@@ -113,14 +131,32 @@ class BacktestRequest:
 
 def calendar_window(auctions, esios, scope):
     """Return one row per local delivery date, using the operator product calendar."""
-    data = auctions.copy()
-    data["delivery_utc"] = pd.to_datetime(data["delivery_utc"], utc=True, format="mixed")
-    data["date"] = data["delivery_utc"].dt.tz_convert(MADRID).dt.tz_localize(None).dt.normalize()
-    data = data.sort_values("delivery_utc")
     signals = esios.set_index(pd.to_datetime(esios["delivery_utc"], utc=True, format="mixed")).sort_index()
     if not signals.index.is_unique:
         raise ValueError("ESIOS contains duplicate delivery timestamps")
     markets = MARKET_SCOPES[scope]
+    ready = auction_days(auctions, markets)
+    if not ready[Market.DAY_AHEAD]:
+        raise ValueError("The OMIE archive contains no day-ahead dates")
+    first, last = min(ready[Market.DAY_AHEAD]), max(ready[Market.DAY_AHEAD])
+    rows = []
+    for day in pd.date_range(first, last):
+        timeline = pd.DatetimeIndex(Market.DAY_AHEAD.periods(day.date()))
+        seen = {market.value: ready[market].get(day, False) for market in markets}
+        seen["D+1 forecasts"] = np.isfinite(signals[list(FUNDAMENTALS)].reindex(timeline.floor("h").unique())).all().all()
+        if len(markets) > 1:
+            seen["Imbalance prices"] = np.isfinite(signals[["imbalance_up", "imbalance_down"]].reindex(timeline[-8:])).all().all()
+        rows.append({"date": day, **seen})
+    return pd.DataFrame(rows).set_index("date")
+
+
+def auction_days(auctions, markets):
+    if auctions.empty:
+        return {market: {} for market in markets}
+    data = auctions.copy()
+    data["delivery_utc"] = pd.to_datetime(data["delivery_utc"], utc=True, format="mixed")
+    data["date"] = data["delivery_utc"].dt.tz_convert(MADRID).dt.tz_localize(None).dt.normalize()
+    data = data.sort_values("delivery_utc")
     ready = {}
     for market in markets:
         market_rows = data.loc[data.market.eq(market)].copy()
@@ -136,18 +172,7 @@ def calendar_window(auctions, esios, scope):
             and rows.duration_minutes.eq(market.duration(day.date()).total_seconds() / 60).all()
             for day, rows in market_rows.groupby("date", sort=False)
         }
-    if not ready[Market.DAY_AHEAD]:
-        raise ValueError("The OMIE archive contains no day-ahead dates")
-    first, last = min(ready[Market.DAY_AHEAD]), max(ready[Market.DAY_AHEAD])
-    rows = []
-    for day in pd.date_range(first, last):
-        timeline = pd.DatetimeIndex(Market.DAY_AHEAD.periods(day.date()))
-        seen = {market.value: ready[market].get(day, False) for market in markets}
-        seen["D+1 forecasts"] = np.isfinite(signals[list(FUNDAMENTALS)].reindex(timeline.floor("h").unique())).all().all()
-        if len(markets) > 1:
-            seen["Imbalance prices"] = np.isfinite(signals[["imbalance_up", "imbalance_down"]].reindex(timeline[-8:])).all().all()
-        rows.append({"date": day, **seen})
-    return pd.DataFrame(rows).set_index("date")
+    return ready
 
 
 def eligible_windows(calendar):
@@ -195,9 +220,13 @@ def inspect_request(inputs, request, calendar):
     if not calendar[["DA", "D+1 forecasts"]].reindex([next_day], fill_value=False).all().all():
         raise BacktestError(f"The two-day plan needs day-ahead and D+1 data on {next_day:%Y-%m-%d}.",
                             "Add the next day to the input archive or choose an earlier backtest end date.")
+    return forecast_history(inputs, request.train_end, request.calibration_end, MARKET_SCOPES[request.scope])
+
+
+def forecast_history(inputs, train_end, calibration_end, markets):
     frame = feature_frame(*inputs, as_of=Market.DAY_AHEAD)
     frame["known_at"] = confirmed_prices(frame)
-    train, calibration, audit = published_history(frame, pd.Timestamp(request.train_end + ONE_DAY), start)
+    train, calibration, audit = published_history(frame, pd.Timestamp(train_end + ONE_DAY), pd.Timestamp(calibration_end + ONE_DAY))
     valid = calibration.loc[calibration.duration_minutes.eq(15)].groupby("date").quarter.nunique()
     if train.date.nunique() < MIN_TRAINING_DAYS or valid.ge(96).sum() < MIN_CALIBRATION_DAYS:
         raise BacktestError("The archive lacks 30 confirmed training days or 10 complete calibration days.",
@@ -207,12 +236,12 @@ def inspect_request(inputs, request, calendar):
             raise ValueError(f"The {name} dates have incomplete ESIOS day-ahead forecast data")
     if not calibration.duration_minutes.eq(15).all():
         raise ValueError("Choose quarter-hour dates for calibration starting on or after 2025-10-01")
-    for market in MARKET_SCOPES[request.scope][1:]:
+    for market in markets[1:]:
         spread = spread_frame(*inputs, market)
         first_quarter = 48 if market == Market.IDA3 else 0
         eligible = spread.loc[spread.quarter.ge(first_quarter)]
         fitted, calibrated, _ = intraday_fit_history(
-            eligible, market, market, request.train_end.isoformat(), request.calibration_end.isoformat(),
+            eligible, market, market, train_end.isoformat(), calibration_end.isoformat(),
         )
         complete = calibrated.groupby("date").quarter.nunique().ge(96 - first_quarter).sum()
         if fitted.empty or complete < MIN_CALIBRATION_DAYS:

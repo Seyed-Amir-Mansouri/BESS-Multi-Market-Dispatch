@@ -11,6 +11,7 @@ import streamlit as st
 
 from bess_optimizer.five_market_benchmark import MARKET_CASH_FIELDS
 from bess_optimizer.pilot.backtest_dashboard import backtest_panel
+from bess_optimizer.pilot.forecast_dashboard import forecast_panel
 from bess_optimizer.pilot.balancing import balancing_status, read_balancing_preview
 from bess_optimizer.pilot.capacity import capacity_status, read_capacity_preview
 from bess_optimizer.pilot.continuous import continuous_status, read_continuous_preview
@@ -296,10 +297,7 @@ def main(path=None, portfolio=None, intraday=None, continuous=None, capacity=Non
         labels.append("aFRR energy review")
     if path is not None:
         labels.append("Delivery audit")
-    if not labels:
-        backtest_panel(workspace or Path.cwd())
-        return
-    labels.append("New backtest")
+    labels.extend(("New backtest", "Forecasters"))
     tabs = dict(zip(labels, st.tabs(labels), strict=True))
     if path is not None:
         with tabs["Shadow schedule"]:
@@ -324,6 +322,8 @@ def main(path=None, portfolio=None, intraday=None, continuous=None, capacity=Non
             delivery_review(path)
     with tabs["New backtest"]:
         backtest_panel(workspace or Path.cwd())
+    with tabs["Forecasters"]:
+        forecast_panel(workspace or Path.cwd())
 
 
 if __name__ == "__main__":

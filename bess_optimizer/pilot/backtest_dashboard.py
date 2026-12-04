@@ -4,7 +4,7 @@ import json
 import os
 import subprocess
 import sys
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from uuid import uuid4
 from zipfile import BadZipFile
@@ -18,7 +18,8 @@ from bess_optimizer.market_inputs import read_market_inputs
 from .backtest_errors import BacktestError, describe_error
 from .backtest_inputs import BacktestRequest, CONTINUOUS_SCOPES, LOCAL_FILES, RESERVE_SCOPES, SCOPE_LABELS, calendar_window, eligible_windows
 from .backtest_markets import TradeSessions
-from .backtest_run import POLICY, write_json
+from .backtest_run import write_json
+from .forecast_refresh import ARCHIVE_FILES, saved_versions
 
 SCOPES = SCOPE_LABELS
 SCOPE_CHOICES = {**SCOPE_LABELS, "with_continuous": "Auctions + continuous intraday",
@@ -43,17 +44,13 @@ def source_coverage(sources, scope, trades_source):
     return eligible_windows(calendar)
 
 
-def start_job(root, request, *, prepare_only=False, refresh_data=False):
+def launch_job(root, payload, command, arguments):
     job = root / "jobs" / uuid4().hex
     job.mkdir(parents=True, exist_ok=False)
-    write_json(job / "request.json", request.payload())
+    write_json(job / "request.json", payload)
     write_json(job / "job.json", {"phase": "starting"})
-    cmd = [sys.executable, "-m", "bess_optimizer.pilot", "backtest", "--request", str(job / "request.json"),
-           "--output", str(job / "results"), "--cache", str(root / "market_data")]
-    if prepare_only:
-        cmd.append("--prepare-only")
-    if refresh_data:
-        cmd.append("--refresh-data")
+    cmd = [sys.executable, "-m", "bess_optimizer.pilot", command, "--request", str(job / "request.json"),
+           "--output", str(job / "results"), "--cache", str(root / "market_data"), *arguments]
     try:
         with (job / "run.log").open("wb") as log:
             process = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
@@ -62,6 +59,11 @@ def start_job(root, request, *, prepare_only=False, refresh_data=False):
         write_json(job / "job.json", {"phase": "failed", "error": str(error)})
         raise
     return job, process
+
+
+def start_job(root, request, *, prepare_only=False, refresh_data=False):
+    flags = [flag for flag, enabled in (("--prepare-only", prepare_only), ("--refresh-data", refresh_data)) if enabled]
+    return launch_job(root, request.payload(), "backtest", flags)
 
 
 def asset_inputs():
@@ -115,12 +117,32 @@ def metric_interval(low, high, display):
     return lower if lower == upper else f"{lower} to {upper}"
 
 
+def delivery_dates(start, end):
+    first, last = map(date.fromisoformat, (start, end))
+    if first == last:
+        return f"{first.day} {first:%B %Y}"
+    if (first.year, first.month) == (last.year, last.month):
+        return f"{first.day}–{last.day} {last:%B %Y}"
+    if first.year == last.year:
+        return f"{first.day} {first:%B}–{last.day} {last:%B %Y}"
+    return f"{first.day} {first:%B %Y}–{last.day} {last:%B %Y}"
+
+
+def saved_report_label(request, *, example, created=None):
+    market = "All markets" if request["scope"] == "all_markets" else SCOPES[request["scope"]]
+    dates = delivery_dates(request["start"], request["end"])
+    if example:
+        return f"{market} · {dates}"
+    label = f"{request['asset_name']} · {market} · {dates}"
+    return f"{label} · saved {created}" if created else label
+
+
 def report_metrics(summary):
     cards = (
-        ("Strategy net profit", money(summary["strategy_eur"])),
-        ("Hindsight net profit", metric_interval(summary["reference_eur"], summary["reference_upper_eur"], money)),
-        ("Hindsight captured", metric_interval(summary["capture_pct"], summary["capture_upper_pct"], lambda n: f"{n:.1f}%")),
-        ("Profit gap", metric_interval(summary["gap_eur"], summary["gap_upper_eur"], money)),
+        ("Your net profit", money(summary["strategy_eur"])),
+        ("Perfect-foresight net profit", metric_interval(summary["reference_eur"], summary["reference_upper_eur"], money)),
+        ("Share of perfect-foresight profit", metric_interval(summary["capture_pct"], summary["capture_upper_pct"], lambda n: f"{n:.1f}%")),
+        ("Profit gap (€)", metric_interval(summary["gap_eur"], summary["gap_upper_eur"], money)),
     )
     content = "".join(f'<div class="dispatch-card"><div>{label}</div><strong>{value}</strong></div>' for label, value in cards)
     st.html("""
@@ -150,7 +172,6 @@ def result_report(folder):
     st.subheader(summary["asset"])
     st.write(f'{SCOPES[summary["scope"]]} · {summary["start"]} through {summary["end"]} · '
              f'{summary["days"]} delivery days · {summary["runtime_seconds"]:,.1f} s')
-    st.caption(f'{summary["policy"]} · {summary["solver"]} solver · {summary["reference"]}')
     report_metrics(summary)
     if summary["scope"] != "day_ahead":
         st.caption("Hindsight shares the strategy’s daily charge handoffs. A range runs from the best verified "
@@ -161,15 +182,21 @@ def result_report(folder):
                    f'Capacity awarded on {summary["afrr_awarded_days"]} days. The report uses import-first activation.')
     with st.expander("How to read these results"):
         st.markdown(
-            "- **Strategy net profit** is simulated market cash after the configured variable fees, tariffs, taxes and wear.\n"
-            "- **Hindsight net profit** is the perfect-foresight comparison. It uses observed outcomes with the same "
+            "- **Your net profit** is simulated market cash after the configured variable fees, tariffs, taxes and wear.\n"
+            "- **Perfect-foresight net profit** uses observed outcomes with the same "
             "battery and available market actions. A range shows what a verified schedule achieved and the solver’s "
             "upper limit on possible profit.\n"
-            "- **Hindsight captured** is strategy net profit divided by hindsight net profit. "
-            "**Profit gap** is hindsight net profit minus strategy net profit.\n"
+            "- **Share of perfect-foresight profit** is your net profit divided by perfect-foresight net profit. "
+            "**Profit gap** is the difference in euros.\n"
             "- **Market cash** allocates the combined schedule’s cash by market. A zero trade volume means the "
             "strategy had no fills. Use **Market coverage** to see where inputs were missing."
         )
+    with st.expander("Model and assumptions"):
+        st.caption(f'{summary["solver"]} solver · {summary["reference"]}')
+        st.write("The optimizer plans two delivery days at a time and commits one day at a time. "
+                 "It checks forecast scenarios to avoid a schedule with excessive downside.")
+        if summary.get("forecast_version"):
+            st.write(f'Saved forecast version {summary["forecast_version"]}.')
     performance, dispatch = st.tabs(["Profit and downside", "Battery schedule"])
     with performance:
         market = pd.read_csv(folder / "market.csv")
@@ -345,7 +372,6 @@ def data_help():
 
 def backtest_panel(workspace):
     st.header("New backtest")
-    st.caption(f"{POLICY} for mainland Spain using historical market data.")
     scope = st.selectbox("Markets to replay", tuple(SCOPE_CHOICES), format_func=SCOPE_CHOICES.get)
     if scope in CONTINUOUS_SCOPES or scope in RESERVE_SCOPES:
         st.caption(SCOPES[scope])
@@ -362,13 +388,21 @@ def backtest_panel(workspace):
         st.caption("aFRR capacity and balancing energy run on dates with verified reserve evidence. "
                    "The other selected markets run throughout the backtest. The results list coverage by date.")
     st.subheader("Market data")
+    st.caption("Mainland Spain · Historical market data")
     source = st.radio("Market data source", SOURCES, horizontal=True)
     local = source == SOURCES[0]
     paths = None
     refresh = False
+    versions = saved_versions(workspace / "runs" / "owner_forecasts")
     if local:
+        if versions and st.button("Use latest saved market archives"):
+            folder, latest = versions[0]
+            for name in LOCAL_FILES:
+                st.session_state[f"owner_file_{name}"] = str(folder / ARCHIVE_FILES[name])
+            if "reserve" in latest["archive_sha256"]:
+                st.session_state["owner_reserve_archive"] = str(folder / ARCHIVE_FILES["reserve"])
         columns = st.columns(3)
-        paths = {key: columns[i].text_input(label, DEFAULTS[key]) for i, (key, label) in enumerate(
+        paths = {key: columns[i].text_input(label, DEFAULTS[key], key=f"owner_file_{key}") for i, (key, label) in enumerate(
             zip(LOCAL_FILES, ("OMIE auction CSV", "ESIOS forecast and imbalance CSV", "MIBGAS index CSV"), strict=True))}
     extras = {}
     if scope in CONTINUOUS_SCOPES:
@@ -377,7 +411,7 @@ def backtest_panel(workspace):
                                         combined if (workspace / combined).is_file() else "data/raw/continuous")
     if scope in RESERVE_SCOPES:
         extra_columns = st.columns(2)
-        extras["reserve_prices"] = extra_columns[0].text_input("ESIOS balancing CSV", "data/balancing.csv")
+        extras["reserve_prices"] = extra_columns[0].text_input("ESIOS balancing CSV", "data/balancing.csv", key="owner_reserve_archive")
         extras["reserve_curves"] = extra_columns[1].text_input("ESIOS offer curves folder", "data")
         activation = "runs/_verification/share_readiness_longest_joint/activation_inputs.csv"
         extras["reserve_activation"] = st.text_input("Separate activation CSV (optional)", activation if (workspace / activation).is_file() else "")
@@ -415,22 +449,38 @@ def backtest_panel(workspace):
         if not os.environ.get("ESIOS_API_KEY"):
             st.info("New downloads require an ESIOS API key. Previously downloaded files are available from the local cache.")
         refresh = st.checkbox("Refresh previously downloaded data")
+    model_path = None
+    model_info = None
+    if versions:
+        model_options = {None: "Fit for these backtest dates", **{path: (
+            f'{manifest["version"]} · calibration through {manifest["calibration_end"]}'
+        ) for path, manifest in versions}}
+        model_path = st.selectbox("Price forecasts", tuple(model_options), format_func=model_options.get,
+                                  help="Save or update model versions under Forecasters.")
+        if model_path:
+            model_info = dict(versions)[model_path]
+            st.caption(f'This version can be used for delivery dates on or after {model_info["first_delivery_date"]}. '
+                       "The training history in your market archives must agree with the saved version.")
     with st.form("owner_backtest_form"):
         st.subheader("Battery and delivery dates")
         name = st.text_input("Battery name", "My battery")
         left, middle, right = st.columns(3)
-        start = left.date_input("Backtest starts", date(2026, 7, 18))
-        end = middle.date_input("Backtest ends (inclusive)", date(2026, 7, 19))
-        right.caption("Select mainland Spain delivery dates. The two-day plan uses the following day as well.")
+        start = left.date_input("Backtest start", date(2026, 7, 18))
+        end = middle.date_input("Backtest end (inclusive)", date(2026, 7, 19))
+        right.caption("Include day-ahead data for the day after your end date so the optimizer can plan the final schedule.")
         battery, costs, auction = asset_inputs()
-        with st.expander("Forecast history"):
-            first, final = st.columns(2)
-            history = first.date_input("Training starts", date(2025, 10, 1),
-                                       help="The first historical delivery date the price models may learn from.")
-            train_end = final.date_input("Training ends", date(2026, 5, 31),
-                                         help="The last date used to fit the price models. The following days calibrate their forecast ranges.")
-            st.caption("Training fits the model. Calibration tunes its forecast range using later historical data. "
-                       "The selected backtest dates measure trading performance.")
+        if model_info is None:
+            with st.expander("Forecast history"):
+                first, final = st.columns(2)
+                history = first.date_input("Training starts", date(2025, 10, 1),
+                                           help="The first historical delivery date the price models may learn from.")
+                train_end = final.date_input("Training ends", date(2026, 5, 31),
+                                             help="The last date used to fit the price models. The following days calibrate their forecast ranges.")
+                st.caption("Training fits the model. Calibration tunes its forecast range using later historical data. "
+                           "The selected backtest dates measure trading performance.")
+        else:
+            history = date.fromisoformat(model_info["history_start"])
+            train_end = date.fromisoformat(model_info["train_end"])
         st.caption("Check selected dates verifies date coverage and forecast history. Run backtest produces the report. "
                    "Prepare request for review exports your settings for someone else to run.")
         controls = st.columns(3)
@@ -442,13 +492,15 @@ def backtest_panel(workspace):
         try:
             request = BacktestRequest.parse({"version": 1, "asset_name": name, "scope": scope, "history_start": history.isoformat(),
                                              "train_end": train_end.isoformat(), "start": start.isoformat(), "end": end.isoformat(),
-                                             "battery": battery, "costs": costs, "auction": auction, "inputs": paths, **extras}, workspace)
+                                             "battery": battery, "costs": costs, "auction": auction, "inputs": paths,
+                                             "forecast_version": str(model_path) if model_path else None, **extras}, workspace)
             if go or prepare:
                 active = st.session_state.get("owner_process")
                 if active is not None and active.poll() is None:
                     raise ValueError("A backtest is already running in this session.")
                 job, process = start_job(root, request, prepare_only=prepare, refresh_data=refresh)
                 st.session_state.update(owner_job=job.name, owner_process=process)
+                st.session_state["owner_report_group"] = "Your backtests"
             if export:
                 st.session_state["owner_request_payload"] = request.payload()
         except (OSError, KeyError, TypeError, ValueError) as error:
@@ -463,14 +515,23 @@ def backtest_panel(workspace):
         def display_job(job):
             try:
                 spec = json.loads((job / "request.json").read_bytes())
-                return f'{spec["asset_name"]} · {spec["start"]} through {spec["end"]} · {job.name[:8]}'
+                created = datetime.fromtimestamp((job / "request.json").stat().st_mtime, MADRID).strftime("%d %b %Y %H:%M")
+                return saved_report_label(spec, example=job.name.startswith("demo-"), created=created)
             except (OSError, KeyError, ValueError):
-                return job.name
+                return "Saved run with unavailable settings"
 
-        st.subheader("Backtest runs")
+        st.subheader("Backtest reports")
+        groups = {"Your backtests": [job for job in existing if not job.name.startswith("demo-")],
+                  "Example reports": [job for job in existing if job.name.startswith("demo-")]}
+        available = [group for group, jobs in groups.items() if jobs]
+        group = (st.radio("Report collection", available, horizontal=True, key="owner_report_group")
+                 if len(available) > 1 else available[0])
+        if group == "Example reports":
+            st.caption("Completed examples you can open without starting a new backtest.")
+        matches = groups[group]
         active = st.session_state.get("owner_job")
-        initial = next((i for i, job in enumerate(existing) if job.name == active), 0)
-        selected = st.selectbox("Run", existing, index=initial, format_func=display_job)
+        initial = next((i for i, job in enumerate(matches) if job.name == active), 0)
+        selected = st.selectbox("Open a saved report", matches, index=initial, format_func=display_job)
         status = job_status(selected)
         if status["phase"] in ("complete", "data_ready", "failed"):
             job_progress(selected, status)

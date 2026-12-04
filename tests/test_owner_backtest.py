@@ -79,7 +79,7 @@ class OwnerBacktestTest(unittest.TestCase):
                 fields["Usable energy (MWh)"].set_value(8.)
                 fields["Maximum charging power (MW)"].set_value(4.)
                 fields["Maximum discharging power (MW)"].set_value(3.)
-                app.button[-1].click().run()
+                next(button for button in app.button if button.label == "Prepare request for review").click().run()
             self.assertFalse(app.exception)
             self.assertTrue(any("New backtest" in title.value for title in app.header))
             payload = app.session_state["owner_request_payload"]

@@ -7,19 +7,18 @@ from time import perf_counter
 import numpy as np
 import pandas as pd
 
-from bess_optimizer.auction_stack import fit_auction
-from bess_optimizer.day_ahead_horizon import forward_forecast
+from bess_optimizer.balancing import CAPACITY_PRICES
 from bess_optimizer.dispatch import battery_for_delivery, make_solver, solve_dispatch
 from bess_optimizer.five_market_benchmark import check_continuous_fills, replay_market_cash, solve_benchmark
-from bess_optimizer.forecast import fit_forecast
 from bess_optimizer.market import Market
 from bess_optimizer.omie import atomic_write
 from bess_optimizer.rolling_continuous import recovery_history, recovery_premiums
 from bess_optimizer.settlement import metered_charges, wear_charges
 
 from .backtest_errors import BacktestError, describe_error
-from .backtest_inputs import BacktestRequest, MARKET_SCOPES, ONE_DAY, calendar_window, downloaded_inputs, eligible_windows, inspect_request, load_inputs
+from .backtest_inputs import BacktestRequest, MARKET_SCOPES, ONE_DAY, RESERVE_SCOPES, calendar_window, downloaded_inputs, eligible_windows, inspect_request, load_inputs
 from .backtest_markets import capacity_forecasts, capacity_history, energy_replay, market_coverage, reserve_replay, trade_reference
+from .forecast_models import ModelBundle, auction_model, forward_prices, quantile_fit
 
 POLICY = "Cash-screened two-day dispatch"
 CASH_BUDGET_EUR_MWH = 12.50
@@ -189,6 +188,14 @@ def run(request_path, output, cache=None, *, prepare_only=False, refresh_data=Fa
         if len(evidence.columns):
             atomic_write(output / "market_coverage.csv", evidence.reindex(dates).rename_axis("date").to_csv().encode())
         history, train, calibration, audit = inspect_request(frames, request, calendar)
+        bundle = ModelBundle(request.forecast_version) if request.forecast_version else None
+        if bundle:
+            required = {"Second day", *MARKET_SCOPES[request.scope]}
+            if request.scope in RESERVE_SCOPES:
+                required.update(CAPACITY_PRICES)
+            if missing := sorted(required.difference(bundle.files)):
+                raise BacktestError(f"The forecast version is missing {', '.join(missing)}.",
+                                    "Select a version that includes the required forecasters or fit for these backtest dates.")
         if reserve is not None and not reserve.curves:
             raise BacktestError("None of the selected dates has verified aFRR coverage.",
                                 "Review the market coverage table. Choose dates with complete ESIOS records and matched offer curves, or choose a scope without aFRR.")
@@ -198,13 +205,13 @@ def run(request_path, output, cache=None, *, prepare_only=False, refresh_data=Fa
             fingerprints.update(reserve.fingerprints)
         if prepare_only:
             if reserve is not None:
-                capacity_history(history, request, reserve)
+                capacity_history(history, request, reserve.market)
             write_json(output / "inputs.json", {"paths": {key: str(path) for key, path in paths.items()}, "sha256": fingerprints})
             write_json(output / "status.json", {"phase": "data_ready"})
             return None
         phase = "running"
         write_json(output / "status.json", {"phase": phase})
-        report = replay(request, frames, history, train, calibration, audit, output, trades=trades, reserve=reserve)
+        report = replay(request, frames, history, train, calibration, audit, output, trades=trades, reserve=reserve, bundle=bundle)
         report.update(input_paths={key: str(path) for key, path in paths.items()}, input_sha256=fingerprints,
                       runtime_seconds=round(perf_counter() - started, 2))
         write_json(output / "report.json", report)
@@ -216,20 +223,18 @@ def run(request_path, output, cache=None, *, prepare_only=False, refresh_data=Fa
         raise
 
 
-def replay(request, inputs, history, train, calibration, audit, output, *, trades=None, reserve=None):
+def replay(request, inputs, history, train, calibration, audit, output, *, trades=None, reserve=None, bundle=None):
     battery, costs, assumption = request.battery, request.costs, request.auction
     fee = assumption.final_import_fee_eur_mwh
     live = make_solver(request.solver)
     start, end = pd.Timestamp(request.start), pd.Timestamp(request.end)
     planning = history.loc[history.date.between(start, pd.Timestamp(request.planning_end))].reset_index(drop=True)
     test = planning.loc[planning.date.le(end)].copy()
-    settings = {"train_end": request.train_end.isoformat(), "calibration_end": request.calibration_end.isoformat(),
-                "test_start": request.start.isoformat(), "test_end": request.end.isoformat(),
-                "scenarios": SCENARIOS, "auction_calibration": "recent"}
-    print(f"Fitting day-ahead forecasts for {request.asset_name}.", flush=True)
-    forecast = fit_forecast(train, calibration, use_gas=False, rolling=False)
+    print(f"{'Loading' if bundle else 'Fitting'} day-ahead forecasts for {request.asset_name}.", flush=True)
+    forecast = quantile_fit("DA", train, calibration, bundle=bundle)
     estimates = forecast.predict(planning, calibration)
-    forward, _, forward_audit = forward_forecast(inputs, settings, pd.DatetimeIndex(planning.delivery_utc))
+    forward, forward_audit = forward_prices(history, request.train_end, request.calibration_end,
+                                            timeline=pd.DatetimeIndex(planning.delivery_utc), bundle=bundle)
     if not np.isfinite(estimates).all() or not np.isfinite(forward).all():
         raise ValueError("The forecast models did not produce finite prices for every planning interval")
     plans = cash_screened_dispatch(planning, estimates, forward, forecast, battery, costs, fee, live, end)
@@ -248,11 +253,15 @@ def replay(request, inputs, history, train, calibration, audit, output, *, trade
         auctions, esios, gas = inputs
         archive = esios.set_index(pd.to_datetime(esios.delivery_utc, utc=True, format="mixed"))[["imbalance_up", "imbalance_down"]]
         recovery_inputs = recovery_history(archive, auctions) if trades is not None or reserve is not None else None
-        reserve_forecast = capacity_forecasts(inputs, history, request, reserve) if reserve is not None else None
+        reserve_forecast = (capacity_forecasts(inputs, history, request, reserve.market, bundle=bundle, delivery_days=reserve.curves)
+                            if reserve is not None else None)
         stages = {}
         for market in (Market.IDA1, Market.IDA2, Market.IDA3):
-            print(f"Fitting {market.value} spreads and fill scenarios.", flush=True)
-            stages[market], forecast_scores[market.value] = fit_auction(auctions, esios, gas, market, archive, settings)
+            print(f"{'Loading' if bundle else 'Fitting'} {market.value} spreads and fill scenarios.", flush=True)
+            stages[market], forecast_scores[market.value] = auction_model(
+                inputs, archive, market, request.train_end, request.calibration_end,
+                bundle=bundle, window=(request.start, request.end, SCENARIOS),
+            )
         reference_solver = make_solver(live[0])
         reference_solver[1].options["TimeLimit" if live[0] == "gurobi" else "time_limit"] = REFERENCE_SECONDS_PER_DAY
     else:
@@ -339,8 +348,9 @@ def replay(request, inputs, history, train, calibration, audit, output, *, trade
         atomic_write(output / f"{file}.csv", frame.to_csv(index=False).encode())
     return {**metrics, "policy": POLICY, "asset": request.asset_name, "scope": request.scope, "markets": markets,
             "start": request.start.isoformat(), "end": request.end.isoformat(), "planning_end": request.planning_end.isoformat(),
-            "history_start": request.history_start.isoformat(), "train_end": settings["train_end"],
-            "calibration_end": settings["calibration_end"], "solver": live[0], "lookahead_days": 2,
+            "history_start": request.history_start.isoformat(), "train_end": request.train_end.isoformat(),
+            "calibration_end": request.calibration_end.isoformat(), "solver": live[0], "lookahead_days": 2,
+            "forecast_version": bundle.manifest["version"] if bundle else None,
             "cash_screen_budget_eur_per_usable_mwh": CASH_BUDGET_EUR_MWH, "scenarios": SCENARIOS,
             "auction_risk_weight": RISK_WEIGHT if auction_mode else None,
             "reference": "Daily hindsight with the strategy’s overnight charge handoffs" if auction_mode

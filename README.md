@@ -39,7 +39,9 @@ The reference asset is a **20 MW / 40 MWh battery**. Power limits, usable capaci
 
 ## Run the pilot locally
 
-Use Python 3.11 or later. From PowerShell in the project folder:
+On Windows, install Python 3.11 or later, then double-click **Launch Dashboard.bat** in the project folder. The first launch installs the packages and opens the dashboard in your default browser. It needs internet access to install the packages.
+
+For manual setup, run the following from PowerShell in the project folder.
 
 ```powershell
 python -m venv .venv

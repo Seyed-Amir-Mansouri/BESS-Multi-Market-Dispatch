@@ -1,5 +1,14 @@
 # Owner backtests and dispatch review
 
+## Start the dashboard on Windows
+
+Install Python 3.11 or newer and extract the repository to a writable folder.
+Double-click **Launch Dashboard.bat** in that folder. It creates a local
+environment, installs the dashboard packages, and opens the ready dashboard
+in your default browser. First-time setup requires internet access. Keep the
+launcher window open while you use the dashboard. Close it when you finish.
+The model files, market archives and saved reports are stored locally.
+
 ## Run a backtest for an owner’s battery
 
 Start the local dashboard with the analysis dependencies installed.
@@ -30,6 +39,30 @@ The results include total and market-level cash, traded energy, the euro gap and
 The owner runner refits the quantile forecasters on the selected archives and applies the pilot’s two-day cash screen at EUR 12.50/MWh of usable energy. Auction configurations use sequential gates, conservative fills and a final two-hour charge recovery window. Continuous intraday uses recent trades and a EUR 2/MWh slippage assumption. Models use confirmed clearing publications for gate-sensitive inputs and the supplied delivery-stamped D+1 fundamental forecasts. Original forecast receipt vintages require external verification. The reserve forecaster uses a three-day publication buffer for delivery-stamped capacity observations. The reserve replay models whole-MW awards against verified public curves, applies repeated-call battery protection and checks both directions of activation ordering. The main result uses import-first activation and the daily ledger also reports export-first cash. Live market qualification and actual operator settlement require separate validation.
 
 For day-ahead, perfect foresight optimizes the full date range with the same opening and closing charge. For the other scopes, the daily hindsight comparison shares the strategy’s overnight handoffs, fees, liquidity limits and recovery window and uses only the selected markets with coverage on that day. It can choose when to make same-direction recovery inside that window. When the solver returns a bound, the lower end uses the best verified schedule and the upper end uses the full-scope solver’s bound. The lower end can use the verified strategy schedule, or a hindsight schedule with continuous orders switched off, if either earned more than the full solver’s incumbent. The daily ledger identifies which schedule was used. Market percentages compare cash allocations against the chosen feasible schedule for positive reference cash. A zero filled volume and a missing dataset are shown separately.
+
+## Update and retrain forecasters
+
+Open **Forecasters** to see when the latest version was trained and which
+delivery dates it used. Select the historical range and click **Update and
+retrain forecasters**. The update checks the configured local CSVs and the
+previous saved archive, requests missing observations from OMIE, ESIOS and
+MIBGAS, and fits through the latest complete dates available. Leave an archive
+field blank to start with the saved archive, or to request the full selected
+history when no local copy exists. Clearing **Download missing data** uses
+the supplied local data. The results list complete and missing dates by
+source, including provider errors and instructions for retrying.
+
+The update trains the day-ahead and IDA1–3 price models and can include both
+aFRR capacity price models. Continuous intraday uses recent trades during
+each backtest. The continuous trade ZIPs and aFRR offer curves are supplied
+through **Market data** for backtests that need them.
+
+The completed version saves its model files, input checksums and data
+snapshots under \`runs/owner_forecasts\`. **New backtest** can reuse those
+archives and a saved model version. A backtest using a saved model must start
+after its calibration cutoff and use matching training inputs. Select
+**Fit for these backtest dates** for an earlier evaluation window or a
+different historical archive.
 
 ## Review a dispatch plan
 

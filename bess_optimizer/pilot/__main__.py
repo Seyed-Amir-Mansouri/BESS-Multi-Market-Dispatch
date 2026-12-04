@@ -139,6 +139,7 @@ def main(argv=None):
     dashboard.add_argument("--capacity", type=Path, help="aFRR capacity offer preview linked to the saved DA plan")
     dashboard.add_argument("--balancing", type=Path, help="aFRR balancing-energy quote preview linked to the saved DA plan")
     dashboard.add_argument("--port", type=int, default=8502)
+    dashboard.add_argument("--open-browser", action="store_true", help="Open the dashboard in the default browser once ready")
     dashboard.add_argument("--workspace", type=Path, default=Path.cwd(), help="Local archive and backtest workspace")
     backtest = commands.add_parser("backtest", help="Run a battery-owner historical backtest")
     backtest.add_argument("--request", type=Path, required=True, help="JSON request exported by the dashboard")
@@ -146,6 +147,11 @@ def main(argv=None):
     backtest.add_argument("--cache", type=Path, help="Operator download cache")
     backtest.add_argument("--prepare-only", action="store_true", help="Prepare and check data without fitting and replaying")
     backtest.add_argument("--refresh-data", action="store_true", help="Fetch fresh downloads instead of using the source cache")
+    forecast = commands.add_parser("update-forecasts", help="Refresh forecast archives and train an owner forecast version")
+    forecast.add_argument("--request", type=Path, required=True, help="Forecast refresh request JSON")
+    forecast.add_argument("--output", type=Path, required=True, help="New forecast version folder")
+    forecast.add_argument("--cache", type=Path, required=True, help="Source download cache")
+    forecast.add_argument("--previous", type=Path, help="Prior forecast archive to reuse")
     args = parser.parse_args(argv)
     if args.command == "dashboard":
         if args.plan is not None and not args.plan.is_file():
@@ -180,10 +186,22 @@ def main(argv=None):
             files.extend(("--capacity", str(args.capacity.resolve())))
         if args.balancing is not None:
             files.extend(("--balancing", str(args.balancing.resolve())))
-        return subprocess.call([sys.executable, "-m", "streamlit", "run", str(app),
-                                "--server.address=127.0.0.1", f"--server.port={args.port}",
-                                "--browser.gatherUsageStats=false", "--", *files])
+        options = [sys.executable, "-m", "streamlit", "run", str(app), "--server.address=127.0.0.1",
+                   "--browser.gatherUsageStats=false"]
+        if args.open_browser:
+            from .launcher import available_port, open_when_ready
+
+            port = available_port(args.port)
+            return open_when_ready([*options, f"--server.port={port}", "--server.headless=true", "--", *files], port)
+        return subprocess.call([*options, f"--server.port={args.port}", "--", *files])
     try:
+        if args.command == "update-forecasts":
+            from .forecast_refresh import refresh
+
+            result = refresh(args.request.resolve(), args.output.resolve(), args.cache.resolve(),
+                             previous=args.previous.resolve() if args.previous else None)
+            print(f"Saved forecast version {result['version']}. Calibration through {result['calibration_end']}.")
+            return 0
         if args.command == "backtest":
             from .backtest_run import run
 

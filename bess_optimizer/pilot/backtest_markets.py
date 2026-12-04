@@ -17,7 +17,6 @@ from bess_optimizer.auction_history import confirmed_issues, report_times
 from bess_optimizer.auction_holdout import fingerprint
 from bess_optimizer.balancing import CAPACITY_PRICES, CAPACITY_QUANTILE_FIELDS, capacity_features, expected_capacity_payment, reserve_price_lags
 from bess_optimizer.five_market_benchmark import available_batches
-from bess_optimizer.forecast import fit_forecast
 from bess_optimizer.market import Market, afrr_backup_deadline, afrr_capacity_times
 from bess_optimizer.market_inputs import read_source
 from bess_optimizer.reserve import PRICE_FIELDS, reserve_plan
@@ -28,6 +27,7 @@ from bess_optimizer.rolling_continuous import RECENT, archive_days, forecast_rec
 
 from .backtest_errors import BacktestError
 from .backtest_inputs import CONTINUOUS_SCOPES, ONE_DAY, RESERVE_SCOPES
+from .forecast_models import quantile_fit
 
 SLIPPAGE_EUR_MWH = 2.
 RESERVE_PRICE_DELAY_DAYS = 3
@@ -176,10 +176,10 @@ def market_coverage(calendar, scope, dates, *, trades_path=None, reserve_prices=
     return calendar, evidence, trades, reserve
 
 
-def capacity_history(frame, request, reserve):
-    history = frame.join(reserve.market[list(CAPACITY_PRICES)], on="delivery_utc", validate="many_to_one")
+def capacity_history(frame, request, market):
+    history = frame.join(market[list(CAPACITY_PRICES)], on="delivery_utc", validate="many_to_one")
     train_end = pd.Timestamp(request.train_end)
-    calibration_end = pd.Timestamp(request.start) - pd.Timedelta(days=RESERVE_PRICE_DELAY_DAYS)
+    calibration_end = pd.Timestamp(request.calibration_end + ONE_DAY) - pd.Timedelta(days=RESERVE_PRICE_DELAY_DAYS)
     train_dates = history.date.le(train_end)
     calibration_dates = history.date.gt(train_end) & history.date.le(calibration_end)
     for name in CAPACITY_PRICES:
@@ -191,22 +191,23 @@ def capacity_history(frame, request, reserve):
     return history, train_dates, calibration_dates
 
 
-def capacity_forecasts(inputs, frame, request, reserve):
-    history, training_days, calibration_days = capacity_history(frame, request, reserve)
+def capacity_forecasts(inputs, frame, request, market, *, bundle=None, delivery_days=None):
+    history, training_days, calibration_days = capacity_history(frame, request, market)
     history = capacity_features(history, inputs[0])
-    target = history.loc[history.date.isin(reserve.curves)]
-    result = target[["delivery_utc"]].set_index("delivery_utc")
+    target = history.loc[history.date.isin(delivery_days)] if delivery_days is not None else None
+    result = target[["delivery_utc"]].set_index("delivery_utc") if target is not None else None
     for name, fields in zip(CAPACITY_PRICES, CAPACITY_QUANTILE_FIELDS, strict=True):
         lag = reserve_price_lags(history, name)
         observed = np.isfinite(history[name])
         measures = history.assign(**lag, price_eur_mwh=history[name])
         train = measures.loc[observed & training_days]
         calibration = measures.loc[observed & calibration_days]
-        model = fit_forecast(train, calibration, use_gas=False, rolling=False, min_complete_days=0,
-                             extra_features=("da_known_price", "ida1_known_spread", *lag))
-        forecast = model.predict(history.assign(**lag).loc[target.index], calibration)
-        result[list(fields)] = forecast
-        result[name] = forecast[:, 4]
+        model = quantile_fit(name, train, calibration, bundle=bundle, min_complete_days=0,
+                             extra=("da_known_price", "ida1_known_spread", *lag))
+        if target is not None:
+            forecast = model.predict(measures.loc[target.index], calibration)
+            result[list(fields)] = forecast
+            result[name] = forecast[:, 4]
     return result
 
 
