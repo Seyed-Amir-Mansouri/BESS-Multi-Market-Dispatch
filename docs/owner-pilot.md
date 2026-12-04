@@ -88,6 +88,34 @@ By default the command expects only DA fills. Declare every energy market in the
 
 The audit checks charge bounds and whether recorded imports and exports fit within the quarter-hour power limits. It checks consecutive charge readings and implied charge movement using the configured efficiencies. The default **0.05 MWh** allowance applies to charge balance and handoff residuals. Set `--soc-tolerance-mwh` from the site's measurement precision. Quarter-hour records only support interval-level physical checks. The JSON preserves source hashes and separate flags by interval. Exit code 0 means the checks pass. Exit code 2 writes an audit with physical exceptions for review. Exit code 1 leaves the previous report intact when input evidence is invalid or incomplete.
 
+### Rebuild public prices from operator receipts
+
+For a completed day, select one [verified OMIE receipt](omie-operator-receipts.md)
+per declared auction and point to the [ESIOS imbalance archive](imbalance-recovery-receipts.md).
+The command checks each auction's trade cash against its clearing price,
+including IDA1–3. Cancelled or ineligible products must have zero fills and
+trade cash. Both imbalance directions must be available for every quarter.
+
+```powershell
+.\.venv\Scripts\python.exe -m bess_optimizer.pilot audit-delivery `
+  --plan runs/owner_pilot/2026-11-30.json --markets DA IDA1 IDA2 IDA3 Continuous `
+  --omie-receipt DA 'data/receipts/DA/<receipt-hash>.zip' `
+  --omie-receipt IDA1 'data/receipts/IDA1/<receipt-hash>.zip' `
+  --omie-receipt IDA2 'data/receipts/IDA2/<receipt-hash>.zip' `
+  --omie-receipt IDA3 'data/receipts/IDA3/<receipt-hash>.zip' `
+  --imbalance-archive runs/imbalance_receipts --receipt-cutoff 2026-12-04T05:00:00Z `
+  --fills data/delivered-fills.csv --meter data/battery-meter.csv `
+  --reserve data/afrr-statement.csv --output runs/owner_pilot/2026-11-30-delivery-audit.json
+```
+
+Replace each receipt path with the captured ZIP for the sample day. The
+receipt cutoff defaults to the current UTC time. Save the audit's cutoff and
+use it to reproduce the same observations. The audit records the selected
+OMIE hashes, source timing warnings, ESIOS archive hashes and the hash of the
+rebuilt price ledger. Continuous trade cash and aFRR statements still come
+from the site's venue and operator records. Use the applicable invoice
+revision when auditing settlement against a bill.
+
 ## Verification and site dependencies
 
 The installed wheel was checked with a synthetic forecast-to-schedule and clearing workflow, a consecutive-date charge handoff, and a delivery audit. The [matched historical performance report](pilot-performance.md) records portfolio net profit, market cash, downside, runtime and gaps to hindsight. The screened policy is frozen for the [prospective evaluation](pilot-validation-plan.md). The benchmark uses transaction and reserve activation replays.

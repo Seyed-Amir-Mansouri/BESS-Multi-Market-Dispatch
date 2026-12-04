@@ -15,6 +15,8 @@ locked procedure, the required point-in-time archives and the historical
 rehearsal. Use it to prepare data before the reserved decision gates.
 The [owner delivery audit](owner-pilot.md#audit-a-completed-delivery-day)
 checks actual site fill, meter and settlement files against the shadow plan.
+Its [operator receipt inputs](owner-pilot.md#rebuild-public-prices-from-operator-receipts)
+verify all declared auctions and both directions of the imbalance price ledger.
 The [owner delivery monitor](owner-delivery-monitor.md) checks linked market
 previews and flags missing evidence, current expiry and exceptions.
 The [capacity evidence runbook](capacity-gate-evidence.md) covers pre-gate

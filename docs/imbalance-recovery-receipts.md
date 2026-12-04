@@ -48,3 +48,5 @@ returns exit code 2 and preserves its complete pairs.
 Use the exported CSV with `--imbalance` when the planner runs separately
 from the raw archive. For owner invoices and metered deviations, use the
 actual applicable statement and settlement revision.
+The [owner delivery audit](owner-pilot.md#rebuild-public-prices-from-operator-receipts)
+can use the original archive to price metered deviations in a shadow review.

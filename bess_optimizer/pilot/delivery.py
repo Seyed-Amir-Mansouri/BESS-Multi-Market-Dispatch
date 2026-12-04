@@ -13,6 +13,7 @@ from bess_optimizer.dispatch import Battery, TradingCosts
 from bess_optimizer.market import Market
 from bess_optimizer.settlement import energy_settlement, wear_charges
 
+from .operator_settlement import AUCTION_PRICE_COLUMNS
 from .schedule import settled_plan, utc_timestamp
 
 
@@ -61,8 +62,14 @@ def market_fills(payload, timeline, markets, prices, costs, delivery_date):
             eligible = Market.IDA3.eligible_periods(delivery_date).values()
             if (rows.loc[~timeline.isin(eligible)].abs() > EPSILON).any().any():
                 raise ValueError("IDA3 fills or cash appear outside its eligible delivery intervals")
-        if market == "DA" and not np.allclose(rows.trade_eur, rows.scheduled_mwh * prices, rtol=0., atol=.02):
-            raise ValueError("DA trade cash differs from filled quantities at the clearing price")
+        price_field = AUCTION_PRICE_COLUMNS.get(market)
+        if price_field in prices:
+            clearing = prices[price_field]
+            cancelled = clearing.isna()
+            if (rows.loc[cancelled].abs() > EPSILON).any().any():
+                raise ValueError(f"{market} fills or cash appear on products without a clearing price")
+            if not np.allclose(rows.trade_eur, rows.scheduled_mwh * clearing.fillna(0.), rtol=0., atol=.02):
+                raise ValueError(f"{market} trade cash differs from filled quantities at the clearing price")
         positions[market] = rows.scheduled_mwh
         levies[market] = costs.sale_tax(rows.qualifying_sale_eur.to_numpy(), market)
         fees[market] = rows.fee_eur.to_numpy()
@@ -86,7 +93,8 @@ def battery_checks(meter, asset, soc_tolerance_mwh):
 
 
 def delivery_audit(plan_payload, prices_payload, fills_payload, meter_payload, *,
-                   markets=("DA",), reserve_payload=None, soc_tolerance_mwh=SOC_TOLERANCE_MWH):
+                   markets=("DA",), reserve_payload=None, soc_tolerance_mwh=SOC_TOLERANCE_MWH,
+                   check_intraday_clearing=False):
     """Rebuild cash with exchange fills, metered energy and supplied reserve statements."""
     markets = tuple(markets)
     if "DA" not in markets or not set(markets).issubset(MARKETS) or len(set(markets)) != len(markets):
@@ -107,11 +115,13 @@ def delivery_audit(plan_payload, prices_payload, fills_payload, meter_payload, *
     if not isfinite(fee) or not 0 <= fee <= objective_costs.import_eur_mwh:
         raise ValueError("The scheduled import fee is missing or inconsistent with the plan costs")
     costs = replace(objective_costs, import_eur_mwh=objective_costs.import_eur_mwh - fee)
-    prices = read_intervals(prices_payload, timeline, PRICE_FIELDS, "Price records", allow_missing_prices=True)
+    intraday_fields = tuple(AUCTION_PRICE_COLUMNS[market] for market in markets
+                            if check_intraday_clearing and market != "DA" and market in AUCTION_PRICE_COLUMNS)
+    prices = read_intervals(prices_payload, timeline, (*PRICE_FIELDS, *intraday_fields), "Price records", allow_missing_prices=True)
     meter = read_intervals(meter_payload, timeline, METER_FIELDS, "Meter readings")
     if meter[["imported_mwh", "exported_mwh"]].lt(0.).any().any():
         raise ValueError("Meter import and export quantities must be nonnegative")
-    positions, cash, levies, fees = market_fills(fills_payload, timeline, markets, prices.price_eur_mwh, costs, delivery_date)
+    positions, cash, levies, fees = market_fills(fills_payload, timeline, markets, prices, costs, delivery_date)
     reserve = (pd.DataFrame(0., index=timeline, columns=RESERVE_FIELDS) if reserve_payload is None else
                read_intervals(reserve_payload, timeline, RESERVE_FIELDS, "aFRR statements"))
     if reserve.afrr_penalties_eur.lt(0.).any():

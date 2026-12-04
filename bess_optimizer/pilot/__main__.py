@@ -18,6 +18,7 @@ from .continuous import build_continuous, continuous_status
 from .delivery import MARKETS, SOC_TOLERANCE_MWH, delivery_audit
 from .intraday import INTRADAY, build_intraday, intraday_status
 from .monitor import ARTIFACTS, READERS, monitor_delivery
+from .operator_settlement import operator_settlement_prices
 from .order_handoff import reconcile_for_review
 from .schedule import build_plan, plan_status, settled_plan, utc_timestamp
 
@@ -25,6 +26,25 @@ from .schedule import build_plan, plan_status, settled_plan, utc_timestamp
 def distinct_output(path, sources):
     if path.resolve() in {source.resolve() for source in sources}:
         raise ValueError("Choose an output path separate from the input files")
+
+
+def read_audit_prices(args, plan_payload):
+    if args.prices is not None:
+        if args.imbalance_archive is not None or args.receipt_cutoff is not None:
+            raise ValueError("An imbalance archive and receipt cutoff apply only to operator receipt inputs")
+        distinct_output(args.output, (args.prices,))
+        return args.prices.read_bytes(), None
+    if args.imbalance_archive is None:
+        raise ValueError("Supply the ESIOS imbalance archive with OMIE clearing receipts")
+    auctions = {market: Path(path) for market, path in args.omie_receipt}
+    if len(auctions) != len(args.omie_receipt):
+        raise ValueError("Supply only one selected OMIE receipt for each auction")
+    day = date.fromisoformat(json.loads(plan_payload)["delivery_date"])
+    imbalance_paths = (args.imbalance_archive / day.isoformat()).glob("*.zip")
+    distinct_output(args.output, (*auctions.values(), *imbalance_paths))
+    now = pd.Timestamp.now(tz="UTC")
+    cutoff = utc_timestamp(args.receipt_cutoff) if args.receipt_cutoff is not None else now
+    return operator_settlement_prices(day, args.markets, auctions, args.imbalance_archive, cutoff, now)
 
 
 def main(argv=None):
@@ -89,7 +109,12 @@ def main(argv=None):
     settle.add_argument("--output", type=Path, required=True)
     audit = commands.add_parser("audit-delivery", help="Reconcile a completed day using actual market and meter records")
     audit.add_argument("--plan", type=Path, required=True)
-    audit.add_argument("--prices", type=Path, required=True)
+    audit_prices = audit.add_mutually_exclusive_group(required=True)
+    audit_prices.add_argument("--prices", type=Path, help="Daily prices from the applicable settlement statement")
+    audit_prices.add_argument("--omie-receipt", action="append", nargs=2, metavar=("MARKET", "ZIP"),
+                              help="Select one verified OMIE clearing receipt for each declared auction; repeat as needed")
+    audit.add_argument("--imbalance-archive", type=Path, help="Raw ESIOS imbalance archive used with the selected OMIE receipts")
+    audit.add_argument("--receipt-cutoff", help="Use operator price observations strictly before this offset-aware time")
     audit.add_argument("--fills", type=Path, required=True)
     audit.add_argument("--meter", type=Path, required=True)
     audit.add_argument("--markets", nargs="+", choices=MARKETS, default=["DA"])
@@ -188,11 +213,15 @@ def main(argv=None):
             atomic_write(args.output, result.to_csv(index=False).encode("utf-8"))
             print(f"Modeled day-ahead net profit EUR {result.shadow_net_eur.sum():,.2f}")
         elif args.command == "audit-delivery":
-            sources = (args.plan, args.prices, args.fills, args.meter)
+            sources = (args.plan, args.fills, args.meter)
             distinct_output(args.output, sources if args.reserve is None else (*sources, args.reserve))
+            plan_payload, fills, meter = (path.read_bytes() for path in sources)
+            prices, evidence = read_audit_prices(args, plan_payload)
             reserve = args.reserve.read_bytes() if args.reserve else None
-            result = delivery_audit(*(path.read_bytes() for path in sources), markets=args.markets,
-                                    reserve_payload=reserve, soc_tolerance_mwh=args.soc_tolerance_mwh)
+            result = delivery_audit(plan_payload, prices, fills, meter, markets=args.markets, reserve_payload=reserve,
+                                    soc_tolerance_mwh=args.soc_tolerance_mwh, check_intraday_clearing=evidence is not None)
+            if evidence is not None:
+                result["operator_price_evidence"] = evidence
             atomic_write(args.output, json.dumps(result, indent=2, allow_nan=False).encode("utf-8"))
             print(f"{result['status']} — EUR {result['metered_net_eur']:,.2f} after configured costs, "
                   f"{result['flagged_intervals']} flagged intervals")
