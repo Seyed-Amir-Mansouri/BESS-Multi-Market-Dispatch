@@ -23,7 +23,7 @@ Status returns exit code 2 if a gate has closed with incomplete coverage. Upcomi
 ```powershell
 .\.venv\Scripts\python.exe -m bess_optimizer.pilot.fundamental_capture export `
   --start 2027-03-01 --end 2027-05-31 --archive runs/fundamental_capture/receipts `
-  --output runs/forward_input_archive/fundamental_vintages.csv
+  --output runs/forward_evidence/fundamental_vintages.csv
 ```
 
 Export rebuilds the normalized vintages from verified raw archives. It prints the source fingerprints, exported file hash, and gate coverage. The CSV works with the [pre-gate capacity capture](capacity-gate-evidence.md) during the window and with the [locked prospective replay](forward-prospective-replay.md) after the window. An interim export contains the receipts available at that point. Review missed coverage before running the final comparison. Keep the receipt ZIPs and the final export in the private pilot archive.

@@ -36,7 +36,7 @@ Use the operator's synchronized clock. The archive records the actual inference 
 ```powershell
 .\.venv\Scripts\python.exe -m experiments.capacity_gate_evidence export `
   --model runs/capacity_gate_evidence/frozen-model.json --archive runs/capacity_gate_evidence/receipts `
-  --output runs/forward_input_archive/reserve/forecast
+  --output runs/forward_evidence/reserve/forecast
 ```
 
-Export recomputes every archived estimate from its preserved inputs and model, checks the pre-gate times and publishes `intervals.csv`, `screen.json` and a fingerprint manifest. The command creates the target directory on the first export and accepts an identical export on retry. Use a new destination for changed coverage and preserve earlier exports with their evidence. Record any missing reserve dates in the shared market availability ledger before comparing policies. The final replay remains subject to the [reserved-window close and evidence checks](forward-prospective-replay.md#after-the-final-delivery-day-and-receipt-of-complete-evidence).
+Export recomputes every archived estimate from its preserved inputs and model, checks the pre-gate times and publishes `intervals.csv`, `screen.json` and a fingerprint manifest. The command creates the target directory on the first export and accepts an identical export on retry. Use a new destination for changed coverage and preserve earlier exports with their evidence. The [package builder](pilot-replay-inputs.md) verifies the export and records unavailable reserve dates in the market coverage ledger after the reserved window closes.

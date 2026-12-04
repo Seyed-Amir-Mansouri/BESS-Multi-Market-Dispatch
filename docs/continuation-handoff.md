@@ -27,6 +27,9 @@ The [owner balancing-energy workflow](owner-balancing.md) prices confirmed
 awards at the backup and rolling deadlines and records delivery exceptions.
 The [ESIOS receipt collector](fundamental-capture.md) preserves live input
 responses and checks which forecast hours are available for each gate.
+The [replay input package](pilot-replay-inputs.md) derives market eligibility,
+verifies auction and fundamental coverage, and snapshots the replay evidence
+after the reserved window closes.
 
 ## Goal
 

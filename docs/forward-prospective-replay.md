@@ -14,11 +14,11 @@ The first decision is at 11:00 UTC on 28 February 2027. Preserve the existing lo
 
 ### Input archive
 
-Use an extension directory with these files. Keep timestamped source records and the mapping into the normalized CSVs so that receipts can be traced to the original archive. Snapshot normalized evidence before replay.
+Stage the following evidence in the input layout described in the [package runbook](pilot-replay-inputs.md). Keep timestamped source records and the mapping into the normalized CSVs so that receipts can be traced to the original archive.
 
 - `omie.csv`, `esios.csv` and `mibgas.csv` extend the identically named historical archives without overlapping delivery keys. Keep intervening history for the rolling lag features. Include every evaluated DA and IDA1–3 delivery product, actual imbalance prices, and the 1 June DA grid for the final second-day forecast. Record the original volume report publication times for auction availability.
 - `fundamental_vintages.csv` has `delivery_hour_utc,received_utc,indicator,value`. Include `demand_d1`, `wind_d1` and `solar_d1` for each evaluated delivery hour. Archive their original receipt times. Each first-day and IDA inference uses the most recent receipt strictly before its own gate. The second-day forecast uses the frozen calendar and previously published DA features. The fixed trees use the signed historical training and calibration windows.
-- `market_availability.csv` has `date,continuous_available,continuous_reason,afrr_available,afrr_reason`. Include each of the 92 dates once, use `true` or `false`, and fill in each unavailable reason. Record eligibility from input completeness and public clearing verification before comparing strategy outcomes.
+- The package builder generates `market_availability.csv` with `date,continuous_available,continuous_reason,afrr_available,afrr_reason`. It includes each of the 92 dates once and derives eligibility from input completeness and public clearing verification.
 - `continuous.zip` contains OMIE `trades_YYYYMMDD.version` tape members for each eligible date and its previous trading session. The replay limits fills using the registered tape participation, order timing, slippage and quote buffer. Preserve the tape versions used.
 - For aFRR, include `reserve/market.csv` with public capacity awards and prices, plus historical activation values for the repeat-call guard. Use the columns in the existing `data/balancing.csv`. Include `reserve/activation.csv` with quarter-hour `delivery_utc`, and the public `afrr_activation_{up,down}_mwh`, `afrr_reserve_{up,down}_mw` and `afrr_energy_{up,down}_price` fields. Include `reserve/curves/afrr_curves_YYYY-MM-DD.xls` for every eligible date. The replay checks every directional award and requires both activation orders to pass the battery checks.
 - `reserve/forecast/screen.json` records `train_end` as 30 April 2026, `calibration_end` as 30 June 2026 and `price_feature_cutoff` as `aFRR capacity`. Its `test_start` and `test_end` span the declared reserve dates. `reserve/forecast/intervals.csv` contains the registered capacity price quantiles for both directions, `delivery_utc`, and original `received_utc` strictly before the capacity gate. Collect these predictions at the gate using the frozen fit. An on-time timestamp claim in a CSV needs the supporting source record. Keep the forecast build and availability sign-off with the archive.
@@ -31,10 +31,12 @@ Prospective interpretation depends on complete original receipt and publication 
 ## After the final delivery day and receipt of complete evidence
 
 ```powershell
+.\.venv\Scripts\python.exe -m experiments.pilot_replay_inputs --source runs/forward_evidence --output runs/forward_input_archive
+.\.venv\Scripts\python.exe -m experiments.pilot_replay_inputs --verify --output runs/forward_input_archive
 .\.venv\Scripts\python.exe -m experiments.forward_prospective --extension runs/forward_input_archive --output runs/forward_prospective/2027-03_to_2027-05
 ```
 
-This command rejects access to the reserved outcomes before the window closes in Spain. An interrupted run can use the same command and exact inputs. The input and code fingerprints bind the checkpoint to its original replay. Use a fresh folder for a corrected snapshot.
+These commands reject access to the reserved outcomes before the window closes in Spain. An interrupted replay can use the same command and exact inputs. The input and code fingerprints bind the checkpoint to its original replay. Use a fresh package and replay folder for a corrected snapshot.
 
 The review artifacts include the per-policy daily ledger, coverage by date and number of overlapping delivery intervals, after-cost cash by market, worst days and worst-decile daily cash, monthly pairing, realized spread and availability breakdowns, and optimization runtime. Read `forecast_accuracy.csv` independently of the cash and capture results. Read `screen_decisions.csv` for the relative forecast cash tail and the dates when the screen retained the original forward forecast.
 
