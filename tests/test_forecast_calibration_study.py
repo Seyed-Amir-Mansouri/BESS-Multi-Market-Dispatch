@@ -90,7 +90,8 @@ class ForecastCalibrationStudyTest(unittest.TestCase):
             for date, net in zip(("2026-07-01", "2026-07-02"), profits):
                 rows.append({"date": date, "variant": variant, "export_first": False, "mode": "auctions",
                     "net_eur": net, "cash_DA": net, "verified": True, "opening_soc_mwh": 20., "closing_soc_mwh": 20.,
-                    "published_control_eur": 1., "corrective_mwh": 0., "seconds": 1.})
+                    "published_control_eur": 1., "corrective_mwh": 0., "seconds": 1.,
+                    "auction_turnover_mwh": 0., "discharged_mwh": 0.})
         return pd.DataFrame(rows)
 
     def test_profit_comparison_uses_the_paired_local_control(self):

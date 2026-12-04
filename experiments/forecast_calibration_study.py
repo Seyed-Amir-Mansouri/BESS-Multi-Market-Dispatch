@@ -13,7 +13,7 @@ import pandas as pd
 from bess_optimizer.auction_holdout import fingerprint
 from bess_optimizer.auction_validation import write_json
 from bess_optimizer.dispatch import Battery, TradingCosts, battery_for_delivery, make_solver
-from bess_optimizer.five_market_benchmark import available_batches, check_continuous_fills
+from bess_optimizer.five_market_benchmark import available_batches, check_continuous_fills, replay_market_cash
 from bess_optimizer.five_market_revenue_tax import verify_cash
 from bess_optimizer.ida1 import AuctionAssumptions
 from bess_optimizer.market import Market, continuous_gate
@@ -138,7 +138,8 @@ def run(args):
                 cases = None
                 if control.afrr_available:
                     raw, _, _, _ = reserve_day(pilot, study, day, plan, asset, actual, history,
-                        continuous=energy if has_tape else None, common=common, slippage=2. if has_tape else 0., auction_scenario_policy=None)
+                        continuous=energy if has_tape else None, common=common, slippage=2. if has_tape else 0.,
+                        auction_scenario_policy=None, include_settled_metrics=True)
                     label = "auctions_continuous_afrr" if has_tape else "auctions_afrr"
                     cases = {case["export_first"]: case for case in raw if case["case"] == label}
                 for order in (False, True):
@@ -148,16 +149,22 @@ def run(args):
                         raise RuntimeError("The calibrated candidate failed reserve delivery")
                     if variant == "current" and abs(case["net_eur"] - known.loc[(date, order)].strategy_eur) > .02:
                         raise RuntimeError(f"{date}: the original combined-market control did not reproduce")
+                    cash = case.get("settled_market_cash")
+                    if cash is None:
+                        cash = replay_market_cash(energy)
+                    physical = {name: case[name] for name in ("corrective_mwh", "discharged_mwh", "auction_turnover_mwh")
+                                if name in case}
                     daily.append(metrics(day, 2., args.mode, energy, asset, perf_counter() - start,
                         export_first=order, net_eur=case["net_eur"], energy_only_net_eur=float(energy.net_eur.sum()),
                         capacity_eur=case["capacity_eur"], activation_eur=case["activation_eur"], fully_delivered=True,
                         published_control_eur=float(known.loc[(date, order)].strategy_eur),
                         continuous_available=has_tape, afrr_available=bool(control.afrr_available),
-                        metric_scope="Energy-only path; reserve net/capacity/activation are separate verified fields", **extra))
+                        reserve_status=case["status"], **{f"cash_{market}": value for market, value in cash.items()},
+                        **physical, **extra))
             records.extend(daily)
             complete.add(date)
             atomic_write(args.output / "daily.csv", pd.DataFrame(records).to_csv(index=False).encode())
-            if len(complete) % 10 == 0 or len(complete) == len(days):
+            if len(complete) == 1 or len(complete) % 10 == 0 or len(complete) == len(days):
                 print(f"Verified {len(complete)}/{len(days)} dates through {date}", flush=True)
     finally:
         if book:

@@ -7,6 +7,7 @@ import numpy as np
 import pandas as pd
 
 from bess_optimizer.auction_holdout import fingerprint
+from bess_optimizer.five_market_benchmark import MARKET_CASH_FIELDS
 from bess_optimizer.omie import atomic_write
 from experiments.forecast_calibration_prepare import ROOT, VARIANTS
 from experiments.forecast_calibration_study import load_prepared
@@ -39,18 +40,32 @@ def collect(mode, first, last):
             raise ValueError("The calibration replay broke overnight charge handoffs")
     if data.groupby(["variant", "export_first"]).ngroups != len(VARIANTS) * len(orders):
         raise ValueError("A calibration activation-order case is missing")
-    control = data.loc[data.variant.eq("current") & ~data.export_first]
-    for variant, rows in data.loc[~data.export_first].groupby("variant"):
+    for (variant, order), rows in data.groupby(["variant", "export_first"]):
+        control = data.loc[data.variant.eq("current") & data.export_first.eq(order)]
         if (abs(rows.opening_soc_mwh.iat[0] - control.opening_soc_mwh.iat[0]) > 1e-6
                 or abs(rows.closing_soc_mwh.iat[-1] - control.closing_soc_mwh.iat[-1]) > 1e-6):
             raise ValueError(f"The {variant} window does not share the control's boundary inventory")
-    prefix = "cash_" if mode == "auctions" else "energy_only_cash_"
-    columns = [column for column in data if column.startswith(prefix)]
-    net = data.net_eur if mode == "auctions" else data.energy_only_net_eur
-    if not np.allclose(data[columns].sum(axis=1), net, atol=.02, rtol=0):
+    control = data.loc[data.variant.eq("current")]
+    if not np.allclose(control.net_eur, control.published_control_eur, atol=.02, rtol=0):
+        raise ValueError("The replay did not reproduce each published control case")
+    columns = [f"cash_{market}" for market in MARKET_CASH_FIELDS]
+    if (not set(columns).issubset(data) or not np.isfinite(data[columns]).all().all()
+            or not np.allclose(data[columns].sum(axis=1), data.net_eur, atol=.02, rtol=0)):
         raise ValueError("The calibration cash ledger does not reconcile")
-    if mode == "all_markets" and not data.fully_delivered.eq(True).all():
-        raise ValueError("A reserve case was not fully delivered")
+    if mode == "all_markets":
+        if not data.fully_delivered.eq(True).all():
+            raise ValueError("A reserve case was not fully delivered")
+        available = ["continuous_available", "afrr_available"]
+        if not data.groupby("date")[available].nunique(dropna=False).eq(1).all().all():
+            raise ValueError("Market coverage differs across matched cases")
+        for market, field, eligible in (("aFRR capacity", "capacity_eur", "afrr_available"),
+                                        ("aFRR energy", "activation_eur", "afrr_available"),
+                                        ("Continuous", None, "continuous_available")):
+            cash = data[f"cash_{market}"]
+            if not np.allclose(cash.loc[~data[eligible]], 0., atol=.02, rtol=0):
+                raise ValueError(f"{market} earned cash outside verified coverage")
+            if field and not np.allclose(cash, data[field], atol=.02, rtol=0):
+                raise ValueError(f"{market} did not match the settled cash")
     return data
 
 
@@ -67,9 +82,28 @@ def summary(data):
                 "gain_percent": 100 * float(gains.sum()) / float(control.net_eur.sum()),
                 "worst_day_eur": float(rows.net_eur.min()), "worst_decile_eur": tail_mean(rows.net_eur),
                 "better_months": int(monthly.gt(.01).sum()), "worse_months": int(monthly.lt(-.01).sum()),
+                "best_month": monthly.idxmax(), "best_month_gain_eur": float(monthly.max()),
+                "weakest_month": monthly.idxmin(), "weakest_month_gain_eur": float(monthly.min()),
                 "corrective_mwh": float(rows.corrective_mwh.sum()), "seconds": float(rows.seconds.sum()),
+                "auction_turnover_mwh": float(rows.auction_turnover_mwh.sum()),
+                "discharged_mwh": float(rows.discharged_mwh.sum()),
                 "published_control_eur": float(rows.published_control_eur.sum())})
     return pd.DataFrame(output)
+
+
+def monthly_and_market_cash(data):
+    keys = ["mode", "export_first", "variant"]
+    columns = [f"cash_{market}" for market in MARKET_CASH_FIELDS]
+    monthly = (data.assign(month=data.date.str[:7]).groupby([*keys, "month"], as_index=False)
+               .agg(days=("date", "size"), net_eur=("net_eur", "sum"), worst_day_eur=("net_eur", "min"),
+                    worst_decile_eur=("net_eur", tail_mean), corrective_mwh=("corrective_mwh", "sum"),
+                    seconds=("seconds", "sum")))
+    pairs = ["mode", "export_first", "month"]
+    control = monthly.loc[monthly.variant.eq("current"), [*pairs, "net_eur"]].rename(columns={"net_eur": "control_eur"})
+    monthly = monthly.merge(control, on=pairs, validate="many_to_one")
+    monthly["gain_eur"] = monthly.net_eur - monthly.control_eur
+    markets = data.groupby(keys, as_index=False)[[*columns, "net_eur"]].sum()
+    return monthly, markets.rename(columns=dict(zip(columns, MARKET_CASH_FIELDS, strict=True)))
 
 
 def main():
@@ -77,24 +111,36 @@ def main():
     annual = collect("auctions", "2025-11-01", "2026-10-31")
     joint = collect("all_markets", "2026-07-01", "2026-08-31")
     result = pd.concat([summary(annual), summary(joint)], ignore_index=True)
+    monthly, markets = monthly_and_market_cash(pd.concat([annual, joint], ignore_index=True))
+    coverage = joint.loc[joint.variant.eq("current") & ~joint.export_first]
     scores = pd.read_csv(ROOT / "prepared/forecast_scores.csv")
     lines = ["# Forecast calibration study", "", "Status: complete; historical development results only.", "",
         "All calibration comparisons use the original Gurobi backend and require the fixed-forecast control to reproduce. "
         "The fitted trees, two-day horizon, second-day point forecast, "
         "2 MWh recovery allowance, battery limits, fees and risk weight remain fixed. Short-window boundaries share the control's charge.", "",
+        "Elapsed seconds include optimization, execution replay and verification. Each activation order reports the time for the shared replay.", "",
         "## Price forecasts", "", "| Market | Calibration | Median MAE EUR/MWh | Q10–Q90 coverage |", "|---|---|---:|---:|"]
     for row in scores.itertuples():
         lines.append(f"| {row.market} | {row.calibration} | {row.median_mae_eur_mwh:.2f} | {100 * row.q10_q90_coverage:.1f}% |")
     for mode, title, dates in (("auctions", "Annual DA + IDA1–3", "1 November 2025–31 October 2026"),
                                ("all_markets", "Combined-market validation", "1 July–31 August 2026")):
         lines += ["", f"## {title}", "", dates + ".", "",
-                  "| Variant | Export first | Net EUR | Gain EUR | Gain % | Worst-decile daily EUR | Better / worse months |",
-                  "|---|---|---:|---:|---:|---:|---:|"]
+                  "| Variant | Export first | Net EUR | Gain EUR | Gain % | Worst daily EUR | Worst-decile daily EUR | Better / worse months | Replay seconds |",
+                  "|---|---|---:|---:|---:|---:|---:|---:|---:|"]
         for row in result.loc[result["mode"].eq(mode)].itertuples():
             lines.append(f"| {row.variant} | {row.export_first} | {row.net_eur:,.2f} | {row.gain_eur:+,.2f} | "
-                         f"{row.gain_percent:+.4f}% | {row.worst_decile_eur:,.2f} | {row.better_months} / {row.worse_months} |")
+                         f"{row.gain_percent:+.4f}% | {row.worst_day_eur:,.2f} | {row.worst_decile_eur:,.2f} | "
+                         f"{row.better_months} / {row.worse_months} | {row.seconds:,.1f} |")
     local = result.loc[result["mode"].eq("auctions") & result.variant.eq("current")].iloc[0]
-    lines += ["", "## Published control and interpretation", "",
+    lines += ["", "## Coverage and settled market cash", "",
+        f"In the combined window, {coverage.continuous_available.sum()} dates have verified continuous tapes and "
+        f"{coverage.afrr_available.sum()} dates have verified aFRR eligibility. "
+        f"Both inputs overlap on {(coverage.continuous_available & coverage.afrr_available).sum()} dates. "
+        "The aFRR energy cash uses modeled dispatch and activation. Each order of activation is an alternative replay.", "",
+        "[Market cash](forecast-calibration-results-markets.csv) includes the actual modeled protected energy positions, capacity receipts, "
+        "activation receipts, imbalance and battery costs. [Monthly results](forecast-calibration-results-monthly.csv) report each paired difference. "
+        "The summary CSV records the strongest and weakest months, corrective energy, discharge and auction turnover.", "",
+        "## Published control and interpretation", "",
         f"Published annual auction control: EUR {local.published_control_eur:,.2f}. Local frozen control: EUR {local.net_eur:,.2f}. "
         f"Their difference is EUR {local.net_eur - local.published_control_eur:+,.2f}; it is not a forecast-calibration gain.", "",
         f"DA-only local fixed profit: EUR {audit['day_ahead_only_profit']['current']:,.2f}; "
@@ -104,6 +150,8 @@ def main():
     path = Path("docs/forecast-calibration-results.md")
     atomic_write(path, "\n".join(lines).encode("utf-8"))
     atomic_write(path.with_suffix(".csv"), result.to_csv(index=False).encode())
+    atomic_write(path.with_name(f"{path.stem}-monthly.csv"), monthly.to_csv(index=False).encode())
+    atomic_write(path.with_name(f"{path.stem}-markets.csv"), markets.to_csv(index=False).encode())
     atomic_write(ROOT / "summary.csv", result.to_csv(index=False).encode())
     print(result[["mode", "variant", "net_eur", "gain_eur", "gain_percent"]].to_string(index=False))
 

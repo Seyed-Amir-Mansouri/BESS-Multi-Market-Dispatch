@@ -11,6 +11,8 @@ from bess_optimizer.afrr_energy import EnergyPriceLimits, backup_offers, offer_u
 from bess_optimizer.afrr_public import read_curves, verify_curves
 from bess_optimizer.auction_history import confirmed_issues, report_times
 from bess_optimizer.balancing import CAPACITY_GATE, CAPACITY_QUANTILE_FIELDS, expected_capacity_payment
+from bess_optimizer.five_market_benchmark import replay_market_cash
+from bess_optimizer.five_market_revenue_tax import verify_cash
 from bess_optimizer.market import Market, afrr_backup_deadline, afrr_capacity_times
 from bess_optimizer.overnight_target_study import TOLERANCE_MWH, auction_paths
 from bess_optimizer.reserve import PRICE_FIELDS, reserve_plan
@@ -116,7 +118,7 @@ def without_reserve(date, controls, status):
 
 
 def reserve_day(inputs, study, day, plan, battery, original, history, *, continuous=None, common=None, slippage=0.,
-                pending_ida1=False, auction_scenario_policy=auction_paths):
+                pending_ida1=False, auction_scenario_policy=auction_paths, include_settled_metrics=False):
     date = day.strftime("%Y-%m-%d")
     timeline = pd.DatetimeIndex(plan["delivery_utc"])
     cutoff, _ = afrr_capacity_times(day.date())
@@ -204,13 +206,25 @@ def reserve_day(inputs, study, day, plan, battery, original, history, *, continu
         position = protected["scheduled_mwh"].to_numpy()
         if not commitment.baseline_is_feasible(position, np.full(len(timeline), .25), battery, recovery, TOLERANCE_MWH):
             raise RuntimeError(f"{date}: {case} dispatch violates reserve protection")
+        if include_settled_metrics:
+            verify_cash(protected)
         known = offer_updates(day.date(), timeline, schedule, protected, orders, awards, issue)
         for export_first in (True, False):
             calls, ledger = rolling_offer_profile(known, timeline, inputs.profiles[date], quotes, awards, battery,
                                                   study.costs, recovery_prices, inputs.energy_limits, export_first=export_first)
-            delivery, _ = replay_profile(protected, awards, calls, battery, study.costs, recovery, export_first=export_first)
+            delivery, meters = replay_profile(protected, awards, calls, battery, study.costs, recovery, export_first=export_first)
             energy = float(protected["net_eur"].sum())
             net = energy + receipts + delivery["energy_delta_eur"]
+            if include_settled_metrics:
+                cash = replay_market_cash(protected, capacity_eur=receipts, activation_eur=delivery["activation_eur"],
+                                          imbalance_eur=meters.imbalance_eur.sum(), net_eur=net)
+                costs = protected.final_import_fee_eur.sum() + meters[["grid_charge_eur", "energy_tax_eur", "wear_eur"]].sum().sum()
+                if abs(cash["Battery costs"] + costs) > 1e-6:
+                    raise RuntimeError(f"{date}: {case} reserve cash did not reconcile to settled charges")
+                delivery.update({"settled_market_cash": cash, "corrective_mwh": delivery["recovery_mwh"],
+                                 "discharged_mwh": float(meters.exported_mwh.sum()),
+                                 "auction_turnover_mwh": float(protected[["ida1_filled_mwh", "ida2_filled_mwh",
+                                                                          "ida3_filled_mwh"]].abs().sum().sum())})
             result.append({"date": date, "case": case, "export_first": export_first, "status": "awarded",
                            "net_eur": net, "protected_energy_eur": energy, "capacity_eur": receipts, **delivery})
             updates.extend({**row, "case": case, "export_first": export_first} for row in ledger)
