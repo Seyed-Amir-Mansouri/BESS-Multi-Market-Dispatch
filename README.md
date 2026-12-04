@@ -37,19 +37,23 @@ The backtests use real historical market records from mainland Spain, including 
 
 The reference asset is a **20 MW / 40 MWh battery**. Power limits, usable capacity, round-trip efficiency, wear, fees, and taxes are configurable. Applying the tool in another country involves adapting market gates, tradable products, and settlement rules alongside the local data feeds.
 
-## Run the pilot locally
+## Run the web dashboard
 
-On Windows, install Python 3.11 or later, then double-click **Launch Dashboard.bat** in the project folder. The first launch installs the packages and opens the dashboard in your default browser. It needs internet access to install the packages.
+1. Install **Python 3.11 or later** on Windows.
+2. Clone this repository or select **Code → Download ZIP** on GitHub and extract the ZIP.
+3. Double-click **Launch Dashboard.bat** in the project folder. It creates a virtual environment, installs the dependencies, and opens the dashboard in your default browser. The first run needs internet access. Keep the launcher window open while you use the dashboard.
+
+In **New backtest**, enter your battery settings, select markets and delivery dates, and choose a data source. Completed reports show net profit, comparison with perfect foresight, market contributions, and the battery schedule.
 
 For manual setup, run the following from PowerShell in the project folder.
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -e '.[analysis]'
-.\.venv\Scripts\python.exe -m bess_optimizer.pilot --help
+.\.venv\Scripts\python.exe -m pip install -e '.[analysis,afrr]'
+.\.venv\Scripts\python.exe -m bess_optimizer.pilot dashboard --open-browser
 ```
 
-Start with the [owner pilot guide](docs/owner-pilot.md) to configure a battery and review its first schedule. The [backtesting guide](docs/replay-guide.md) covers historical inputs and how to reproduce a backtest.
+See the [owner pilot guide](docs/owner-pilot.md) for historical data and ESIOS token setup, and the [backtesting guide](docs/replay-guide.md) for how to reproduce a run.
 
 ## Pilot status
 
