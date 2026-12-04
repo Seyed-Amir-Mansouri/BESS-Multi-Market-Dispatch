@@ -13,7 +13,8 @@ Use the [ESIOS gate watch](fundamental-capture.md#monitor-a-live-decision-window
 to collect the first delivery day's demand, wind and solar receipts. Pass the
 archive directory containing the verified response ZIPs.
 
-Stage recent DA history in a CSV with
+Use the [OMIE receipt collector](omie-operator-receipts.md) to export recent
+DA history, or stage a verified CSV with
 `market,delivery_utc,status,price_eur_mwh,volume_report_issued_at,received_utc`.
 Use `DA` and `cleared` for published prices, and keep the original publication
 and receipt records. Include up to 14 days of historical reports needed by
@@ -27,7 +28,7 @@ the snapshot. It builds both target delivery calendars locally.
 ```powershell
 .\.venv\Scripts\python.exe -m experiments.pilot_da_prices issue `
   --date 2027-03-01 --receipts runs/fundamental_capture/receipts `
-  --recent-auctions runs/gate_inputs/da_report_vintages.csv `
+  --recent-auctions runs/gate_inputs/omie-da-through-2027-02-28/auction-vintages.csv `
   --output runs/owner_pilot/2027-03-01-prices
 ```
 

@@ -33,6 +33,8 @@ first becomes available to the operator.
 The [day-ahead forecast adapter](owner-da-price-forecasts.md) uses archived
 fundamentals and available clearing reports to produce the two-day forecast
 CSV for the owner shadow plan.
+The [OMIE receipt collector](omie-operator-receipts.md) archives DA and IDA
+clearing reports with their observed receipt times and exports verified vintages.
 The [replay input package](pilot-replay-inputs.md) derives market eligibility,
 verifies auction and fundamental coverage, and snapshots the replay evidence
 after the reserved window closes.

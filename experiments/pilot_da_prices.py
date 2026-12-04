@@ -68,7 +68,8 @@ def delivery_dates(stamps):
 
 def visible_updates(source, first, earliest, snapshot):
     """Choose one complete, published and received DA report per prior delivery date."""
-    data = source.loc[source["market"].eq(DA), [*AUCTION_FIELDS, RECEIVED]].copy()
+    revision = ["report_vintage"] if "report_vintage" in source else []
+    data = source.loc[source["market"].eq(DA), [*AUCTION_FIELDS, RECEIVED, *revision]].copy()
     for field in ("delivery_utc", RECEIVED):
         data[field] = report_times(data[field])
         if data[field].isna().any():
@@ -79,17 +80,24 @@ def visible_updates(source, first, earliest, snapshot):
     gates = gate_times(visible["date"], DA)
     if (published.isna() | published.lt(gates) | visible[RECEIVED].lt(published)).any():
         raise ValueError("Recent DA reports need an offset-aware publication at or after their gate and at or before receipt")
-    visible = visible.sort_values(RECEIVED).drop_duplicates([*AUCTION_FIELDS, "date"])
-    if visible.duplicated(["delivery_utc", "volume_report_issued_at"]).any():
+    if revision and visible[revision[0]].fillna("").astype(str).str.strip().eq("").any():
+        raise ValueError("Provide a vintage ID for every recent DA report")
+    visible = visible.sort_values(RECEIVED).drop_duplicates([*AUCTION_FIELDS, "date", *revision])
+    if visible.duplicated(["delivery_utc", "volume_report_issued_at", *revision]).any():
         raise ValueError("Conflicting DA records share the same report publication")
     confirmed = {}
-    for (day, _), group in visible.groupby(["date", "volume_report_issued_at"], sort=True):
+    for key, group in visible.groupby(["date", "volume_report_issued_at", *revision], sort=True):
+        day, publication = key[:2]
         group = group.sort_values("delivery_utc")
         timeline = pd.DatetimeIndex(DA.periods(day.date()))
         if (pd.DatetimeIndex(group["delivery_utc"]).equals(timeline) and group["status"].eq("cleared").all()
                 and np.isfinite(group["price_eur_mwh"]).all()):
-            confirmed[day] = group
-    return (pd.concat(confirmed.values(), ignore_index=True) if confirmed
+            available = publication, group[RECEIVED].max()
+            if day in confirmed and available == confirmed[day][0]:
+                raise ValueError("Different DA revisions have the same publication and receipt time")
+            if day not in confirmed or available > confirmed[day][0]:
+                confirmed[day] = available, group
+    return (pd.concat([group for _, group in confirmed.values()], ignore_index=True) if confirmed
             else visible.iloc[0:0])
 
 
@@ -106,7 +114,7 @@ def planning_auctions(historical, recent, first, calibration_end, snapshot):
     if recent is not None:
         updates = visible_updates(recent, day, calibration_end + DAY, snapshot)
         previous = history.groupby("date")["known_at"].max()
-        updates = updates.loc[updates["volume_report_issued_at"].gt(updates["date"].map(previous))
+        updates = updates.loc[updates["volume_report_issued_at"].ge(updates["date"].map(previous))
                               | ~updates["date"].isin(previous.index)]
         history = pd.concat([history.loc[~history["date"].isin(updates["date"])], updates], ignore_index=True)
     preceding = day - DAY

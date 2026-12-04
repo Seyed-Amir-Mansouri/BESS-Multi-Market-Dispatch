@@ -45,6 +45,20 @@ class PilotDayAheadPricesTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Conflicting DA records"):
             visible_updates(pd.concat([data, revision]), pd.Timestamp(self.first), self.calibration_end + DAY, self.snapshot)
 
+    def test_receipt_vintages_keep_same_minute_revisions_distinct(self):
+        publication = self.previous_gate + pd.Timedelta(hours=1)
+        initial = report(self.preceding, publication, publication, 11.).assign(report_vintage="original")
+        revised = initial.assign(price_eur_mwh=44., report_vintage="revised", received_utc=self.snapshot)
+        before_revision = visible_updates(pd.concat([initial, revised]), pd.Timestamp(self.first),
+                                          self.calibration_end + DAY, self.snapshot)
+        after_revision = visible_updates(pd.concat([initial, revised]), pd.Timestamp(self.first),
+                                         self.calibration_end + DAY, self.snapshot + pd.Timedelta(seconds=1))
+        self.assertTrue(before_revision.price_eur_mwh.eq(11.).all())
+        self.assertTrue(after_revision.price_eur_mwh.eq(44.).all())
+        auctions, _, _ = planning_auctions(initial, revised, self.first, self.calibration_end,
+                                           self.snapshot + pd.Timedelta(seconds=1))
+        self.assertTrue(auctions.loc[auctions["status"].eq("cleared"), "price_eur_mwh"].eq(44.).all())
+
     def test_targets_are_constructed_without_settlement_and_require_known_prior_day(self):
         published = self.previous_gate + pd.Timedelta(hours=1)
         preceding = report(self.preceding, published, published, 11.)
