@@ -10,6 +10,7 @@ import pandas as pd
 import streamlit as st
 
 from bess_optimizer.five_market_benchmark import MARKET_CASH_FIELDS
+from bess_optimizer.pilot.capacity import capacity_status, read_capacity_preview
 from bess_optimizer.pilot.continuous import continuous_status, read_continuous_preview
 from bess_optimizer.pilot.delivery import MARKETS, SOC_TOLERANCE_MWH, delivery_audit
 from bess_optimizer.pilot.intraday import intraday_status, read_preview
@@ -206,7 +207,39 @@ def order_review(path, preview, *, continuous=False):
                        f"{report['market'].lower()}-shadow-orders.csv", "text/csv", key=f"orders-{report['market']}")
 
 
-def main(path, portfolio=None, intraday=None, continuous=None):
+def capacity_review(path, preview):
+    try:
+        report = json.loads(preview.read_bytes())
+        plan = path.read_bytes()
+        if report["input_sha256"]["plan"] != sha256(plan).hexdigest():
+            raise ValueError("The capacity preview belongs to a different day-ahead plan")
+        parent = json.loads(plan)
+        read_schedule(parent)
+        expected = {**parent["battery"], "terminal_soc_mwh": parent["closing_soc_mwh"],
+                    "initial_soc_mwh": report["battery"]["initial_soc_mwh"]}
+        if report["delivery_date"] != parent["delivery_date"] or report["battery"] != expected:
+            raise ValueError("The preview changed the day-ahead delivery day, battery limits or closing charge target")
+        rows = read_capacity_preview(report)
+        health = capacity_status(report, pd.Timestamp.now(tz="UTC"))
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        st.error(f"Could not review capacity offers. {error}")
+        return
+    st.caption(f"aFRR capacity · {report['delivery_date']} · Expires {report['expires_utc']}")
+    messages = {"capacity_preview_expired": "The capacity gate or input snapshot has expired.",
+                "future_snapshot": "The input snapshot is dated in the future.",
+                "historical_snapshot": "Historical capacity preview."}
+    if health["status"] in messages:
+        st.warning(messages[health["status"]])
+    upward, downward, receipts = st.columns(3)
+    upward.metric("Peak upward offer", f"{rows.offer_up_mw.max():g} MW")
+    downward.metric("Peak downward offer", f"{rows.offer_down_mw.max():g} MW")
+    receipts.metric("Modeled capacity receipts", f"€{report['modeled_capacity_receipts_eur']:,.2f}")
+    st.line_chart(rows, x="delivery_utc", y=["offer_up_mw", "offer_down_mw"])
+    st.dataframe(rows, hide_index=True)
+    st.download_button("Download capacity offer review CSV", rows.to_csv(index=False), "capacity-shadow-offers.csv", "text/csv")
+
+
+def main(path, portfolio=None, intraday=None, continuous=None, capacity=None):
     st.set_page_config(page_title="Battery dispatch review", layout="wide")
     st.title("Battery dispatch review")
     labels = ["Shadow schedule"]
@@ -216,6 +249,8 @@ def main(path, portfolio=None, intraday=None, continuous=None):
         labels.append("Intraday review")
     if continuous is not None:
         labels.append("Continuous review")
+    if capacity is not None:
+        labels.append("aFRR capacity review")
     labels.append("Delivery audit")
     tabs = dict(zip(labels, st.tabs(labels), strict=True))
     with tabs["Shadow schedule"]:
@@ -229,6 +264,9 @@ def main(path, portfolio=None, intraday=None, continuous=None):
     if continuous is not None:
         with tabs["Continuous review"]:
             order_review(path, continuous, continuous=True)
+    if capacity is not None:
+        with tabs["aFRR capacity review"]:
+            capacity_review(path, capacity)
     with tabs["Delivery audit"]:
         delivery_review(path)
 
@@ -239,5 +277,6 @@ if __name__ == "__main__":
     parser.add_argument("portfolio", type=Path, nargs="?")
     parser.add_argument("--intraday", type=Path)
     parser.add_argument("--continuous", type=Path)
+    parser.add_argument("--capacity", type=Path)
     arguments = parser.parse_args()
-    main(arguments.plan, arguments.portfolio, arguments.intraday, arguments.continuous)
+    main(arguments.plan, arguments.portfolio, arguments.intraday, arguments.continuous, arguments.capacity)

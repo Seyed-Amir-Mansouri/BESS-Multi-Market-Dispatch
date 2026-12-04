@@ -6,11 +6,13 @@ import subprocess
 import sys
 from datetime import date
 from pathlib import Path
+from zipfile import BadZipFile
 
 import pandas as pd
 
 from bess_optimizer.omie import atomic_write
 
+from .capacity import build_capacity, capacity_status
 from .continuous import build_continuous, continuous_status
 from .delivery import MARKETS, SOC_TOLERANCE_MWH, delivery_audit
 from .intraday import INTRADAY, build_intraday, intraday_status
@@ -56,6 +58,15 @@ def main(argv=None):
     continuous.add_argument("--terminal-tolerance-mwh", type=float, default=2.)
     continuous.add_argument("--reserve-duration-quarters", type=int, default=1)
     continuous.add_argument("--solver", choices=("auto", "highs", "gurobi"), default="auto")
+    capacity = commands.add_parser("plan-capacity", help="Review deliverable aFRR capacity offers from a locked forecast")
+    capacity_sources = ("plan", "asset-config", "forecast-archive", "model-lock", "positions", "opening",
+                        "qualification", "activation-history")
+    for source in (*capacity_sources, "output"):
+        capacity.add_argument(f"--{source}", type=Path, required=True)
+    capacity.add_argument("--as-of", help="Historical snapshot time with UTC offset")
+    capacity.add_argument("--max-input-age-minutes", type=float, default=30.)
+    capacity.add_argument("--solve-seconds", type=float, default=30.)
+    capacity.add_argument("--solver", choices=("auto", "highs", "gurobi"), default="auto")
     settle = commands.add_parser("settle", help="Value the shadow plan at historical clearing prices")
     settle.add_argument("--plan", type=Path, required=True)
     settle.add_argument("--clearing", type=Path, required=True)
@@ -77,6 +88,7 @@ def main(argv=None):
     dashboard.add_argument("--portfolio", type=Path, help="Verified historical portfolio daily ledger CSV")
     dashboard.add_argument("--intraday", type=Path, help="Shadow order preview linked to the saved DA plan")
     dashboard.add_argument("--continuous", type=Path, help="Continuous shadow order preview linked to the saved DA plan")
+    dashboard.add_argument("--capacity", type=Path, help="aFRR capacity offer preview linked to the saved DA plan")
     dashboard.add_argument("--port", type=int, default=8502)
     args = parser.parse_args(argv)
     if args.command == "dashboard":
@@ -88,6 +100,8 @@ def main(argv=None):
             parser.error("The intraday order preview is unavailable")
         if args.continuous is not None and not args.continuous.is_file():
             parser.error("The continuous order preview is unavailable")
+        if args.capacity is not None and not args.capacity.is_file():
+            parser.error("The capacity offer preview is unavailable")
         if not 1 <= args.port <= 65535:
             parser.error("The port must be between 1 and 65535")
         app = Path(__file__).with_name("dashboard.py")
@@ -98,6 +112,8 @@ def main(argv=None):
             files.extend(("--intraday", str(args.intraday.resolve())))
         if args.continuous is not None:
             files.extend(("--continuous", str(args.continuous.resolve())))
+        if args.capacity is not None:
+            files.extend(("--capacity", str(args.capacity.resolve())))
         return subprocess.call([sys.executable, "-m", "streamlit", "run", str(app),
                                 "--server.address=127.0.0.1", f"--server.port={args.port}",
                                 "--browser.gatherUsageStats=false", "--", *files])
@@ -120,6 +136,11 @@ def main(argv=None):
             result = build_continuous(args)
             atomic_write(args.output, json.dumps(result, indent=2, allow_nan=False).encode("utf-8"))
             print(f"Continuous shadow review has {result['active_orders']} verified order intervals")
+        elif args.command == "plan-capacity":
+            distinct_output(args.output, [getattr(args, field.replace("-", "_")) for field in capacity_sources])
+            result = build_capacity(args)
+            atomic_write(args.output, json.dumps(result, indent=2, allow_nan=False).encode("utf-8"))
+            print(f"Capacity shadow review has {result['active_intervals']} verified offer intervals")
         elif args.command == "settle":
             distinct_output(args.output, (args.plan, args.clearing))
             result = settled_plan(json.loads(args.plan.read_text(encoding="utf-8")), args.clearing.read_bytes())
@@ -138,12 +159,13 @@ def main(argv=None):
         else:
             now = utc_timestamp(args.as_of) if args.as_of else pd.Timestamp.now(tz="UTC")
             plan = json.loads(args.plan.read_text(encoding="utf-8"))
-            statuses = {"intraday_shadow_orders": intraday_status, "continuous_shadow_orders": continuous_status}
+            statuses = {"intraday_shadow_orders": intraday_status, "continuous_shadow_orders": continuous_status,
+                        "capacity_shadow_offers": capacity_status}
             status_reader = statuses.get(plan.get("kind"), plan_status) if isinstance(plan, dict) else plan_status
             health = status_reader(plan, now)
             print(json.dumps(health, allow_nan=False))
             return 0 if health["status"] == "ready_for_shadow_review" else 2
-    except (OSError, KeyError, TypeError, ValueError, RuntimeError) as error:
+    except (OSError, KeyError, TypeError, ValueError, RuntimeError, BadZipFile) as error:
         parser.exit(1, f"{error}\n")
     return 0
 
