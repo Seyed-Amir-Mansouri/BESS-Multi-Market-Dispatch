@@ -19,6 +19,8 @@ The [capacity evidence runbook](capacity-gate-evidence.md) covers pre-gate
 forecast capture and verified export for the prospective aFRR comparison.
 The [owner intraday workflow](owner-intraday.md) reviews IDA1–3 orders
 against confirmed commitments and battery limits.
+The [owner continuous workflow](owner-continuous.md) reviews live-book
+snapshots with independent fill limits for working and proposed orders.
 
 ## Goal
 

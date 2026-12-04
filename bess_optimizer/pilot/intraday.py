@@ -46,8 +46,8 @@ def confirmed_after(market, day):
     return pd.Timestamp(timestamp).tz_convert("UTC")
 
 
-def position_snapshot(payload, timeline, as_of, earliest):
-    rows = pd.read_csv(BytesIO(payload), usecols=["delivery_utc", "received_utc", *POSITION_FIELDS])
+def position_snapshot(payload, timeline, as_of, earliest, fields=POSITION_FIELDS):
+    rows = pd.read_csv(BytesIO(payload), usecols=["delivery_utc", "received_utc", *fields])
     for column in ("delivery_utc", "received_utc"):
         rows[column] = rows[column].map(utc_timestamp)
     index = pd.DatetimeIndex(rows.delivery_utc)
@@ -56,8 +56,8 @@ def position_snapshot(payload, timeline, as_of, earliest):
     rows = rows.set_index("delivery_utc").loc[timeline]
     if not (rows.received_utc.ge(earliest) & rows.received_utc.lt(as_of)).all():
         raise ValueError("Positions and reserve awards need receipts after prior market gates and before the snapshot")
-    rows[POSITION_FIELDS] = rows[POSITION_FIELDS].apply(pd.to_numeric, errors="raise")
-    if not np.isfinite(rows[POSITION_FIELDS]).all().all():
+    rows[fields] = rows[fields].apply(pd.to_numeric, errors="raise")
+    if not np.isfinite(rows[fields]).all().all():
         raise ValueError("Position and reserve fields must be finite")
     return rows
 
@@ -91,7 +91,20 @@ def reserve_obligation(rows, duration, tolerance):
                              combine_full_call=True, mode_specific_efficiency=True)
 
 
-def fill_envelope(rows, asset, offered, limits, tolerance, recovery, duration):
+def operating_bounds(position, hours, asset, reserve, recovery, tolerance):
+    minimum, maximum = np.zeros(len(position)), np.full(len(position), asset.usable_mwh)
+    lower, upper = -asset.import_mw * hours, asset.export_mw * hours
+    if reserve is not None:
+        lower, upper, minimum, maximum = reserve.position_bounds(position, hours, asset, recovery, tolerance)
+    minimum[-1] = max(minimum[-1], asset.target_soc_mwh - tolerance)
+    maximum[-1] = min(maximum[-1], asset.target_soc_mwh + tolerance)
+    rest = hours[recovery:].sum()
+    minimum[recovery - 1] = max(minimum[recovery - 1], asset.target_soc_mwh - rest * asset.import_mw * asset.charge_efficiency)
+    maximum[recovery - 1] = min(maximum[recovery - 1], asset.target_soc_mwh + rest * asset.export_mw / asset.discharge_efficiency)
+    return lower, upper, minimum, maximum
+
+
+def fill_envelope(rows, asset, offered, limits, tolerance, recovery, duration, *, pending=None):
     """Rebuild the rounded orders' physical envelopes independently of the optimizer."""
     position = rows.committed_mwh.to_numpy(dtype=float)
     hours = np.full(len(rows), QUARTER_HOURS)
@@ -103,18 +116,13 @@ def fill_envelope(rows, asset, offered, limits, tolerance, recovery, duration):
         raise ValueError("Orders must use valid limits and 0.1 MW lots")
     lower = position + np.minimum(offered, 0.) * hours
     upper = position + np.maximum(offered, 0.) * hours
+    if pending is not None:
+        lower -= pending[:, 0] * hours
+        upper += pending[:, 1] * hours
     low = asset.initial_soc_mwh + np.cumsum(charge_change(upper, asset))
     high = asset.initial_soc_mwh + np.cumsum(charge_change(lower, asset))
-    minimum, maximum = np.zeros(len(rows)), np.full(len(rows), asset.usable_mwh)
     reserve = reserve_obligation(rows, duration, tolerance)
-    lower_power, upper_power = -asset.import_mw * hours, asset.export_mw * hours
-    if reserve is not None:
-        lower_power, upper_power, minimum, maximum = reserve.position_bounds(position, hours, asset, recovery, tolerance)
-    minimum[-1] = max(minimum[-1], asset.target_soc_mwh - tolerance)
-    maximum[-1] = min(maximum[-1], asset.target_soc_mwh + tolerance)
-    rest = hours[recovery:].sum()
-    minimum[recovery - 1] = max(minimum[recovery - 1], asset.target_soc_mwh - rest * asset.import_mw * asset.charge_efficiency)
-    maximum[recovery - 1] = min(maximum[recovery - 1], asset.target_soc_mwh + rest * asset.export_mw / asset.discharge_efficiency)
+    lower_power, upper_power, minimum, maximum = operating_bounds(position, hours, asset, reserve, recovery, tolerance)
     if ((lower < lower_power - EPSILON).any() or (upper > upper_power + EPSILON).any()
             or (low < minimum - EPSILON).any() or (high > maximum + EPSILON).any()):
         raise ValueError("No safe preview: an independent fill outcome exceeds power, charge, reserve or recovery limits")
@@ -126,12 +134,13 @@ def recovery_index(timeline, reserve):
     return max(continuous_close, reserve.recovery_start if reserve else 0)
 
 
-def scenario_cash(position, hours, offered, economics, asset, costs, rules, solver, recovery, market, da_prices, premiums):
+def incremental_cash(position, hours, offered, economics, asset, costs, rules, solver, recovery, market, da_prices, premiums):
     """Value each fill path against leaving the same commitments in place."""
     reference = dispatch_after_fills(position, hours, asset, solver, first_period=recovery)
     fill_rates = np.where(offered > 0, economics.sell_paths, economics.buy_paths)
     fills = fill_rates * offered * hours
-    prices = economics.price_paths
+    prices = (np.where(offered > 0., economics.sell_limit, economics.buy_limit) if economics.settle_at_limit
+              else economics.price_paths)
     trading = (fills * prices - np.abs(fills) * rules.fee_eur_mwh
                - np.maximum(fills, 0.) * costs.sale_tax(prices, market)).sum(axis=1)
     late = np.abs(da_prices[-4:]).mean()
@@ -148,12 +157,32 @@ def scenario_cash(position, hours, offered, economics, asset, costs, rules, solv
         scheduled = position + fill
         dispatched = dispatch_after_fills(scheduled, hours, asset, solver, first_period=recovery)
         results.append(float(traded + physical_cash(dispatched, scheduled) - control))
-    losses = np.sort(results)
-    if not np.isfinite(losses).all():
+    if not np.isfinite(results).all():
         raise ValueError("The order scenarios produced nonfinite cash")
+    return np.array(results)
+
+
+def scenario_cash(position, hours, offered, economics, asset, costs, rules, solver, recovery, market, da_prices, premiums):
+    results = incremental_cash(position, hours, offered, economics, asset, costs, rules, solver, recovery, market, da_prices, premiums)
+    losses = np.sort(results)
     weights = np.clip(len(losses) * .10 - np.arange(len(losses)), 0., 1.)
     return {"scenario_count": len(results), "mean_increment_eur": float(np.mean(results)),
             "worst_decile_increment_eur": float(losses @ weights / weights.sum()), "worst_increment_eur": float(losses[0])}
+
+
+def owner_terms(path, payload, plan):
+    configured, costs, auction, continuous = asset_settings(SimpleNamespace(
+        asset_config=path, import_mw=None, export_mw=None, usable_mwh=None,
+        import_cost=None, export_cost=None, import_tax=None, export_tax=None, wear_cost=None))
+    if (sha256(payload).hexdigest() != plan["asset_sha256"] or path.read_bytes() != payload
+            or asdict(replace(configured, initial_soc_mwh=plan["battery"]["initial_soc_mwh"],
+                              terminal_soc_mwh=configured.target_soc_mwh)) != plan["battery"]):
+        raise ValueError("Use the original owner asset configuration and battery limits")
+    fee = plan["scheduled_import_fee_eur_mwh"]
+    auction = auction or AuctionAssumptions(final_import_fee_eur_mwh=fee)
+    if auction.final_import_fee_eur_mwh != fee:
+        raise ValueError("The scheduled import fee differs from the day-ahead plan")
+    return configured, costs, auction, continuous
 
 
 def build_intraday(args):
@@ -172,17 +201,7 @@ def build_intraday(args):
     if (not isfinite(args.max_forecast_age_hours) or args.max_forecast_age_hours <= 0.
             or not isfinite(args.risk_weight) or not 0. <= args.risk_weight <= 1.):
         raise ValueError("Choose positive input freshness and a risk weight between zero and one")
-    configured, costs, rules, _ = asset_settings(SimpleNamespace(
-        asset_config=args.asset_config, import_mw=None, export_mw=None, usable_mwh=None,
-        import_cost=None, export_cost=None, import_tax=None, export_tax=None, wear_cost=None))
-    if (sha256(sources["asset_config"]).hexdigest() != plan["asset_sha256"] or args.asset_config.read_bytes() != sources["asset_config"]
-            or asdict(replace(configured, initial_soc_mwh=plan["battery"]["initial_soc_mwh"],
-                              terminal_soc_mwh=configured.target_soc_mwh)) != plan["battery"]):
-        raise ValueError("Use the original owner asset configuration and battery limits")
-    fee = plan["scheduled_import_fee_eur_mwh"]
-    rules = rules or AuctionAssumptions(final_import_fee_eur_mwh=fee)
-    if rules.final_import_fee_eur_mwh != fee:
-        raise ValueError("The scheduled import fee differs from the day-ahead plan")
+    configured, costs, rules, _ = owner_terms(args.asset_config, sources["asset_config"], plan)
     opening = json.loads(sources["opening"])
     if utc_timestamp(opening["delivery_utc"]) != timeline[0]:
         raise ValueError("Provide projected opening charge at the first eligible delivery quarter")

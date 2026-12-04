@@ -41,6 +41,7 @@ Stale, missing, ambiguous or late inputs stop the plan before publication. The c
 For consecutive days in shadow operation, replace `--opening-soc-mwh` with `--prior-plan runs/owner_pilot/2026-10-25.json` when building the 26 October plan. Use a fresh two-day forecast and a new output file. The command checks the prior plan's delivery date, battery limits, charge path and closed auction gate against the new inputs. Keep the same asset configuration file. The result and `status` record the previous file's SHA-256 and the carried opening charge. Use `--opening-soc-mwh` to supply an updated projection based on site measurements and commitments.
 
 Use the [intraday review workflow](owner-intraday.md) to prepare IDA1–3 shadow orders using the confirmed energy position and reserve awards.
+Use the [continuous review workflow](owner-continuous.md) between auction gates with a timestamped displayed book and working order quantities.
 
 ## Review, monitor and settle
 

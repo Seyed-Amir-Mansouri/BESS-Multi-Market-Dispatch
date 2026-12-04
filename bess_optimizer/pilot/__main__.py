@@ -11,6 +11,7 @@ import pandas as pd
 
 from bess_optimizer.omie import atomic_write
 
+from .continuous import build_continuous, continuous_status
 from .delivery import MARKETS, SOC_TOLERANCE_MWH, delivery_audit
 from .intraday import INTRADAY, build_intraday, intraday_status
 from .schedule import build_plan, plan_status, settled_plan, utc_timestamp
@@ -46,6 +47,15 @@ def main(argv=None):
     intraday.add_argument("--reserve-duration-quarters", type=int, default=1)
     intraday.add_argument("--risk-weight", type=float, default=.10)
     intraday.add_argument("--solver", choices=("auto", "highs", "gurobi"), default="auto")
+    continuous = commands.add_parser("plan-continuous", help="Review shadow orders against displayed liquidity and working orders")
+    for source in ("plan", "asset-config", "book", "positions", "opening", "output"):
+        continuous.add_argument(f"--{source}", type=Path, required=True)
+    continuous.add_argument("--as-of", help="Historical snapshot time with UTC offset")
+    continuous.add_argument("--max-book-age-seconds", type=float, default=30.)
+    continuous.add_argument("--max-position-age-seconds", type=float, default=120.)
+    continuous.add_argument("--terminal-tolerance-mwh", type=float, default=2.)
+    continuous.add_argument("--reserve-duration-quarters", type=int, default=1)
+    continuous.add_argument("--solver", choices=("auto", "highs", "gurobi"), default="auto")
     settle = commands.add_parser("settle", help="Value the shadow plan at historical clearing prices")
     settle.add_argument("--plan", type=Path, required=True)
     settle.add_argument("--clearing", type=Path, required=True)
@@ -66,6 +76,7 @@ def main(argv=None):
     dashboard.add_argument("--plan", type=Path, required=True)
     dashboard.add_argument("--portfolio", type=Path, help="Verified historical portfolio daily ledger CSV")
     dashboard.add_argument("--intraday", type=Path, help="Shadow order preview linked to the saved DA plan")
+    dashboard.add_argument("--continuous", type=Path, help="Continuous shadow order preview linked to the saved DA plan")
     dashboard.add_argument("--port", type=int, default=8502)
     args = parser.parse_args(argv)
     if args.command == "dashboard":
@@ -75,6 +86,8 @@ def main(argv=None):
             parser.error("The portfolio ledger is unavailable")
         if args.intraday is not None and not args.intraday.is_file():
             parser.error("The intraday order preview is unavailable")
+        if args.continuous is not None and not args.continuous.is_file():
+            parser.error("The continuous order preview is unavailable")
         if not 1 <= args.port <= 65535:
             parser.error("The port must be between 1 and 65535")
         app = Path(__file__).with_name("dashboard.py")
@@ -83,6 +96,8 @@ def main(argv=None):
             files.append(str(args.portfolio.resolve()))
         if args.intraday is not None:
             files.extend(("--intraday", str(args.intraday.resolve())))
+        if args.continuous is not None:
+            files.extend(("--continuous", str(args.continuous.resolve())))
         return subprocess.call([sys.executable, "-m", "streamlit", "run", str(app),
                                 "--server.address=127.0.0.1", f"--server.port={args.port}",
                                 "--browser.gatherUsageStats=false", "--", *files])
@@ -100,6 +115,11 @@ def main(argv=None):
             result = build_intraday(args)
             atomic_write(args.output, json.dumps(result, indent=2, allow_nan=False).encode("utf-8"))
             print(f"{result['market']} shadow review has {result['active_orders']} verified order intervals")
+        elif args.command == "plan-continuous":
+            distinct_output(args.output, (args.plan, args.asset_config, args.book, args.positions, args.opening))
+            result = build_continuous(args)
+            atomic_write(args.output, json.dumps(result, indent=2, allow_nan=False).encode("utf-8"))
+            print(f"Continuous shadow review has {result['active_orders']} verified order intervals")
         elif args.command == "settle":
             distinct_output(args.output, (args.plan, args.clearing))
             result = settled_plan(json.loads(args.plan.read_text(encoding="utf-8")), args.clearing.read_bytes())
@@ -118,8 +138,9 @@ def main(argv=None):
         else:
             now = utc_timestamp(args.as_of) if args.as_of else pd.Timestamp.now(tz="UTC")
             plan = json.loads(args.plan.read_text(encoding="utf-8"))
-            intraday_preview = isinstance(plan, dict) and plan.get("kind") == "intraday_shadow_orders"
-            health = intraday_status(plan, now) if intraday_preview else plan_status(plan, now)
+            statuses = {"intraday_shadow_orders": intraday_status, "continuous_shadow_orders": continuous_status}
+            status_reader = statuses.get(plan.get("kind"), plan_status) if isinstance(plan, dict) else plan_status
+            health = status_reader(plan, now)
             print(json.dumps(health, allow_nan=False))
             return 0 if health["status"] == "ready_for_shadow_review" else 2
     except (OSError, KeyError, TypeError, ValueError, RuntimeError) as error:

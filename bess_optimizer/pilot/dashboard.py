@@ -10,6 +10,7 @@ import pandas as pd
 import streamlit as st
 
 from bess_optimizer.five_market_benchmark import MARKET_CASH_FIELDS
+from bess_optimizer.pilot.continuous import continuous_status, read_continuous_preview
 from bess_optimizer.pilot.delivery import MARKETS, SOC_TOLERANCE_MWH, delivery_audit
 from bess_optimizer.pilot.intraday import intraday_status, read_preview
 from bess_optimizer.pilot.schedule import plan_status, read_schedule, settled_plan
@@ -163,7 +164,7 @@ def portfolio_review(path):
     st.download_button("Download this replay CSV", data.to_csv(index=False), "portfolio-replay.csv", "text/csv")
 
 
-def intraday_review(path, preview):
+def order_review(path, preview, *, continuous=False):
     try:
         report = json.loads(preview.read_bytes())
         plan = path.read_bytes()
@@ -175,29 +176,37 @@ def intraday_review(path, preview):
                             "initial_soc_mwh": report["battery"]["initial_soc_mwh"]}
         if report["delivery_date"] != parent["delivery_date"] or report["battery"] != expected_battery:
             raise ValueError("The preview changed the day-ahead delivery day, battery limits or closing charge target")
-        rows = read_preview(report)
-        health = intraday_status(report, pd.Timestamp.now(tz="UTC"))
+        preview_reader = read_continuous_preview if continuous else read_preview
+        status_reader = continuous_status if continuous else intraday_status
+        rows = preview_reader(report)
+        health = status_reader(report, pd.Timestamp.now(tz="UTC"))
     except (OSError, KeyError, TypeError, ValueError) as error:
-        st.error(f"Could not review intraday orders. {error}")
+        st.error(f"Could not review shadow orders. {error}")
         return
-    st.caption(f"{report['market']} · {report['delivery_date']} · Gate {report['expires_utc']}")
+    st.caption(f"{report['market']} · {report['delivery_date']} · Expires {report['expires_utc']}")
     messages = {"auction_closed": "The auction gate is closed.",
                 "input_stale": "The input snapshot is stale.",
                 "future_snapshot": "The input snapshot is dated in the future.",
-                "historical_snapshot": "Historical order preview."}
+                "historical_snapshot": "Historical order preview.",
+                "snapshot_expired": "The continuous book or position snapshot has expired."}
     if health["status"] in messages:
         st.warning(messages[health["status"]])
     orders, expected, downside = st.columns(3)
     orders.metric("Order intervals", str(report["active_orders"]))
-    expected.metric("Modeled incremental cash", f"€{report['forecast_cash']['mean_increment_eur']:,.2f}")
-    downside.metric("Worst-decile scenario cash", f"€{report['forecast_cash']['worst_decile_increment_eur']:,.2f}")
+    if continuous:
+        expected.metric("Displayed-fill incremental cash", f"€{report['forecast_cash']['displayed_fill_increment_eur']:,.2f}")
+        downside.metric("Worst tested fill outcome", f"€{report['forecast_cash']['worst_tested_increment_eur']:,.2f}")
+    else:
+        expected.metric("Modeled incremental cash", f"€{report['forecast_cash']['mean_increment_eur']:,.2f}")
+        downside.metric("Worst-decile scenario cash", f"€{report['forecast_cash']['worst_decile_increment_eur']:,.2f}")
     st.line_chart(rows, x="delivery_utc", y=["confirmed_soc_mwh", "minimum_fill_soc_mwh", "maximum_fill_soc_mwh"])
     st.subheader("Shadow order limits")
     st.dataframe(rows, hide_index=True)
-    st.download_button("Download shadow order review CSV", rows.to_csv(index=False), "intraday-shadow-orders.csv", "text/csv")
+    st.download_button("Download shadow order review CSV", rows.to_csv(index=False),
+                       f"{report['market'].lower()}-shadow-orders.csv", "text/csv", key=f"orders-{report['market']}")
 
 
-def main(path, portfolio=None, intraday=None):
+def main(path, portfolio=None, intraday=None, continuous=None):
     st.set_page_config(page_title="Battery dispatch review", layout="wide")
     st.title("Battery dispatch review")
     labels = ["Shadow schedule"]
@@ -205,6 +214,8 @@ def main(path, portfolio=None, intraday=None):
         labels.append("Portfolio replay")
     if intraday is not None:
         labels.append("Intraday review")
+    if continuous is not None:
+        labels.append("Continuous review")
     labels.append("Delivery audit")
     tabs = dict(zip(labels, st.tabs(labels), strict=True))
     with tabs["Shadow schedule"]:
@@ -214,7 +225,10 @@ def main(path, portfolio=None, intraday=None):
             portfolio_review(portfolio)
     if intraday is not None:
         with tabs["Intraday review"]:
-            intraday_review(path, intraday)
+            order_review(path, intraday)
+    if continuous is not None:
+        with tabs["Continuous review"]:
+            order_review(path, continuous, continuous=True)
     with tabs["Delivery audit"]:
         delivery_review(path)
 
@@ -224,5 +238,6 @@ if __name__ == "__main__":
     parser.add_argument("plan", type=Path)
     parser.add_argument("portfolio", type=Path, nargs="?")
     parser.add_argument("--intraday", type=Path)
+    parser.add_argument("--continuous", type=Path)
     arguments = parser.parse_args()
-    main(arguments.plan, arguments.portfolio, arguments.intraday)
+    main(arguments.plan, arguments.portfolio, arguments.intraday, arguments.continuous)
