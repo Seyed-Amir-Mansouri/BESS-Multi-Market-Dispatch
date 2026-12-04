@@ -25,6 +25,8 @@ The [owner capacity workflow](owner-capacity.md) sizes aFRR offers from
 pre-gate forecasts and checks working fills and activation stress.
 The [owner balancing-energy workflow](owner-balancing.md) prices confirmed
 awards at the backup and rolling deadlines and records delivery exceptions.
+The [ESIOS receipt collector](fundamental-capture.md) preserves live input
+responses and checks which forecast hours are available for each gate.
 
 ## Goal
 
