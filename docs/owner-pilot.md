@@ -1,4 +1,31 @@
-# Owner shadow workflow
+# Owner backtests and dispatch review
+
+## Run a backtest for an owner’s battery
+
+Start the local dashboard with the analysis dependencies installed.
+
+```powershell
+.\.venv\Scripts\python.exe -m bess_optimizer.pilot dashboard
+```
+
+In **New backtest**, select day-ahead only or day-ahead plus IDA1, IDA2 and IDA3. Enter the battery’s usable energy, charge and discharge power limits, efficiencies, opening and closing charge, and flat tariffs, taxes, fees and wear costs. Select inclusive delivery dates in mainland Spain. The dispatch commits one day at a time with a two-day lookahead. The final lookahead needs one more day of market inputs.
+
+**Local CSV archives** accepts the project’s OMIE auction, ESIOS forecast and imbalance, and MIBGAS index CSV formats. **Check archive dates** lists uninterrupted windows of eligible delivery days for the selected configuration. The date check uses real market products, including clock changes and the IDA3 afternoon session. **Download from market sources** uses the existing OMIE, ESIOS and MIBGAS adapters. Set `ESIOS_API_KEY` in the dashboard’s environment for new downloads. **Download and check dates** prepares data without fitting and running the backtest. The next run uses cached downloads for the same dates. Select **Refresh previously downloaded data** to request updated source files. The run needs enough confirmed history for training and calibration. Older OMIE files may require a local archive. Source access and data-use terms apply to any downloaded or supplied archive. [OMIE files](https://www.omie.es/en/file-access-list) · [ESIOS API access](https://www.esios.ree.es/es/pagina/api) · [ESIOS data terms](https://www.esios.ree.es/es/aviso-legal-y-politica-de-privacidad)
+
+Use **Prepare request for review** to export the configuration for an assisted backtest. The receiver can replace CSV paths with their own authorized copies. Relative paths in a request are resolved from that request’s folder. Set `inputs` to `null` to use the download adapters.
+
+```powershell
+.\.venv\Scripts\python.exe -m bess_optimizer.pilot backtest `
+  --request backtest-request.json --output runs/owner_backtests/example
+```
+
+The results include total and market-level cash, traded energy, the euro gap and percentage of matched hindsight, monthly results, downside, and the interval dispatch and charge trajectory. The summary records the battery’s evaluation dates, publication cutoffs, runtime and input checksums. The request, schedule and cash ledgers can be downloaded from the dashboard. Cash is modeled after configured variable charges. Fixed costs, capital costs and project financing are outside this calculation.
+
+The owner runner refits the quantile forecasters on the selected archives and applies the pilot’s two-day cash screen at EUR 12.50/MWh of usable energy. The auction configuration uses sequential gates, conservative fills, and a final two-hour charge recovery window. Models use confirmed clearing publications for gate-sensitive inputs and the supplied delivery-stamped D+1 fundamental forecasts. Their original receipt vintages require external verification. The auction runner uses assumed fills and fees and leaves real exchange eligibility and actual settlement for operator review. Continuous intraday and aFRR capacity and balancing energy remain in their separate replay and review workflows.
+
+For day-ahead, perfect foresight optimizes the full date range with the same opening and closing charge. For four auctions, the daily hindsight comparison also shares the strategy’s overnight handoffs, fees, liquidity limits and recovery window, with flexibility to choose when to make same-direction recovery inside that window. When the solver returns a bound, the range spans the feasible reference schedule and certified upper bound. Market percentages compare contributions within the two portfolio schedules and are shown for positive reference cash.
+
+## Review a dispatch plan
 
 Use the local pilot to prepare a two-day day-ahead dispatch plan for a Spanish mainland battery, review the first delivery day's schedule, and compare the modeled cash with cleared prices. The shadow workflow uses the owner's archived price forecasts. The existing research dashboard covers the historical day-ahead, intraday and reserve portfolios. The pilot has no market submission or battery control interface.
 

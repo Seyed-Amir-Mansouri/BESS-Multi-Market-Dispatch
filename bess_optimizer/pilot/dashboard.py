@@ -10,6 +10,7 @@ import pandas as pd
 import streamlit as st
 
 from bess_optimizer.five_market_benchmark import MARKET_CASH_FIELDS
+from bess_optimizer.pilot.backtest_dashboard import backtest_panel
 from bess_optimizer.pilot.balancing import balancing_status, read_balancing_preview
 from bess_optimizer.pilot.capacity import capacity_status, read_capacity_preview
 from bess_optimizer.pilot.continuous import continuous_status, read_continuous_preview
@@ -277,10 +278,12 @@ def balancing_review(path, preview, capacity=None):
     st.download_button("Download balancing-energy review CSV", rows.to_csv(index=False), "balancing-shadow-quotes.csv", "text/csv")
 
 
-def main(path, portfolio=None, intraday=None, continuous=None, capacity=None, balancing=None):
-    st.set_page_config(page_title="Battery dispatch review", layout="wide")
-    st.title("Battery dispatch review")
-    labels = ["Shadow schedule"]
+def main(path=None, portfolio=None, intraday=None, continuous=None, capacity=None, balancing=None, *, workspace=None):
+    st.set_page_config(page_title="Battery dispatch pilot", layout="wide")
+    st.title("Battery dispatch pilot")
+    labels = []
+    if path is not None:
+        labels.append("Shadow schedule")
     if portfolio is not None:
         labels.append("Portfolio replay")
     if intraday is not None:
@@ -291,10 +294,16 @@ def main(path, portfolio=None, intraday=None, continuous=None, capacity=None, ba
         labels.append("aFRR capacity review")
     if balancing is not None:
         labels.append("aFRR energy review")
-    labels.append("Delivery audit")
+    if path is not None:
+        labels.append("Delivery audit")
+    if not labels:
+        backtest_panel(workspace or Path.cwd())
+        return
+    labels.append("New backtest")
     tabs = dict(zip(labels, st.tabs(labels), strict=True))
-    with tabs["Shadow schedule"]:
-        schedule_review(path)
+    if path is not None:
+        with tabs["Shadow schedule"]:
+            schedule_review(path)
     if portfolio is not None:
         with tabs["Portfolio replay"]:
             portfolio_review(portfolio)
@@ -310,17 +319,24 @@ def main(path, portfolio=None, intraday=None, continuous=None, capacity=None, ba
     if balancing is not None:
         with tabs["aFRR energy review"]:
             balancing_review(path, balancing, capacity)
-    with tabs["Delivery audit"]:
-        delivery_review(path)
+    if path is not None:
+        with tabs["Delivery audit"]:
+            delivery_review(path)
+    with tabs["New backtest"]:
+        backtest_panel(workspace or Path.cwd())
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("plan", type=Path)
-    parser.add_argument("portfolio", type=Path, nargs="?")
+    parser.add_argument("plan_file", type=Path, nargs="?")
+    parser.add_argument("portfolio_file", type=Path, nargs="?")
+    parser.add_argument("--plan", type=Path)
+    parser.add_argument("--portfolio", type=Path)
     parser.add_argument("--intraday", type=Path)
     parser.add_argument("--continuous", type=Path)
     parser.add_argument("--capacity", type=Path)
     parser.add_argument("--balancing", type=Path)
+    parser.add_argument("--workspace", type=Path, default=Path.cwd())
     arguments = parser.parse_args()
-    main(arguments.plan, arguments.portfolio, arguments.intraday, arguments.continuous, arguments.capacity, arguments.balancing)
+    main(arguments.plan or arguments.plan_file, arguments.portfolio or arguments.portfolio_file,
+         arguments.intraday, arguments.continuous, arguments.capacity, arguments.balancing, workspace=arguments.workspace)

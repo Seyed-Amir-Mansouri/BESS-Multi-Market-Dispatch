@@ -132,17 +132,28 @@ def main(argv=None):
     monitor.add_argument("--active", action="append", default=[], choices=tuple(READERS), help="Require current review readiness for this stage; repeat as needed")
     monitor.add_argument("--as-of", help="Rehearse the monitor at a historical time with UTC offset")
     dashboard = commands.add_parser("dashboard", help="Open a local schedule and cash dashboard")
-    dashboard.add_argument("--plan", type=Path, required=True)
+    dashboard.add_argument("--plan", type=Path, help="Optional saved day-ahead dispatch plan")
     dashboard.add_argument("--portfolio", type=Path, help="Verified historical portfolio daily ledger CSV")
     dashboard.add_argument("--intraday", type=Path, help="Shadow order preview linked to the saved DA plan")
     dashboard.add_argument("--continuous", type=Path, help="Continuous shadow order preview linked to the saved DA plan")
     dashboard.add_argument("--capacity", type=Path, help="aFRR capacity offer preview linked to the saved DA plan")
     dashboard.add_argument("--balancing", type=Path, help="aFRR balancing-energy quote preview linked to the saved DA plan")
     dashboard.add_argument("--port", type=int, default=8502)
+    dashboard.add_argument("--workspace", type=Path, default=Path.cwd(), help="Local archive and backtest workspace")
+    backtest = commands.add_parser("backtest", help="Run a battery-owner historical backtest")
+    backtest.add_argument("--request", type=Path, required=True, help="JSON request exported by the dashboard")
+    backtest.add_argument("--output", type=Path, required=True, help="New run directory")
+    backtest.add_argument("--cache", type=Path, help="Operator download cache")
+    backtest.add_argument("--prepare-only", action="store_true", help="Prepare and check data without fitting and replaying")
+    backtest.add_argument("--refresh-data", action="store_true", help="Fetch fresh downloads instead of using the source cache")
     args = parser.parse_args(argv)
     if args.command == "dashboard":
-        if not args.plan.is_file():
+        if args.plan is not None and not args.plan.is_file():
             parser.error("The schedule file is unavailable")
+        if args.plan is None and any((args.intraday, args.continuous, args.capacity, args.balancing)):
+            parser.error("Order and offer previews require --plan")
+        if not args.workspace.is_dir():
+            parser.error("The backtest workspace is unavailable")
         if args.portfolio is not None and not args.portfolio.is_file():
             parser.error("The portfolio ledger is unavailable")
         if args.intraday is not None and not args.intraday.is_file():
@@ -156,9 +167,11 @@ def main(argv=None):
         if not 1 <= args.port <= 65535:
             parser.error("The port must be between 1 and 65535")
         app = Path(__file__).with_name("dashboard.py")
-        files = [str(args.plan.resolve())]
+        files = ["--workspace", str(args.workspace.resolve())]
+        if args.plan is not None:
+            files.extend(("--plan", str(args.plan.resolve())))
         if args.portfolio is not None:
-            files.append(str(args.portfolio.resolve()))
+            files.extend(("--portfolio", str(args.portfolio.resolve())))
         if args.intraday is not None:
             files.extend(("--intraday", str(args.intraday.resolve())))
         if args.continuous is not None:
@@ -171,6 +184,14 @@ def main(argv=None):
                                 "--server.address=127.0.0.1", f"--server.port={args.port}",
                                 "--browser.gatherUsageStats=false", "--", *files])
     try:
+        if args.command == "backtest":
+            from .backtest_run import run
+
+            result = run(args.request.resolve(), args.output.resolve(), args.cache,
+                         prepare_only=args.prepare_only, refresh_data=args.refresh_data)
+            if result is not None:
+                print(f"Backtest net profit EUR {result['strategy_eur']:,.2f}. Report saved to {args.output}.")
+            return 0
         if args.command == "plan":
             sources = [args.asset_config, args.forecast]
             if args.prior_plan is not None:
