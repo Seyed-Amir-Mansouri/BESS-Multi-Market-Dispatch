@@ -64,6 +64,9 @@ After the [matched portfolio comparison](forecast-calibration-status.md) finishe
 
 `status` returns JSON. Exit code 0 means the saved shadow schedule passes validation and its eligible forecast receipts are current before the gate. Exit code 2 reports a closed auction, a stale forecast or a future snapshot. Exit code 1 reports an input or validation error. An external monitor can alert on those results. After clearing, provide `delivery_utc,price_eur_mwh` for the whole scheduled day. The settlement command and dashboard value the planned quantities at that day's clearing prices under full shadow fills. The CSV preserves expected and clearing-valued interval cash. A meter and actual fills are required for an owner settlement reconciliation.
 
+Use the [delivery monitor](owner-delivery-monitor.md) to review linked
+auction, continuous and aFRR evidence together and alert on current decisions.
+
 ## Audit a completed delivery day
 
 The **Delivery audit** dashboard tab and `audit-delivery` command use the same site evidence and cash calculation. Keep each CSV with the source exchange, meter or operator record. Use offset-aware quarter-hour start times and a complete Spanish delivery day in each file, including the 92 or 100 quarters on clock-change days.

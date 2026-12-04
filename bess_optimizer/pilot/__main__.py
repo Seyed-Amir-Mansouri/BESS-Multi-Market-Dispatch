@@ -17,6 +17,7 @@ from .capacity import build_capacity, capacity_status
 from .continuous import build_continuous, continuous_status
 from .delivery import MARKETS, SOC_TOLERANCE_MWH, delivery_audit
 from .intraday import INTRADAY, build_intraday, intraday_status
+from .monitor import ARTIFACTS, READERS, monitor_delivery
 from .order_handoff import reconcile_for_review
 from .schedule import build_plan, plan_status, settled_plan, utc_timestamp
 
@@ -98,6 +99,13 @@ def main(argv=None):
     status = commands.add_parser("status", help="Check the saved schedule, input freshness and auction gate")
     status.add_argument("--plan", type=Path, required=True)
     status.add_argument("--as-of", help="Check against a historical time with UTC offset")
+    monitor = commands.add_parser("monitor-delivery", help="Check the linked evidence for one delivery day")
+    monitor.add_argument("--plan", type=Path, required=True, help="Original day-ahead shadow plan")
+    for stage in ARTIFACTS[1:]:
+        monitor.add_argument(f"--{stage}", type=Path, help=f"Saved evidence for {stage}")
+    monitor.add_argument("--require", action="append", default=[], choices=ARTIFACTS, help="Require this stage's evidence; repeat as needed")
+    monitor.add_argument("--active", action="append", default=[], choices=tuple(READERS), help="Require current review readiness for this stage; repeat as needed")
+    monitor.add_argument("--as-of", help="Rehearse the monitor at a historical time with UTC offset")
     dashboard = commands.add_parser("dashboard", help="Open a local schedule and cash dashboard")
     dashboard.add_argument("--plan", type=Path, required=True)
     dashboard.add_argument("--portfolio", type=Path, help="Verified historical portfolio daily ledger CSV")
@@ -189,6 +197,10 @@ def main(argv=None):
             print(f"{result['status']} — EUR {result['metered_net_eur']:,.2f} after configured costs, "
                   f"{result['flagged_intervals']} flagged intervals")
             return 2 if result["flagged_intervals"] else 0
+        elif args.command == "monitor-delivery":
+            result, code = monitor_delivery(args)
+            print(json.dumps(result, allow_nan=False))
+            return code
         else:
             now = utc_timestamp(args.as_of) if args.as_of else pd.Timestamp.now(tz="UTC")
             plan = json.loads(args.plan.read_text(encoding="utf-8"))

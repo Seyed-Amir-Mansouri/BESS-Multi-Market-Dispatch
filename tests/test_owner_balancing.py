@@ -19,8 +19,11 @@ from bess_optimizer.pilot.capacity import read_capacity_preview
 
 
 class OwnerBalancingTest(unittest.TestCase):
-    def fixture(self, folder):
+    def fixture(self, folder, *, day_ahead=None):
         command, files, timeline, _ = test_owner_capacity.OwnerCapacityTest().fixture(folder)
+        if day_ahead is not None:
+            files["plan"] = day_ahead
+            command[command.index("--plan") + 1] = str(day_ahead)
         if main(command) != 0:
             raise RuntimeError("Capacity fixture failed")
         files["capacity"] = files["output"]

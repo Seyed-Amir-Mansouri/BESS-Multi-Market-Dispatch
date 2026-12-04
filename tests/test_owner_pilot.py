@@ -42,6 +42,7 @@ class OwnerPilotTest(unittest.TestCase):
             run = subprocess.run(command, capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, run.stderr)
             plan = json.loads(plan_path.read_text(encoding="utf-8"))
+            self.assertTrue(plan["historical_snapshot"])
             self.assertEqual(plan["planning_intervals"], 196)
             self.assertEqual(plan["battery"]["initial_soc_mwh"], 3.)
             schedule = read_schedule(plan)

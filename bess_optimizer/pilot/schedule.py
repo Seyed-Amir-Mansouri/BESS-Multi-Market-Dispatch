@@ -128,6 +128,7 @@ def build_plan(args):
         stress_profit = float(dispatch.settle(stressed, objective_costs, hours=hours)[:periods].sum())
     return {"schema_version": 1, "kind": "day_ahead_shadow_plan", "delivery_date": first.isoformat(),
             "as_of_utc": as_of.isoformat(), "expires_utc": gate.isoformat(), "solver": dispatch.solver,
+            "historical_snapshot": args.as_of is not None,
             "lookahead_days": 2, "schedule_intervals": periods, "planning_intervals": len(timeline),
             "battery": asdict(asset), "costs": asdict(objective_costs), "scheduled_import_fee_eur_mwh": fee,
             "opening_soc_source": basis,
