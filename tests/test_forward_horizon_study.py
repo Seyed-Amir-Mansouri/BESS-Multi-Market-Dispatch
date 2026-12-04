@@ -1,8 +1,11 @@
 import unittest
 
+import numpy as np
 import pandas as pd
 
+from bess_optimizer.dispatch import Dispatch, TradingCosts
 from bess_optimizer.market import Market
+from experiments.forward_cash_screen_prepare import screen
 from experiments.forward_horizon_prepare import decision_shifts
 from experiments.forward_horizon_selection import choose
 
@@ -39,6 +42,20 @@ class ForwardHorizonTest(unittest.TestCase):
         self.assertEqual(len(rows), 3)
         with self.assertRaisesRegex(ValueError, "Every challenger failed"):
             choose(annual, combined.drop(index=1))
+
+    def test_cash_screen_uses_only_first_day_scenario_cash(self):
+        aligned = Dispatch(np.zeros(2), np.array([1., 8.]), np.array([5., 0.]), "test")
+        frozen = Dispatch(np.zeros(2), np.zeros(2), np.array([6., 6.]), "test")
+        costs, hours = TradingCosts(wear_eur_mwh_discharged=0.), np.array([.25])
+        scenarios = np.array([[-600.], [50.], [100.], [120.]])
+        chosen, tail, stopped = screen(aligned, frozen, scenarios, hours, costs, budget=500.)
+        self.assertTrue(stopped)
+        self.assertEqual(tail, -600.)
+        np.testing.assert_array_equal(chosen.exported_mwh, [0.])
+        chosen, tail, stopped = screen(aligned, frozen, scenarios + 100., hours, costs, budget=500.)
+        self.assertFalse(stopped)
+        self.assertEqual(tail, -500.)
+        np.testing.assert_array_equal(chosen.exported_mwh, [1.])
 
 
 if __name__ == "__main__":

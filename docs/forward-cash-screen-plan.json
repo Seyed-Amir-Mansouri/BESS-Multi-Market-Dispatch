@@ -1,0 +1,12 @@
+{
+  "status": "registered before replay",
+  "registered_on": "2026-12-04",
+  "variant": "forward_cash_screen",
+  "annual_dates": ["2025-11-01", "2026-10-31"],
+  "joint_validation_dates": ["2026-07-01", "2026-08-31"],
+  "rule": "At each day-ahead gate solve the aligned and original forward-price schedules from the candidate's same opening charge. Compare first-day planned cash under the original frozen 32 price scenarios. Use the aligned schedule when its lower-decile average surplus relative to the original schedule is at least negative EUR 12.50 per usable MWh. Otherwise use the original schedule. Commit the first day and carry its closing charge.",
+  "budget_source": "Reuse the EUR 12.50 per usable MWh scenario cash budget from the earlier day-ahead horizon research. This represents EUR 500 on the archived 40 MWh reference asset. Use no other tuning parameters.",
+  "information": "Both alternatives use the original first-day forecast and frozen scenario calibration. Both forward inputs are available before the same decision gate. Cleared outcomes enter cash settlement only. This is a forecast cash screen and its downside effect must be measured independently on settled cash.",
+  "fixed_settings": "Two-day lookahead, shared opening and closing window charge, no overnight charge band, no changes to physical limits, quote choices, feasible auction actions, continuous or reserve policy, recovery allowance, liquidity, fees or wear. Reuse an audited replay day only when the complete input schedule and its charge boundaries match the signed donor case.",
+  "selection": "Complete the original annual and combined comparisons, including both activation orders. Review raw delivered worst-decile cash and paired total profit against the frozen control in both scopes before choosing a prospective policy. The March-May 2027 evaluation remains reserved."
+}
