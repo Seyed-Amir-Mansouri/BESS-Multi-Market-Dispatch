@@ -9,6 +9,7 @@ import pandas as pd
 import streamlit as st
 
 from bess_optimizer.five_market_benchmark import MARKET_CASH_FIELDS
+from bess_optimizer.pilot.delivery import MARKETS, SOC_TOLERANCE_MWH, delivery_audit
 from bess_optimizer.pilot.schedule import plan_status, read_schedule, settled_plan
 
 
@@ -67,6 +68,52 @@ def schedule_review(path):
             st.download_button("Download modeled settlement CSV", actual.to_csv(index=False), "shadow-settlement.csv", "text/csv")
 
 
+def delivery_review(path):
+    st.subheader("Delivery audit")
+    markets = st.multiselect("Markets in the fill ledger", MARKETS, default=["DA"])
+    price_source, trades, telemetry = st.columns(3)
+    prices = price_source.file_uploader("Clearing and imbalance prices", type="csv")
+    fills = trades.file_uploader("Actual fills and market cash", type="csv")
+    meter = telemetry.file_uploader("Meter energy and state of charge", type="csv")
+    reserve = st.file_uploader("aFRR statement, when applicable", type="csv")
+    tolerance = st.number_input("Charge measurement tolerance (MWh)", min_value=0., value=SOC_TOLERANCE_MWH, step=.01)
+    if prices is None or fills is None or meter is None:
+        return
+    try:
+        evidence = delivery_audit(path.read_bytes(), prices.getvalue(), fills.getvalue(), meter.getvalue(), markets=markets,
+                                  reserve_payload=reserve.getvalue() if reserve is not None else None,
+                                  soc_tolerance_mwh=tolerance)
+        payload = json.dumps(evidence, indent=2, allow_nan=False)
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        st.error(f"Could not audit delivery. {error}")
+        return
+    scope = ", ".join(evidence["energy_markets"])
+    if evidence["afrr_statement_included"]:
+        scope += " and aFRR"
+    st.caption(f"{scope} · {evidence['interval_count']} intervals · {evidence['delivery_date']}")
+    net, imbalance, charge = st.columns(3)
+    net.metric("Metered cash after configured costs", f"€{evidence['metered_net_eur']:,.2f}",
+               f"€{evidence['difference_vs_shadow_eur']:+,.2f} versus DA shadow")
+    imbalance.metric("Imbalance cash", f"€{evidence['imbalance_eur']:,.2f}",
+                     f"{evidence['absolute_imbalance_mwh']:.3f} MWh absolute deviation", delta_color="off")
+    charge.metric("Closing charge difference", f"{evidence['closing_charge_difference_mwh']:+.3f} MWh")
+    if evidence["flagged_intervals"]:
+        st.warning(f"{evidence['flagged_intervals']} intervals need meter or battery-limit review.")
+    cash = {**evidence["energy_market_net_eur"], "Imbalance": evidence["imbalance_eur"],
+            "Operating costs": -evidence["operating_cost_eur"]}
+    if evidence["afrr_statement_included"]:
+        cash.update({"aFRR capacity": evidence["afrr_capacity_eur"], "aFRR energy": evidence["afrr_activation_eur"],
+                     "aFRR penalties": -evidence["afrr_penalties_eur"]})
+    st.bar_chart(pd.Series(cash, name="Net EUR").rename_axis("Market or cost").reset_index(),
+                 x="Market or cost", y="Net EUR")
+    rows = pd.DataFrame(evidence["intervals"])
+    rows["delivery_utc"] = pd.to_datetime(rows.delivery_utc, utc=True)
+    st.line_chart(rows, x="delivery_utc", y=["meter_closing_soc_mwh", "planned_closing_soc_mwh"])
+    with st.expander("Interval cash and telemetry checks"):
+        st.dataframe(rows, hide_index=True)
+    st.download_button("Download delivery audit JSON", payload, "delivery-audit.json", "application/json")
+
+
 def portfolio_review(path):
     cash_columns = [f"cash_{market}" for market in MARKET_CASH_FIELDS]
     keys = ["date", "mode", "variant", "export_first"]
@@ -118,13 +165,16 @@ def main(path, portfolio=None):
     st.set_page_config(page_title="Battery dispatch review", layout="wide")
     st.title("Battery dispatch review")
     if portfolio is None:
-        schedule_review(path)
-        return
-    schedule, replay = st.tabs(["Shadow schedule", "Portfolio replay"])
+        schedule, audit = st.tabs(["Shadow schedule", "Delivery audit"])
+    else:
+        schedule, replay, audit = st.tabs(["Shadow schedule", "Portfolio replay", "Delivery audit"])
     with schedule:
         schedule_review(path)
-    with replay:
-        portfolio_review(portfolio)
+    if portfolio is not None:
+        with replay:
+            portfolio_review(portfolio)
+    with audit:
+        delivery_review(path)
 
 
 if __name__ == "__main__":

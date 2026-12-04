@@ -56,16 +56,37 @@ After the [matched portfolio comparison](forecast-calibration-status.md) finishe
 
 `status` returns JSON. Exit code 0 means the saved shadow schedule passes validation and its eligible forecast receipts are current before the gate. Exit code 2 reports a closed auction, a stale forecast or a future snapshot. Exit code 1 reports an input or validation error. An external monitor can alert on those results. After clearing, provide `delivery_utc,price_eur_mwh` for the whole scheduled day. The settlement command and dashboard value the planned quantities at that day's clearing prices under full shadow fills. The CSV preserves expected and clearing-valued interval cash. A meter and actual fills are required for an owner settlement reconciliation.
 
-## Verification and site dependencies
+## Audit a completed delivery day
 
-The local release passed 441 tests. The wheel was built from the release checkout and checked with a synthetic forecast-to-schedule and clearing workflow and a consecutive-date charge handoff. The [matched historical performance report](pilot-performance.md) records portfolio net profit, market cash, downside, runtime and gaps to hindsight. The screened policy is frozen for the [prospective evaluation](pilot-validation-plan.md). The benchmark uses transaction and reserve activation replays.
+The **Delivery audit** dashboard tab and `audit-delivery` command use the same site evidence and cash calculation. Keep each CSV with the source exchange, meter or operator record. Use offset-aware quarter-hour start times and a complete Spanish delivery day in each file, including the 92 or 100 quarters on clock-change days.
 
-Run the end-to-end fixture from the same checkout. It exercises an asymmetric battery on the long October delivery day, an ignored late forecast revision, a stale input, cash reconstruction, schedule validation and dashboard rendering.
+- **Prices** use `delivery_utc,price_eur_mwh,imbalance_up,imbalance_down`. The first price is the day-ahead clearing price. An imbalance price may be blank when the recorded deviation never uses that direction in the interval.
+- **Fills** use `delivery_utc,market,scheduled_mwh,trade_eur,fee_eur,qualifying_sale_eur`. Provide one row per quarter for each declared market, including zero rows with no fills. Use `DA`, `IDA1`, `IDA2`, `IDA3` or `Continuous`. Positive scheduled energy is a net sale. Record gross signed trade cash before fees and revenue tax, fees as positive charges or negative credits, and gross positive qualifying sale revenue for the configured levy. DA trade cash must agree with the filled quantity at the DA clearing price. Supply the actual executed trade cash for IDA1–3 and continuous trading.
+- **Meter** uses `delivery_utc,imported_mwh,exported_mwh,opening_soc_mwh,closing_soc_mwh`. Supply nonnegative directional energy at the grid meter and independently measured usable charge at both ends of each interval. Use a meter dedicated to the battery or an independently validated battery allocation.
+- **aFRR statement** uses `delivery_utc,imbalance_adjustment_mwh,reserve_eur,activation_eur,afrr_penalties_eur`. Include it when aFRR was settled. Use the operator's signed imbalance adjustment, capacity and activation cash, and nonnegative penalties. The audit applies the supplied values and retains them by interval. Award, activation and penalty verification still depends on the operator's evidence.
 
 ```powershell
-.\.venv\Scripts\python.exe -m unittest tests.test_owner_pilot -q
+.\.venv\Scripts\python.exe -m bess_optimizer.pilot audit-delivery `
+  --plan runs/owner_pilot/2026-10-25.json --prices data/delivered-prices.csv `
+  --fills data/delivered-fills.csv --meter data/battery-meter.csv `
+  --markets DA IDA1 IDA2 IDA3 Continuous --reserve data/afrr-statement.csv `
+  --output runs/owner_pilot/2026-10-25-delivery-audit.json
+```
+
+By default the command expects only DA fills. Declare every energy market in the source ledger and include aFRR evidence for any delivered reserve. The report itemizes modeled cash for that scope, including imbalance, scheduled import charges, metered grid and energy charges, and quarter-hour wear under the configured costs. The cleared shadow comparison keeps its original modeled fills. Its cash difference includes any changes in carried charge. Compare the reported opening and closing differences before drawing conclusions about strategy performance or reconciling an invoice.
+
+The audit checks charge bounds and whether recorded imports and exports fit within the quarter-hour power limits. It checks consecutive charge readings and implied charge movement using the configured efficiencies. The default **0.05 MWh** allowance applies to charge balance and handoff residuals. Set `--soc-tolerance-mwh` from the site's measurement precision. Quarter-hour records only support interval-level physical checks. The JSON preserves source hashes and separate flags by interval. Exit code 0 means the checks pass. Exit code 2 writes an audit with physical exceptions for review. Exit code 1 leaves the previous report intact when input evidence is invalid or incomplete.
+
+## Verification and site dependencies
+
+The installed wheel was checked with a synthetic forecast-to-schedule and clearing workflow, a consecutive-date charge handoff, and a delivery audit. The [matched historical performance report](pilot-performance.md) records portfolio net profit, market cash, downside, runtime and gaps to hindsight. The screened policy is frozen for the [prospective evaluation](pilot-validation-plan.md). The benchmark uses transaction and reserve activation replays.
+
+Run the end-to-end fixtures from the same checkout. They exercise an asymmetric battery on the long October delivery day, an ignored late forecast revision, a stale input, cash reconstruction, schedule validation, dashboard rendering, and cash and telemetry checks for all declared market inputs.
+
+```powershell
+.\.venv\Scripts\python.exe -m unittest discover -s tests -p "test_owner*.py" -q
 ```
 
 Historical portfolio risk and market coverage remain available in the existing replay dashboard and reports. The separate [prospective evaluation](pilot-validation-plan.md) governs policy review. A live site needs supply of point-in-time price forecasts, projected and metered state of charge, asset-specific wear and settlement treatment, and operational integration tests. Confirm rights for both use and redistribution of forecast and market data. See the [commercial validation notes](replay-guide.md#commercial-validation).
 
-Intraday execution requires verified fills. For reserve, confirm capacity award feeds, site eligibility, activation receipt, reserve delivery measurements and settlement with the operator. Validate order handling and cancellation in the owner's approved environment before any market access or dispatch is connected.
+Intraday execution requires verified fills. For reserve, confirm capacity award feeds, site eligibility, activation receipt, reserve delivery measurements and settlement with the operator. The delivery audit can ingest those cash and meter records once a site supplies them. Validate order handling and cancellation in the owner's approved environment before any market access or dispatch is connected.

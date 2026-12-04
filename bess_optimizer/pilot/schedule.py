@@ -144,7 +144,9 @@ def settled_plan(plan, payload):
     schedule = read_schedule(plan)
     prices = pd.read_csv(BytesIO(payload), usecols=["delivery_utc", "price_eur_mwh"])
     prices["delivery_utc"] = prices.delivery_utc.map(utc_timestamp)
-    prices = prices.set_index("delivery_utc", verify_integrity=True).price_eur_mwh.reindex(schedule.delivery_utc)
+    if prices.delivery_utc.duplicated().any():
+        raise ValueError("Clearing prices contain duplicate delivery intervals")
+    prices = prices.set_index("delivery_utc").price_eur_mwh.reindex(schedule.delivery_utc)
     realized = pd.to_numeric(prices, errors="coerce").to_numpy()
     if not np.isfinite(realized).all():
         raise ValueError("Every scheduled interval needs a finite clearing price")

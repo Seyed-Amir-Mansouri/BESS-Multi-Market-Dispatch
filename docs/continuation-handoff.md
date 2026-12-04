@@ -13,6 +13,8 @@ pending the owner's decision after prospective validation.
 The [prospective replay runbook](forward-prospective-replay.md) describes the
 locked procedure, the required point-in-time archives and the historical
 rehearsal. Use it to prepare data before the reserved decision gates.
+The [owner delivery audit](owner-pilot.md#audit-a-completed-delivery-day)
+checks actual site fill, meter and settlement files against the shadow plan.
 
 ## Goal
 

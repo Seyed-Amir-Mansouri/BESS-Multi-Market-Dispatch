@@ -11,6 +11,7 @@ import pandas as pd
 
 from bess_optimizer.omie import atomic_write
 
+from .delivery import MARKETS, SOC_TOLERANCE_MWH, delivery_audit
 from .schedule import build_plan, plan_status, settled_plan, utc_timestamp
 
 
@@ -38,6 +39,15 @@ def main(argv=None):
     settle.add_argument("--plan", type=Path, required=True)
     settle.add_argument("--clearing", type=Path, required=True)
     settle.add_argument("--output", type=Path, required=True)
+    audit = commands.add_parser("audit-delivery", help="Reconcile a completed day using actual market and meter records")
+    audit.add_argument("--plan", type=Path, required=True)
+    audit.add_argument("--prices", type=Path, required=True)
+    audit.add_argument("--fills", type=Path, required=True)
+    audit.add_argument("--meter", type=Path, required=True)
+    audit.add_argument("--markets", nargs="+", choices=MARKETS, default=["DA"])
+    audit.add_argument("--reserve", type=Path, help="Auditable aFRR capacity, activation and penalty receipts")
+    audit.add_argument("--soc-tolerance-mwh", type=float, default=SOC_TOLERANCE_MWH)
+    audit.add_argument("--output", type=Path, required=True)
     status = commands.add_parser("status", help="Check the saved schedule, input freshness and auction gate")
     status.add_argument("--plan", type=Path, required=True)
     status.add_argument("--as-of", help="Check against a historical time with UTC offset")
@@ -74,6 +84,16 @@ def main(argv=None):
             result = settled_plan(json.loads(args.plan.read_text(encoding="utf-8")), args.clearing.read_bytes())
             atomic_write(args.output, result.to_csv(index=False).encode("utf-8"))
             print(f"Modeled day-ahead net profit EUR {result.shadow_net_eur.sum():,.2f}")
+        elif args.command == "audit-delivery":
+            sources = (args.plan, args.prices, args.fills, args.meter)
+            distinct_output(args.output, sources if args.reserve is None else (*sources, args.reserve))
+            reserve = args.reserve.read_bytes() if args.reserve else None
+            result = delivery_audit(*(path.read_bytes() for path in sources), markets=args.markets,
+                                    reserve_payload=reserve, soc_tolerance_mwh=args.soc_tolerance_mwh)
+            atomic_write(args.output, json.dumps(result, indent=2, allow_nan=False).encode("utf-8"))
+            print(f"{result['status']} — EUR {result['metered_net_eur']:,.2f} after configured costs, "
+                  f"{result['flagged_intervals']} flagged intervals")
+            return 2 if result["flagged_intervals"] else 0
         else:
             now = utc_timestamp(args.as_of) if args.as_of else pd.Timestamp.now(tz="UTC")
             health = plan_status(json.loads(args.plan.read_text(encoding="utf-8")), now)
