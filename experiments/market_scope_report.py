@@ -18,10 +18,12 @@ from experiments.market_scope_replay import CASH, PLAN, PORTFOLIO, ROOT
 from experiments.recovery_budget_report import tail_mean
 
 
-CASE_NAMES = {"A": "DA + IDA1–3", "B": "DA + IDA1–3 + continuous", "C": "DA + IDA1–3 + aFRR",
-              "D": "DA + IDA1–3 + continuous + aFRR"}
+CASE_NAMES = {"A": "Four auctions only", "B": "Four auctions + continuous intraday",
+              "C": "Four auctions + aFRR capacity and balancing energy",
+              "D": "Four auctions + continuous intraday + aFRR capacity and balancing energy"}
 MARKETS = {"DA": "Day-ahead", "Continuous": "Continuous intraday", "aFRR energy": "aFRR balancing energy",
            "Imbalance": "Imbalance settlement"}
+DISPLAY_NAMES = {f"IDA{number}": f"Intraday auction {number} (IDA{number})" for number in (1, 2, 3)}
 
 
 def load_replays(root, period, first, last, cases):
@@ -194,6 +196,38 @@ def cash_and_share(amount, percent):
     return euro(amount) + (f" ({percent:.2f}%)" if np.isfinite(percent) else "")
 
 
+def delivery_dates(row):
+    dates = [pd.Timestamp(stamp) for stamp in (row.first, row.last)]
+    return " – ".join(f"{stamp.day} {stamp:%B %Y}" for stamp in dates)
+
+
+def market_comparison(label, configurations, summary, market):
+    cases = [summary.loc[period].loc[case] for period, case in configurations]
+    coverage = []
+    for row in cases:
+        parts = [f"{row.days} days"]
+        if row.continuous_days:
+            parts.append(f"{row.continuous_days} with continuous data")
+        if row.afrr_eligible_days:
+            parts.append(f"{row.afrr_eligible_days} aFRR-eligible")
+        coverage.append(", ".join(parts))
+    rows = [["Replay delivery dates", *[delivery_dates(row) for row in cases]], ["Coverage", *coverage]]
+    for source in CASH:
+        key = source.removeprefix("cash_")
+        name = MARKETS.get(key, key)
+        values = []
+        for period, case in configurations:
+            if (period, case, name) in market.index:
+                cell = market.loc[(period, case, name)]
+                values.append(cash_and_share(cell.latest_eur, cell.latest_pct_of_hindsight))
+            else:
+                values.append("Disabled")
+        rows.append([DISPLAY_NAMES.get(name, name), *values])
+    rows.append(["Total net profit", *[f"{euro(row.net_eur)} ({capture(row.capture_min_pct, row.capture_max_pct)})" for row in cases]])
+    rows.append(["Net gain vs four auctions on the same dates", *[euro(row.gain_vs_auctions_eur, signed=True) for row in cases]])
+    return html_table(label, ["Our cash (% of hindsight)", *[f"{case} · {CASE_NAMES[case]}" for _, case in configurations]], rows)
+
+
 def scope_html(summary, markets, subgroup):
     reference = summary.loc[~summary.export_first]
     sections = []
@@ -207,42 +241,28 @@ def scope_html(summary, markets, subgroup):
                 coverage += f", {row.continuous_days} with continuous"
             if row.afrr_eligible_days:
                 coverage += f", {row.afrr_eligible_days} with aFRR"
-            dates = [pd.Timestamp(stamp) for stamp in (row.first, row.last)]
-            interval = " – ".join(f"{stamp.day} {stamp:%B %Y}" for stamp in dates)
-            rows.append([CASE_NAMES[row.case], interval, coverage,
+            rows.append([f"{row.case} · {CASE_NAMES[row.case]}", delivery_dates(row), coverage,
                          f"{euro(row.net_eur)} ({capture(row.capture_min_pct, row.capture_max_pct)})",
                          euro(row.gain_vs_auctions_eur, signed=True),
                          f"{euro(row.hindsight_floor_eur)}–{euro(row.hindsight_upper_eur)}"])
         sections.append(f'<h3>{title}</h3>' + html_table(title, headings, rows))
     eligible = subgroup.query("period == 'summer' and export_first == False and afrr_eligible == True")
-    rows = [[CASE_NAMES[row.case], euro(row.net_eur), euro(row.gain_vs_auctions_eur, signed=True)] for row in eligible.itertuples()]
+    rows = [[f"{row.case} · {CASE_NAMES[row.case]}", euro(row.net_eur), euro(row.gain_vs_auctions_eur, signed=True)] for row in eligible.itertuples()]
     sections.append('<h3>Summer dates eligible for both markets</h3>' + html_table("24 overlapping summer dates",
                     ["Case", "Net profit on 24 common dates", "Change vs auctions"], rows))
-    summer_cash = markets.query("period == 'summer' and export_first == False").set_index(["market", "case"])
-    rows = []
-    for market in [MARKETS.get(col.removeprefix("cash_"), col.removeprefix("cash_")) for col in CASH]:
-        values = []
-        for case in "ABCD":
-            if (market, case) in summer_cash.index:
-                cell = summer_cash.loc[(market, case)]
-                values.append(cash_and_share(cell.latest_eur, cell.latest_pct_of_hindsight))
-            else:
-                values.append("—")
-        rows.append([market, *values])
-    sections.append('<h3>Our summer cash by market</h3>' + html_table("Summer market cash for all four cases",
-                    ["Market or cost", "A · Auctions", "B · Add continuous", "C · Add aFRR", "D · Add both"], rows))
-    for period, case, title in (("continuous_long", "B", "Continuous case · longest window"),
-                                ("reserve_long", "C", "aFRR case · longest window")):
-        data = markets.loc[markets.period.eq(period) & markets.case.eq(case) & ~markets.export_first]
-        rows = [[row.market, cash_and_share(row.latest_eur, row.latest_pct_of_hindsight)] for row in data.itertuples()]
-        sections.append(f'<h3>{title}</h3>' + html_table(title, ["Market or cost", "Our cash (% of feasible hindsight cash)"], rows))
+    summary_index = reference.set_index(["period", "case"])
+    market_index = markets.loc[~markets.export_first].set_index(["period", "case", "market"])
+    sections.append('<h3>Market by market on the same summer dates</h3>' + market_comparison(
+        "Summer market cash and hindsight share", [("summer", case) for case in "ABCD"], summary_index, market_index))
+    sections.append('<h3>Market by market on the longest available windows</h3>' + market_comparison(
+        "Longest market cash and hindsight share", [("continuous_long", "B"), ("reserve_long", "C")], summary_index, market_index))
     alternative = summary.loc[summary.case.isin(["C", "D"]) & summary.export_first]
     entries = [f"{row.case} ({row.period.replace('_', ' ')}) {euro(row.net_eur)}" for row in alternative.itertuples()]
     return ("\n    <section id=\"scope-comparison\" class=\"market-breakdown\" aria-labelledby=\"scope-title\">"
-            '<h2 id="scope-title">Which markets add value?</h2>'
-            '<p class="intro">All cases use the frozen cash-screened challenger and the same charge path within each window. The tables use import-first reserve activation. The longest aFRR replay carries charge through the full calendar and enables reserve on verified dates.</p>'
+            '<h2 id="scope-title">Market cases, replay dates and profit</h2>'
+            '<p class="intro">Four auctions means day-ahead and intraday auctions IDA1, IDA2 and IDA3. All cases use the frozen cash-screened challenger and the same charge path within each window. The tables use import-first reserve activation. The longest aFRR replay carries charge through the full calendar and enables reserve on verified dates.</p>'
             + "\n".join(sections) + f'<p class="intro">Export-first net profit was {escape(", ".join(entries))}.</p>'
-            '<p class="intro">Market percentages compare cash in the same market in a feasible hindsight allocation. Portfolio percentages use the full hindsight bounds.</p>\n    </section>\n')
+            '<p class="intro">Parentheses show our cash as a percentage of the same market in a feasible hindsight schedule. The benchmark can shift cash between markets, so an individual market can exceed 100%. The battery-cost percentage compares costs. Total profit uses the portfolio hindsight range.</p>\n    </section>\n')
 
 
 class HTMLReport(HTMLParser):
