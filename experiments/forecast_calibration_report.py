@@ -106,12 +106,41 @@ def monthly_and_market_cash(data):
     return monthly, markets.rename(columns=dict(zip(columns, MARKET_CASH_FIELDS, strict=True)))
 
 
+def performance_by_condition(annual, joint):
+    prices = pd.read_csv(ROOT / "prepared" / "da_current_annual.csv", usecols=["date", "price_eur_mwh"])
+    spreads = prices.groupby("date").price_eur_mwh.agg(["min", "max"])
+    price_band = pd.cut(spreads["max"] - spreads["min"], [0., 50., 100., 200., np.inf], right=False,
+                        labels=["Below 50", "50 to under 100", "100 to under 200", "200 or more"])
+    # Realized prices label historical conditions after replay. They never enter a bidding decision.
+    parts = []
+    for data in (annual, joint):
+        control = data.loc[data.variant.eq("current"), ["date", "export_first", "net_eur"]]
+        paired = data.merge(control.rename(columns={"net_eur": "control_eur"}),
+                            on=["date", "export_first"], validate="many_to_one")
+        paired["gain_eur"] = paired.net_eur - paired.control_eur
+        paired["day_ahead_spread"] = paired.date.map(price_band)
+        if paired.day_ahead_spread.isna().any():
+            raise ValueError("Every calibration date needs a finite realized day-ahead spread")
+        parts.append(paired)
+    settings = [(pd.concat(parts, ignore_index=True), "day_ahead_spread")]
+    markets = parts[-1].assign(afrr_coverage=np.where(parts[-1].afrr_available, "Eligible", "Unavailable"))
+    settings.append((markets, "afrr_coverage"))
+    output = []
+    for data, condition in settings:
+        metrics = (data.groupby(["mode", "export_first", "variant", condition], observed=True, as_index=False)
+                   .agg(days=("date", "size"), net_eur=("net_eur", "sum"), gain_eur=("gain_eur", "sum"),
+                        worst_decile_eur=("net_eur", tail_mean), control_worst_decile_eur=("control_eur", tail_mean)))
+        output.append(metrics.rename(columns={condition: "level"}).assign(condition=condition))
+    return pd.concat(output, ignore_index=True)
+
+
 def main():
     _, _, audit = load_prepared()
     annual = collect("auctions", "2025-11-01", "2026-10-31")
     joint = collect("all_markets", "2026-07-01", "2026-08-31")
     result = pd.concat([summary(annual), summary(joint)], ignore_index=True)
     monthly, markets = monthly_and_market_cash(pd.concat([annual, joint], ignore_index=True))
+    conditions = performance_by_condition(annual, joint)
     coverage = joint.loc[joint.variant.eq("current") & ~joint.export_first]
     scores = pd.read_csv(ROOT / "prepared/forecast_scores.csv")
     lines = ["# Forecast calibration study", "", "Status: complete; historical development results only.", "",
@@ -139,7 +168,9 @@ def main():
         "The aFRR energy cash uses modeled dispatch and activation. Each order of activation is an alternative replay.", "",
         "[Market cash](forecast-calibration-results-markets.csv) includes the actual modeled protected energy positions, capacity receipts, "
         "activation receipts, imbalance and battery costs. [Monthly results](forecast-calibration-results-monthly.csv) report each paired difference. "
-        "The summary CSV records the strongest and weakest months, corrective energy, discharge and auction turnover.", "",
+        "The summary CSV records the strongest and weakest months, corrective energy, discharge and auction turnover. "
+        "[Market conditions](forecast-calibration-results-conditions.csv) groups outcomes by realized day-ahead spread in EUR/MWh "
+        "and aFRR eligibility. The realized spread is a reporting measure used after the replay.", "",
         "## Published control and interpretation", "",
         f"Published annual auction control: EUR {local.published_control_eur:,.2f}. Local frozen control: EUR {local.net_eur:,.2f}. "
         f"Their difference is EUR {local.net_eur - local.published_control_eur:+,.2f}; it is not a forecast-calibration gain.", "",
@@ -152,6 +183,7 @@ def main():
     atomic_write(path.with_suffix(".csv"), result.to_csv(index=False).encode())
     atomic_write(path.with_name(f"{path.stem}-monthly.csv"), monthly.to_csv(index=False).encode())
     atomic_write(path.with_name(f"{path.stem}-markets.csv"), markets.to_csv(index=False).encode())
+    atomic_write(path.with_name(f"{path.stem}-conditions.csv"), conditions.to_csv(index=False).encode())
     atomic_write(ROOT / "summary.csv", result.to_csv(index=False).encode())
     print(result[["mode", "variant", "net_eur", "gain_eur", "gain_percent"]].to_string(index=False))
 

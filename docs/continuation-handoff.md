@@ -98,9 +98,10 @@ flag and disabled startup telemetry. The experiment also rejects Python network
 events. Do not repeat the old configuration investigation or change approval
 settings. Seventeen focused tests have passed.
 
-Preparation completed successfully; its process exited with code 0. Final status
-is in `docs/forecast-calibration-status.md` and
-`runs/forecast_calibration_study/status.json`. No replay process is active.
+Preparation completed successfully and its process exited with code 0. Both
+control smoke checks passed on auction-only dates and a reserve-eligible date.
+Current execution and reproduction commands are in
+`docs/forecast-calibration-status.md` and `runs/forecast_calibration_study/status.json`.
 The completed prepared directory has
 `manifest.json`, `audit.json`, four DA CSVs, both stage pickle files,
 `forecast_scores.csv` and `settings.json`. Absence of the manifest means that
@@ -132,15 +133,20 @@ If preparation artifacts are missing and no process is active:
 .\.venv\Scripts\python.exe -m experiments.forecast_calibration_prepare --resume
 ```
 
-When preparation is complete, replay all five registered variants. Run a small
-initial block first to verify original-control reproduction, then use disjoint
-blocks with bounded concurrency, one solver thread per worker. Daily checkpoints
-permit `--resume`; never create overlapping dates under the same report root.
-
-Example annual block:
+The batch command replays all five registered variants with disjoint windows and
+one solver thread per worker. Check its existing logs and dated checkpoints
+before starting another process. Use the same command after interruption to
+resume the same partition. The earlier smoke runs are stored separately.
 
 ```powershell
-.\.venv\Scripts\python.exe -m experiments.forecast_calibration_study --start 2025-11-01 --end 2025-12-31 --output runs/forecast_calibration_study/auctions/nov_dec --resume
+.\.venv\Scripts\python.exe -m experiments.forecast_calibration_batch --workers 4
+```
+
+For a manual annual block, use a separate run root when the registered batch
+already owns these dates. The original smoke commands used the following form:
+
+```powershell
+.\.venv\Scripts\python.exe -m experiments.forecast_calibration_study --start 2025-11-01 --end 2025-12-31 --output runs/forecast_calibration_manual/auctions/nov_dec --resume
 ```
 
 Complete the other annual blocks: January-February, March-April, May-June,
@@ -150,7 +156,7 @@ prepared DA plans already span the full evaluation window.
 Example combined-market block:
 
 ```powershell
-.\.venv\Scripts\python.exe -m experiments.forecast_calibration_study --mode all_markets --start 2026-07-01 --end 2026-07-07 --output runs/forecast_calibration_study/all_markets/jul_01_07 --resume
+.\.venv\Scripts\python.exe -m experiments.forecast_calibration_study --mode all_markets --start 2026-07-01 --end 2026-07-07 --output runs/forecast_calibration_manual/all_markets/jul_01_07 --resume
 ```
 
 Complete disjoint blocks through 31 August, checking both activation orders,
@@ -165,5 +171,8 @@ After all 365 annual and 62 combined-market dates complete:
 Report baseline, every variant, gains in euros and percent, downside and monthly
 consistency. Rebuild matched hindsight comparisons before new capture claims.
 Keep forecast MAE and uncertainty coverage distinct from financial capture.
-Checkpoint the verified code and reports locally, record the release hash and
-bundle, and leave the remote repository unchanged.
+Use the matched summer one-day baseline and hindsight commands in the status
+file. The [owner shadow workflow](owner-pilot.md) has its own end-to-end test,
+and the [prospective plan](pilot-validation-plan.md) reserves March–May 2027 for
+the policy evaluation. Checkpoint the verified code and reports locally and
+record the release hash and bundle.

@@ -59,6 +59,23 @@ receipts, activation receipts and metered costs.
 
 The linked references combine the registered quote opportunities under a
 common calendar and window charge. They report feasible profit and a solver
-upper bound. The [prospective pilot window](pilot-validation-plan.md) is
-reserved before candidate selection. Default promotion requires review of those
-results and owner approval.
+upper bound. Small linked auction and reserve-eligible smoke cases verified both
+the feasible schedule and the bound.
+
+Reproduce the matched summer one-day baseline in two disjoint blocks. The first
+and last delivery dates use the two-day control's window opening and closing
+charge. Interior dates use the original one-day schedule and reproduce its
+settled net cash. Run the cross-policy report after the replay and hindsight
+files are complete.
+
+```powershell
+.\.venv\Scripts\python.exe -m experiments.forecast_calibration_one_day --start 2026-07-01 --end 2026-07-31
+.\.venv\Scripts\python.exe -m experiments.forecast_calibration_one_day --start 2026-08-01 --end 2026-08-31
+.\.venv\Scripts\python.exe -m experiments.forecast_calibration_comparison
+```
+
+The [owner shadow workflow](owner-pilot.md) uses the existing two-day optimizer
+for a configurable asset, checks input freshness and physical dispatch, and
+supports local schedule and modeled clearing review. The [prospective pilot
+window](pilot-validation-plan.md) is reserved before candidate selection.
+Default promotion requires review of those results and owner approval.
