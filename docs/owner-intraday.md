@@ -9,6 +9,9 @@ The owner pilot can produce a shadow order preview for IDA1, IDA2 or IDA3 after 
 - **Opening charge** uses a JSON object with `delivery_utc`, `received_utc` and `soc_mwh`. Supply the projected usable charge at the first eligible delivery quarter from telemetry and the commitments leading up to it. For IDA3 that quarter starts at local noon.
 - **Forecast** uses one timestamped JSON snapshot for the selected auction. Keep the provider or model evidence supporting the price and liquidity scenarios.
 
+The [IDA forecast adapter](owner-ida-price-forecasts.md) builds this JSON
+from the registered fixed fit and point-in-time market receipts.
+
 ```text
 delivery_date                  Spanish delivery date, YYYY-MM-DD
 market                         IDA1, IDA2 or IDA3
