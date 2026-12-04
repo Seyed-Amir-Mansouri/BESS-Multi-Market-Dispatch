@@ -1,0 +1,28 @@
+{
+  "code": {
+    "bess_optimizer/auction_history.py": "986e395c3d558b74d5874ba3b8a3fb78315779487ebd05758ee69ce7f7b8012a",
+    "bess_optimizer/balancing.py": "6fe3c6753128d36a76dde92bd251f450368d7c2a9c7e4e25d85b5055aa1b35de",
+    "bess_optimizer/forecast.py": "870774730bf8ce9c317189ee84846f82df7452348ee81c0211af9ba8b43aaea2",
+    "bess_optimizer/fundamental_history.py": "a29a761c4525e72f9a5d21125e36f79960b57cfd7803a427435d5e10d381f2f1",
+    "bess_optimizer/market.py": "bb249a5d0287d104331d8220067f67f1235008305f8794ff443d50f4f03cb231",
+    "docs/forward-horizon-selection.json": "837c294881c38bdf009c23667a8e27369b78a6151390b90f4ed479b261e48211",
+    "docs/forward-prospective-protocol.json": "c81a56416a1efcb5f6293d05603cddac17c357480be51bcb92c79904c1db57f8",
+    "experiments/capacity_gate_evidence.py": "20b53d9f02d1d933d26bac9039fa6557c4f9236228e06b6f258717b63392d157",
+    "experiments/capacity_gate_model.py": "9237dd974575598dcb999de68d13f3cc90de3203696e6c6da4bac5e872ac1286"
+  },
+  "environment": {
+    "lightgbm": "4.7.0",
+    "numpy": "2.4.6",
+    "pandas": "3.1.1",
+    "tzdata": "2026.6"
+  },
+  "first_gate_utc": "2027-02-28T11:00:00+00:00",
+  "kind": "capacity_gate_evidence_lock",
+  "locked_at_utc": "2026-12-04T02:42:59.870300+00:00",
+  "model_sha256": "35827e20c023cd27aa5f1bf2f9ffe485136a9566f600a1814afe529345b3bcd6",
+  "reproduced_historical_intervals": 9504,
+  "window": [
+    "2027-03-01",
+    "2027-05-31"
+  ]
+}
