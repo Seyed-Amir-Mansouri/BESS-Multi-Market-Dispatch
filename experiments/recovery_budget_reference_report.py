@@ -98,7 +98,7 @@ def main(argv=None):
                    for signature, _ in blocks):
                 raise ValueError("Reference and policy cash must use the same verified replay inputs")
             result.extend(summarize(dates, order, mode, blocks, replay))
-    atomic_write(args.output, pd.DataFrame(result).to_csv(index=False, float_format="%.6f").encode())
+    atomic_write(args.output, pd.DataFrame(result).to_csv(index=False, float_format="%.6f", lineterminator="\n").encode())
 
 
 if __name__ == "__main__":
