@@ -77,12 +77,10 @@ matching verified dates. Report total net profit, corrective MWh, daily and
 worst-decile losses, turnover, monthly consistency and solve time. These dates
 are development data; no historical winner becomes the default automatically.
 
-The next development milestone is decision-time forecast calibration and
-accepted-fill economics. Compare the existing calibration options before
-introducing another predictor, retain the present physical protections, and
-evaluate gains after recovery costs. A new perfect-foresight capture claim for
-the broader budget needs a matched reference; the former 2 MWh oracle is not
-automatically an upper bound on the new policy.
+The [budget-specific hindsight comparison](recovery-budget-results.md#hindsight-with-the-same-late-recovery-budget)
+fixes the two-day DA schedule and daily charge targets while applying each
+budget to its own eligible trades. Annual cash improved at 4 and 6 MWh, and the
+conditional hindsight opportunity grew. The measured capture ranges overlap.
 
 ## Milestone 3: forecast calibration (complete)
 

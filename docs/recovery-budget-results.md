@@ -1,6 +1,6 @@
 # Recovery budget study
 
-Status: complete. These are actual forecast-driven trading replays, not hindsight diagnostics.
+The policy profits come from verified forecast-driven replays. The conditional hindsight results use realized prices and fills to value the same budget choices.
 
 The two-day DA schedule, overnight charge targets, forecasts, quote prices, liquidity caps, fees and risk weight were held fixed. IDA1 retains its 2 MWh protection. The 4 and 6 MWh variants expand the recovery budget for later unreserved trading; awarded reserve retains its original protection and activation checks. Closing charge is restored every day.
 
@@ -23,7 +23,15 @@ Delivery dates: 1 November 2025–31 October 2026; 365 days.
 | Two-day candidate, 4 MWh late budget | €1,519,704.91 | €1,768.34 |
 | Two-day candidate, 6 MWh late budget | €1,521,018.31 | €3,081.74 |
 
-The previous perfect-foresight benchmark used a 2 MWh stage tolerance. A broader policy requires a newly matched reference before claiming an improved perfect-foresight capture percentage. The profit changes above are direct paired policy comparisons and include actual modeled recovery costs.
+## Hindsight with the same late recovery budget
+
+Each budget has a separate conditional reference with the archived two-day DA schedule and daily opening and closing charge fixed. The reference keeps IDA1 at 2 MWh, uses the verified liquidity and quote rules, and applies the wider budget at later stages. On aFRR-eligible dates the solver considers both the unreserved path and the awarded-reserve path with its full-call and repeated-call protections. Each combined-market run uses its stated within-quarter activation order. Benchmarks include the same cost and physical recovery model as the historical comparison.
+
+The reference can choose trades and reserve decisions with knowledge of realized fills and prices. The verified replay cash and physically checked solver schedules establish a feasible floor. The solver certifies the upper bound. These conditional results isolate late trading opportunities after DA has cleared. The [linked whole-portfolio reference](pilot-performance.md) also lets hindsight change the day-ahead dispatch and intermediate charge targets.
+
+On the annual auction calendar, the 2 MWh control captured 78.66–81.31% of its conditional reference, with a €348,969–€411,907 gap. At 4 MWh, capture was 78.20–80.07% with a €378,351–€423,642 gap. At 6 MWh, capture was 77.83–79.15% with a €400,714–€433,166 gap.
+
+Across the two summer activation orders, combined-market capture ranged from 82.13–87.86% at 2 MWh, 81.85–84.97% at 4 MWh and 81.37–84.06% at 6 MWh. The cash gains were positive and the reference expanded as the limit grew. The capture ranges overlap in both windows. The [comparison data](recovery-budget-reference.csv) report each activation order, downside, monthly consistency and solve time.
 
 ## Annual cash changes by market
 
@@ -69,7 +77,7 @@ The combined-market energy-path corrective MWh and turnover exclude activation-i
 
 The strongest annual candidate was 6 MWh, with a paired change of €3,081.74 (+0.2030%). Its combined-market changes were €150.77 to €150.77 across the two activation orders.
 
-The candidate improved these historical tests, but these development dates do not establish an unseen-period improvement. Keep the 2 MWh default pending that evaluation.
+The paired gains come from historical development dates. Keep the 2 MWh default pending an independent evaluation and approval.
 
 The next development target is forecast calibration and the economic value of accepted fills. The previous diagnostic found only 54.5% coverage for the nominal 80% DA price interval. Recalibration must use information published before each decision and be judged by net profit and downside, not price error alone.
 
@@ -77,11 +85,16 @@ The next development target is forecast calibration and the economic value of ac
 
 The registered policy is `docs/recovery-budget-plan.json`. Each replay block has an input/code manifest and complete-date checkpoints under `runs/recovery_budget_study/`. Annual and combined-market calendars, charge handoffs, energy cash and reserve delivery are verified before aggregation.
 
+To rebuild the conditional reference from the saved replays and forecast preparation, run the three scopes into separate directories. For a fresh Git restore, set `core.autocrlf=false` before checkout so source fingerprints stay stable. Repeat an interrupted command with the same arguments to resume. For parallel execution use disjoint `--start` and `--end` blocks within each scope. The report checks full calendar coverage, input hashes, policy cash and charge targets before combining the blocks. Time-limited solver bounds and feasible schedules can vary with hardware and contention.
+
 ```powershell
-.\.venv\Scripts\python.exe -m experiments.recovery_budget_report
+.\.venv\Scripts\python.exe -m experiments.recovery_budget_reference --mode auctions --seconds 1.3 --output runs/recovery_budget_reference/reproduction/annual
+.\.venv\Scripts\python.exe -m experiments.recovery_budget_reference --mode all_markets --seconds 2.5 --output runs/recovery_budget_reference/reproduction/combined-import
+.\.venv\Scripts\python.exe -m experiments.recovery_budget_reference --mode all_markets --export-first --seconds 2.5 --output runs/recovery_budget_reference/reproduction/combined-export
+.\.venv\Scripts\python.exe -m experiments.recovery_budget_reference_report --blocks runs/recovery_budget_reference/reproduction --output runs/recovery_budget_reference/reproduction/summary.csv
 ```
 
-For a fresh replay in a separate output directory:
+Commit `aa504c7` preserves the original study source and report. The conditional reference checks the saved policy replays against the original report manifest. To regenerate policy cash with the current source, use a separate output directory:
 
 ```powershell
 .\.venv\Scripts\python.exe -m experiments.recovery_budget_study --output runs/recovery_budget_reproduction/auctions/annual --resume

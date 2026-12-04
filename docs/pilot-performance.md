@@ -62,6 +62,8 @@ The [second-day forecast comparison](forward-horizon-results.md) keeps the first
 
 The [cash-screen follow-up](forward-cash-screen-results.md) chooses between the two forecast-based schedules at the day-ahead gate. It keeps market permissions, physical limits and execution fixed, so it shares the same linked opportunity reference.
 
+The [recovery-budget comparison](recovery-budget-results.md#hindsight-with-the-same-late-recovery-budget) uses separate hindsight bounds for the 2, 4 and 6 MWh late-stage limits. Those bounds are conditional on the archived two-day DA schedule and each day's opening and closing charge.
+
 ## Combined-market coverage and reserve attribution
 
 The summer replay had 62 dates with continuous trade tape coverage and 24 dates that also supported the modeled aFRR capacity and activation replay. Capacity sizing and activated battery energy are modeled from the available market records.

@@ -62,7 +62,7 @@ Use the [forecast gate watch](fundamental-capture.md#monitor-a-live-decision-win
 
 The dashboard opens on `127.0.0.1:8502`. It shows forecast net cash, scheduled power, opening and closing charge, gate status and input freshness. Download the checked interval schedule as CSV. The optional price sensitivity moves purchase prices up and sale prices down by the supplied EUR/MWh amount. It holds the schedule fixed and reports the resulting net cash. Treat it as a scenario with a chosen shock size.
 
-After the [matched portfolio comparison](forecast-calibration-status.md) finishes, add `--portfolio runs/forecast_calibration_study/portfolio_daily.csv` to review historical cash by market and cost, cumulative net profit, and the weakest delivery days. Select the market scope, policy and activation order separately. The dashboard checks that each daily market ledger adds back to its net result.
+Add `--portfolio runs/forecast_calibration_study/portfolio_daily.csv` from the completed [matched portfolio comparison](forecast-calibration-status.md) to review historical cash by market and cost, cumulative net profit, and the weakest delivery days. Select the market scope, policy and activation order separately. The dashboard checks that each daily market ledger adds back to its net result.
 
 `status` returns JSON. Exit code 0 means the saved shadow schedule passes validation and its eligible forecast receipts are current before the gate. Exit code 2 reports a closed auction, a stale forecast or a future snapshot. Exit code 1 reports an input or validation error. An external monitor can alert on those results. After clearing, provide `delivery_utc,price_eur_mwh` for the whole scheduled day. The settlement command and dashboard value the planned quantities at that day's clearing prices under full shadow fills. The CSV preserves expected and clearing-valued interval cash. A meter and actual fills are required for an owner settlement reconciliation.
 
@@ -120,7 +120,7 @@ revision when auditing settlement against a bill.
 
 ## Verification and site dependencies
 
-The installed wheel was checked with a synthetic forecast-to-schedule and clearing workflow, a consecutive-date charge handoff, and a delivery audit. The [matched historical performance report](pilot-performance.md) records portfolio net profit, market cash, downside, runtime and gaps to hindsight. The screened policy is frozen for the [prospective evaluation](pilot-validation-plan.md). The benchmark uses transaction and reserve activation replays.
+The installed wheel was checked with a synthetic forecast-to-schedule and clearing workflow, a consecutive-date charge handoff, and a delivery audit. An archived-operator rehearsal also used OMIE and ESIOS receipts for day-ahead forecast issuance and price reconstruction, with simulated private site records for fills, metering and settlement. The [matched historical performance report](pilot-performance.md) records portfolio net profit, market cash, downside, runtime and gaps to hindsight. The [prospective evaluation](pilot-validation-plan.md) reserves 1 March through 31 May 2027 for the frozen challenger. The benchmark uses transaction and reserve activation replays.
 
 Run the end-to-end fixtures from the same checkout. They exercise an asymmetric battery on the long October delivery day, an ignored late forecast revision, a stale input, cash reconstruction, schedule validation, dashboard rendering, and cash and telemetry checks for all declared market inputs.
 
