@@ -1,0 +1,18 @@
+{
+  "policy": "forward_cash_screen",
+  "registered_on": "2026-12-04",
+  "periods": {
+    "continuous_long": {"dates": ["2026-03-02", "2026-09-01"], "dispatch": "annual", "cases": ["A", "B"]},
+    "reserve_long": {"dates": ["2026-07-18", "2026-10-23"], "dispatch": "annual", "cases": ["A", "C"]},
+    "summer": {"dates": ["2026-07-01", "2026-08-31"], "dispatch": "summer", "cases": ["A", "B", "C", "D"]}
+  },
+  "cases": {
+    "A": "DA and IDA1 through IDA3",
+    "B": "A plus continuous intraday",
+    "C": "A plus aFRR capacity and balancing energy",
+    "D": "A plus continuous intraday and aFRR capacity and balancing energy"
+  },
+  "comparison": "Reuse the signed cash-screen dispatch and frozen original quotes without refitting. Hold the dispatch, physical limits, costs, and recovery window identical within each paired date. On unavailable reserve dates use the underlying energy case. Report both activation orders and isolate the 24 common summer dates with verified reserve coverage.",
+  "hindsight": "Match the dates, available market actions, costs, and boundary charge within each scope. Link intermediate charge, sum priced-cut bounds, and report a reconciled feasible allocation by market. The primary table carries the import-first reference. Summer D reuses the audited published reference and attributed feasible schedule.",
+  "guard": "Historical development dates only. No settings selection or promotion. Keep both reserved prospective evaluation windows unopened."
+}
