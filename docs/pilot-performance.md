@@ -4,13 +4,13 @@ Each row uses the stated delivery window and shares opening and closing charge, 
 
 | Scope | Policy | Export first | Net EUR | Hindsight EUR | Gap EUR | Profit capture | Worst-decile daily EUR | Better / worse months | Replay seconds |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|
-| day_ahead | current | False | 1,514,951.67 | 1,765,364.55–1,765,364.55 | 250,412.88–250,412.88 | 85.82–85.82% | -569.69 | 0 / 0 | 27.6 |
-| day_ahead | da_recent | False | 1,530,666.14 | 1,765,364.55–1,765,364.55 | 234,698.41–234,698.41 | 86.71–86.71% | -321.84 | 6 / 6 | Unrecorded |
-| day_ahead | da_recent_fixed_overnight | False | 1,510,809.53 | 1,765,364.55–1,765,364.55 | 254,555.02–254,555.02 | 85.58–85.58% | -579.90 | 1 / 11 | Unrecorded |
+| day_ahead | current | False | 1,514,951.67 | 1,765,364.55–1,765,364.55 | 250,412.88–250,412.88 | 85.82–85.82% | -569.69 | 0 / 0 | 27.9 |
+| day_ahead | da_recent | False | 1,530,666.14 | 1,765,364.55–1,765,364.55 | 234,698.41–234,698.41 | 86.71–86.71% | -321.84 | 6 / 6 | 28.2 |
+| day_ahead | da_recent_fixed_overnight | False | 1,510,809.53 | 1,765,364.55–1,765,364.55 | 254,555.02–254,555.02 | 85.58–85.58% | -579.90 | 1 / 11 | 15.1 |
 | day_ahead | forward_aligned | False | 1,572,341.14 | 1,765,364.55–1,765,364.55 | 193,023.41–193,023.41 | 89.07–89.07% | -661.22 | 11 / 1 | 41.5 |
 | day_ahead | forward_cash_screen | False | 1,582,269.45 | 1,765,364.55–1,765,364.55 | 183,095.10–183,095.10 | 89.63–89.63% | -351.53 | 11 / 1 | 57.5 |
 | day_ahead | forward_recent | False | 1,503,473.22 | 1,765,364.55–1,765,364.55 | 261,891.32–261,891.32 | 85.17–85.17% | -64.63 | 7 / 5 | 32.5 |
-| day_ahead | one_day | False | 1,494,658.43 | 1,765,364.55–1,765,364.55 | 270,706.12–270,706.12 | 84.67–84.67% | 602.77 | 4 / 8 | Unrecorded |
+| day_ahead | one_day | False | 1,494,658.43 | 1,765,364.55–1,765,364.55 | 270,706.12–270,706.12 | 84.67–84.67% | 602.77 | 4 / 8 | 15.2 |
 | auctions | all_recent | False | 1,531,436.79 | 2,452,724.45–2,604,429.40 | 921,287.66–1,072,992.61 | 58.80–62.44% | -308.48 | 6 / 6 | 584.8 |
 | auctions | current | False | 1,517,936.57 | 2,452,724.45–2,604,429.40 | 934,787.88–1,086,492.84 | 58.28–61.89% | -550.47 | 0 / 0 | 588.4 |
 | auctions | da_recent | False | 1,531,424.45 | 2,452,724.45–2,604,429.40 | 921,300.00–1,073,004.95 | 58.80–62.44% | -307.30 | 6 / 6 | 584.6 |
@@ -46,12 +46,26 @@ Day-ahead and the four auctions cover 1 November 2025 through 31 October 2026. T
 
 Daily downside and monthly changes measure delivered cash. Carrying stored energy can shift cash between days and months when policies set different overnight targets.
 
+Cleared products with publication timestamps in the annual market archive cover 35,040 of 35,040 DA products (365 fully covered dates), 31,008 of 35,040 IDA1 products (323 fully covered dates), 34,656 of 35,040 IDA2 products (361 fully covered dates), 17,424 of 17,520 IDA3 products (363 fully covered dates).
+
 The [calibration report](forecast-calibration-results.md) lists observed market coverage and forecast scores. [Market cash](pilot-performance-markets.csv) covers the registered auction and combined variants and both matched one-day baselines.
 
 The [prospective evaluation](pilot-validation-plan.md) remains the policy review gate.
+
+Day-ahead dispatch runtimes for the one-day baseline, two-day control, recent calibration and charge-matched calibration come from single-threaded replays of the frozen forecasts. Portfolio timings include market replay and checks. Some candidate dates use the recorded time of an identical replayed schedule. The hindsight ranges report solver bounds and feasible cash.
+
+The timed one-day solve selected different schedules with the same daily forecast objective on 214 dates. It settled EUR -433.20 relative to the archived one-day net cash. The performance rows and capture calculations use the verified archived one-day dispatch.
 
 The [charge-matched calibration](forecast-coordination-results.md) uses the original quote and execution choices and shares each daily endpoint with the two-day control. The same linked reference covers the full set of its feasible trades and the window charge.
 
 The [second-day forecast comparison](forward-horizon-results.md) keeps the first-day forecast and market execution fixed. The rebuilt linked reference already contains the original market actions and lets its own schedule select intermediate charge. The realized-forward diagnostic is shown only in the second-day study.
 
 The [cash-screen follow-up](forward-cash-screen-results.md) chooses between the two forecast-based schedules at the day-ahead gate. It keeps market permissions, physical limits and execution fixed, so it shares the same linked opportunity reference.
+
+## Combined-market coverage and reserve attribution
+
+The summer replay had 62 dates with continuous trade tape coverage and 24 dates that also supported the modeled aFRR capacity and activation replay. Capacity sizing and activated battery energy are modeled from the available market records.
+
+On aFRR-eligible dates, the screened policy changed net cash by EUR -1,493.55. The paired energy-only replay changed by EUR -494.43. Adding the reserve workflow changed the comparison by another EUR -999.12, including EUR -956.15 in capacity cash and EUR -277.74 in activation cash. Net cash changed by EUR +6,745.31 on the 38 remaining dates.
+
+The [attribution ledger](pilot-performance-reserve.csv) tracks both modeled activation orders, monthly changes and every combined-market cash component. The comparison groups dates by observed archive coverage. The historical screen used the same day-ahead information in both groups.

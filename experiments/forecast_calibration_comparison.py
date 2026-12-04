@@ -9,13 +9,14 @@ import pandas as pd
 
 from bess_optimizer.auction_holdout import fingerprint
 from bess_optimizer.five_market_benchmark import MARKET_CASH_FIELDS
+from bess_optimizer.market import Market
 from bess_optimizer.omie import atomic_write
 from experiments.forecast_calibration_prepare import PLAN, ROOT
 from experiments.forecast_calibration_report import collect, monthly_and_market_cash
 from experiments.forecast_coordination_report import collect_candidate
 from experiments.lookahead_comparison import matched_sources
 from experiments.recovery_budget_report import tail_mean
-from experiments.two_day_results import ROOT as HISTORICAL
+from experiments.two_day_results import INPUTS, ROOT as HISTORICAL
 
 
 def one_day_replay(matched, sources, *, mode):
@@ -115,11 +116,78 @@ def comparison_rows(mode, dates, data):
     return records
 
 
+def auction_coverage(dates):
+    source = pd.read_csv(INPUTS / "omie.csv", usecols=[
+        "delivery_date", "delivery_utc", "market", "status", "price_eur_mwh", "volume_report_issued_at",
+    ])
+    source = source.loc[source.delivery_date.between(*dates)]
+    published = pd.to_datetime(source.volume_report_issued_at, utc=True, format="mixed", errors="coerce").notna()
+    source = source.loc[source.status.eq("cleared") & np.isfinite(source.price_eur_mwh) & published].copy()
+    source["delivery_utc"] = pd.to_datetime(source.delivery_utc, utc=True, format="mixed")
+    values = {}
+    for market in (Market.DAY_AHEAD, Market.IDA1, Market.IDA2, Market.IDA3):
+        label = "DA" if market == Market.DAY_AHEAD else market.value
+        settled = source.loc[source.market.eq(label)].groupby("delivery_date").delivery_utc.apply(set).to_dict()
+        observed = expected = full_dates = 0
+        for date in pd.date_range(*dates):
+            eligible = set(market.eligible_periods(date.date()).values())
+            actual = settled.get(date.date().isoformat(), set())
+            observed += len(actual & eligible)
+            expected += len(eligible)
+            full_dates += (actual & eligible) == eligible
+        values[label] = observed, expected, full_dates
+    return values
+
+
+def reserve_attribution(data, dates):
+    """Split the screened policy's paired cash change into energy and reserve effects."""
+    cash_cols = [f"cash_{market}" for market in MARKET_CASH_FIELDS]
+    energy_cols = [f"energy_only_{field}" for field in cash_cols]
+    coverage = ["continuous_available", "afrr_available"]
+    expected = pd.date_range(*dates).strftime("%Y-%m-%d")
+    records = []
+    for export_first, order in data.groupby("export_first"):
+        control, screen = [order.loc[order.variant.eq(model)].set_index("date").sort_index()
+                           for model in ("current", "forward_cash_screen")]
+        if (not control.index.equals(expected) or not control.index.equals(screen.index)
+                or not control[coverage].equals(screen[coverage]) or not control[coverage].isin([True, False]).all().all()):
+            raise ValueError("Reserve attribution requires the same dates and market coverage in each paired replay")
+        for policy in (control, screen):
+            stored = policy.energy_only_net_eur.notna() if "energy_only_net_eur" in policy else pd.Series(False, index=policy.index)
+            energy_cash = policy[energy_cols].sum(axis=1)
+            if (not np.isfinite(policy[[*cash_cols, *energy_cols, "net_eur"]]).all().all()
+                    or not np.allclose(policy[cash_cols].sum(axis=1), policy.net_eur, atol=.02, rtol=0)
+                    or (stored.any() and not np.allclose(energy_cash.loc[stored], policy.loc[stored, "energy_only_net_eur"], atol=.02, rtol=0))):
+                raise ValueError("Paired energy-only and combined market cash must reconcile")
+        energy_change = screen[energy_cols].sum(axis=1) - control[energy_cols].sum(axis=1)
+        combined = screen[cash_cols] - control[cash_cols]
+        net = screen.net_eur - control.net_eur
+        ineligible = control.afrr_available.eq(False)
+        if not np.allclose(energy_change[ineligible], net[ineligible], atol=.02, rtol=0):
+            raise ValueError("Combined net cash differed from energy-only cash on a date without reserve")
+        for month in ("all", *sorted(set(expected.str[:7]))):
+            month_mask = np.ones(len(control), dtype=bool) if month == "all" else control.index.str.startswith(month)
+            for eligible in (False, True):
+                use = control.afrr_available.eq(eligible) & month_mask
+                if use.any():
+                    change = float(net.loc[use].sum())
+                    energy_delta = float(energy_change.loc[use].sum())
+                    records.append({"month": month, "export_first": export_first, "afrr_available": eligible,
+                                    "days": int(use.sum()), "control_net_eur": control.loc[use, "net_eur"].sum(),
+                                    "challenger_net_eur": screen.loc[use, "net_eur"].sum(), "net_change_eur": change,
+                                    "energy_only_change_eur": energy_delta, "reserve_effect_change_eur": change - energy_delta,
+                                    **{f"change_{name}_eur": value for name, value in combined.loc[use].sum().items()}})
+    if {row["export_first"] for row in records} != {False, True}:
+        raise ValueError("Reserve attribution needs both modeled activation orders")
+    return pd.DataFrame(records)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--include-coordination", action="store_true", help="Include the verified charge-matched calibration")
     parser.add_argument("--include-forward", action="store_true", help="Include the verified second-day forecast candidates")
     parser.add_argument("--include-cash-screen", action="store_true", help="Include the verified cash-screen candidate")
+    parser.add_argument("--da-timing", type=Path, help="Verified historical day-ahead dispatch timing report")
     args = parser.parse_args()
     plan = json.loads(PLAN.read_text(encoding="utf-8"))
     annual_dates, summer_dates = plan["annual_dates"], plan["joint_validation_dates"]
@@ -170,8 +238,18 @@ def main():
         scores = pd.read_csv(SCREEN_ROOT / "prepared/day_ahead.csv").set_index("period")
         mask = result.scope.eq("day_ahead") & result.variant.eq(screened.variant.iat[0])
         result.loc[mask, "replay_seconds"] = scores.at["annual", "seconds"]
+    timings = None
+    if args.da_timing:
+        from experiments.pilot_da_timing import VARIANTS, read_timing
+
+        mask = result.scope.eq("day_ahead") & result.variant.isin(VARIANTS)
+        expected = result.loc[mask].set_index("variant").net_eur
+        timings = read_timing(args.da_timing, expected, annual_dates)
+        result.loc[mask, "replay_seconds"] = result.loc[mask, "variant"].map(timings.seconds)
     portfolio = pd.concat([annual, joint], ignore_index=True)
     _, markets = monthly_and_market_cash(portfolio)
+    auction_counts = auction_coverage(annual_dates)
+    attribution = reserve_attribution(joint, summer_dates) if screened is not None else None
     output = Path("docs/pilot-performance.csv")
     atomic_write(output, result.to_csv(index=False).encode("utf-8"))
     atomic_write(output.with_name("pilot-performance-markets.csv"), markets.to_csv(index=False).encode("utf-8"))
@@ -194,10 +272,24 @@ def main():
               "and closing charge on the boundary days and carries its usual fixed daily target on the interior days.", "",
               "Daily downside and monthly changes measure delivered cash. Carrying stored energy can shift cash between "
               "days and months when policies set different overnight targets.", "",
+              "Cleared products with publication timestamps in the annual market archive cover "
+              + ", ".join(f"{observed:,} of {expected:,} {market} products ({full_dates} fully covered dates)"
+                          for market, (observed, expected, full_dates) in auction_counts.items()) + ".", "",
               "The [calibration report](forecast-calibration-results.md) lists observed market coverage and forecast scores. "
               "[Market cash](pilot-performance-markets.csv) covers the registered auction and combined variants and both "
               "matched one-day baselines.", "",
               "The [prospective evaluation](pilot-validation-plan.md) remains the policy review gate.", ""]
+    if timings is not None:
+        lines += ["Day-ahead dispatch runtimes for the one-day baseline, two-day control, recent calibration and "
+                  "charge-matched calibration come from single-threaded replays of the frozen forecasts. "
+                  "Portfolio timings include market replay and checks. Some candidate dates use the recorded time "
+                  "of an identical replayed schedule. The hindsight ranges report solver bounds and feasible cash.", ""]
+        one_day = timings.loc["one_day"]
+        if one_day.alternate_optimum_days:
+            lines += [f"The timed one-day solve selected different schedules with the same daily forecast objective on "
+                      f"{int(one_day.alternate_optimum_days)} dates. It settled EUR "
+                      f"{one_day.timed_net_eur - one_day.net_eur:+,.2f} relative to the archived one-day net cash. "
+                      "The performance rows and capture calculations use the verified archived one-day dispatch.", ""]
     if coordinated is not None:
         lines += ["The [charge-matched calibration](forecast-coordination-results.md) uses the original quote and execution "
                   "choices and shares each daily endpoint with the two-day control. The same linked reference covers "
@@ -211,6 +303,23 @@ def main():
         lines += ["The [cash-screen follow-up](forward-cash-screen-results.md) chooses between the two forecast-based "
                   "schedules at the day-ahead gate. It keeps market permissions, physical limits and execution fixed, "
                   "so it shares the same linked opportunity reference.", ""]
+        reference = attribution.query("month == 'all' and export_first == False").set_index("afrr_available")
+        available, unavailable = reference.loc[True], reference.loc[False]
+        lines += ["## Combined-market coverage and reserve attribution", "",
+                  f"The summer replay had {joint.loc[joint.variant.eq('current') & ~joint.export_first, 'continuous_available'].sum()} "
+                  f"dates with continuous trade tape coverage and {int(available.days)} dates that also supported "
+                  "the modeled aFRR capacity and activation replay. Capacity sizing and activated battery energy "
+                  "are modeled from the available market records.", "",
+                  f"On aFRR-eligible dates, the screened policy changed net cash by EUR {available.net_change_eur:+,.2f}. "
+                  f"The paired energy-only replay changed by EUR {available.energy_only_change_eur:+,.2f}. Adding "
+                  f"the reserve workflow changed the comparison by another EUR {available.reserve_effect_change_eur:+,.2f}, "
+                  f"including EUR {available['change_cash_aFRR capacity_eur']:+,.2f} in capacity cash and "
+                  f"EUR {available['change_cash_aFRR energy_eur']:+,.2f} in activation cash. "
+                  f"Net cash changed by EUR {unavailable.net_change_eur:+,.2f} on the {int(unavailable.days)} remaining dates.", "",
+                  "The [attribution ledger](pilot-performance-reserve.csv) tracks both modeled activation orders, "
+                  "monthly changes and every combined-market cash component. The comparison groups dates by observed "
+                  "archive coverage. The historical screen used the same day-ahead information in both groups.", ""]
+        atomic_write(output.with_name("pilot-performance-reserve.csv"), attribution.to_csv(index=False).encode("utf-8"))
     atomic_write(output.with_suffix(".md"), "\n".join(lines).encode("utf-8"))
     print(result[["scope", "variant", "export_first", "net_eur", "capture_min_percent", "capture_max_percent"]].to_string(index=False))
 

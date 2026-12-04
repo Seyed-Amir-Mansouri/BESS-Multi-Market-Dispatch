@@ -117,6 +117,21 @@ foreach ($block in $blocks) {
 .\.venv\Scripts\python.exe -m experiments.forecast_calibration_comparison --include-coordination
 ```
 
+Rebuild the owner-facing performance report with the saved calibration, forward
+and cash-screen checkpoints. Time the day-ahead dispatches before building the
+report. The timer verifies the rebuilt first and second-day forecast vintages,
+uses one solver thread and keeps the original one-day cash result if the
+forecast objective admits a different optimal schedule.
+
+```powershell
+.\.venv\Scripts\python.exe -m experiments.pilot_da_timing
+.\.venv\Scripts\python.exe -m experiments.forecast_calibration_comparison --include-coordination --include-forward --include-cash-screen --da-timing runs/pilot_da_timing/verified.json
+```
+
+The [historical performance report](pilot-performance.md) records auction
+publication coverage and shows how the energy-only and reserve replays
+contribute to the screened policy's combined-market change.
+
 The [owner shadow workflow](owner-pilot.md) uses the existing two-day optimizer
 for a configurable asset, checks input freshness and physical dispatch, and
 supports local schedule and modeled clearing review. The [prospective pilot
