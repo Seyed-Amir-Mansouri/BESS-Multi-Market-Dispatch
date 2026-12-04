@@ -12,6 +12,7 @@ import pandas as pd
 
 from bess_optimizer.omie import atomic_write
 
+from .balancing import balancing_status, build_balancing
 from .capacity import build_capacity, capacity_status
 from .continuous import build_continuous, continuous_status
 from .delivery import MARKETS, SOC_TOLERANCE_MWH, delivery_audit
@@ -67,6 +68,14 @@ def main(argv=None):
     capacity.add_argument("--max-input-age-minutes", type=float, default=30.)
     capacity.add_argument("--solve-seconds", type=float, default=30.)
     capacity.add_argument("--solver", choices=("auto", "highs", "gurobi"), default="auto")
+    balancing = commands.add_parser("plan-balancing", help="Review backup or rolling balancing-energy quotes for confirmed awards")
+    balancing_sources = ("plan", "asset-config", "capacity", "awards", "positions", "opening", "recovery", "limits")
+    for source in (*balancing_sources, "output"):
+        balancing.add_argument(f"--{source}", type=Path, required=True)
+    balancing.add_argument("--mode", choices=("backup", "rolling"), required=True)
+    balancing.add_argument("--delivery-utc", help="Eligible delivery quarter for a rolling quote")
+    balancing.add_argument("--as-of", help="Historical snapshot time with UTC offset")
+    balancing.add_argument("--max-input-age-minutes", type=float)
     settle = commands.add_parser("settle", help="Value the shadow plan at historical clearing prices")
     settle.add_argument("--plan", type=Path, required=True)
     settle.add_argument("--clearing", type=Path, required=True)
@@ -89,6 +98,7 @@ def main(argv=None):
     dashboard.add_argument("--intraday", type=Path, help="Shadow order preview linked to the saved DA plan")
     dashboard.add_argument("--continuous", type=Path, help="Continuous shadow order preview linked to the saved DA plan")
     dashboard.add_argument("--capacity", type=Path, help="aFRR capacity offer preview linked to the saved DA plan")
+    dashboard.add_argument("--balancing", type=Path, help="aFRR balancing-energy quote preview linked to the saved DA plan")
     dashboard.add_argument("--port", type=int, default=8502)
     args = parser.parse_args(argv)
     if args.command == "dashboard":
@@ -102,6 +112,8 @@ def main(argv=None):
             parser.error("The continuous order preview is unavailable")
         if args.capacity is not None and not args.capacity.is_file():
             parser.error("The capacity offer preview is unavailable")
+        if args.balancing is not None and not args.balancing.is_file():
+            parser.error("The balancing-energy quote preview is unavailable")
         if not 1 <= args.port <= 65535:
             parser.error("The port must be between 1 and 65535")
         app = Path(__file__).with_name("dashboard.py")
@@ -114,6 +126,8 @@ def main(argv=None):
             files.extend(("--continuous", str(args.continuous.resolve())))
         if args.capacity is not None:
             files.extend(("--capacity", str(args.capacity.resolve())))
+        if args.balancing is not None:
+            files.extend(("--balancing", str(args.balancing.resolve())))
         return subprocess.call([sys.executable, "-m", "streamlit", "run", str(app),
                                 "--server.address=127.0.0.1", f"--server.port={args.port}",
                                 "--browser.gatherUsageStats=false", "--", *files])
@@ -141,6 +155,16 @@ def main(argv=None):
             result = build_capacity(args)
             atomic_write(args.output, json.dumps(result, indent=2, allow_nan=False).encode("utf-8"))
             print(f"Capacity shadow review has {result['active_intervals']} verified offer intervals")
+        elif args.command == "plan-balancing":
+            distinct_output(args.output, [getattr(args, field.replace("-", "_")) for field in balancing_sources])
+            result = build_balancing(args)
+            atomic_write(args.output, json.dumps(result, indent=2, allow_nan=False).encode("utf-8"))
+            if result["delivery_blocker"]:
+                print(result["delivery_blocker"])
+                return 2
+            print(f"Balancing-energy review covers {len(result['quotes'])} awarded directions, "
+                  f"{result['quote_exceptions']} price exceptions")
+            return 2 if result["quote_exceptions"] else 0
         elif args.command == "settle":
             distinct_output(args.output, (args.plan, args.clearing))
             result = settled_plan(json.loads(args.plan.read_text(encoding="utf-8")), args.clearing.read_bytes())
@@ -160,7 +184,7 @@ def main(argv=None):
             now = utc_timestamp(args.as_of) if args.as_of else pd.Timestamp.now(tz="UTC")
             plan = json.loads(args.plan.read_text(encoding="utf-8"))
             statuses = {"intraday_shadow_orders": intraday_status, "continuous_shadow_orders": continuous_status,
-                        "capacity_shadow_offers": capacity_status}
+                        "capacity_shadow_offers": capacity_status, "balancing_shadow_quotes": balancing_status}
             status_reader = statuses.get(plan.get("kind"), plan_status) if isinstance(plan, dict) else plan_status
             health = status_reader(plan, now)
             print(json.dumps(health, allow_nan=False))

@@ -10,6 +10,7 @@ import pandas as pd
 import streamlit as st
 
 from bess_optimizer.five_market_benchmark import MARKET_CASH_FIELDS
+from bess_optimizer.pilot.balancing import balancing_status, read_balancing_preview
 from bess_optimizer.pilot.capacity import capacity_status, read_capacity_preview
 from bess_optimizer.pilot.continuous import continuous_status, read_continuous_preview
 from bess_optimizer.pilot.delivery import MARKETS, SOC_TOLERANCE_MWH, delivery_audit
@@ -239,7 +240,44 @@ def capacity_review(path, preview):
     st.download_button("Download capacity offer review CSV", rows.to_csv(index=False), "capacity-shadow-offers.csv", "text/csv")
 
 
-def main(path, portfolio=None, intraday=None, continuous=None, capacity=None):
+def balancing_review(path, preview, capacity=None):
+    try:
+        report = json.loads(preview.read_bytes())
+        plan = path.read_bytes()
+        if report["input_sha256"]["plan"] != sha256(plan).hexdigest():
+            raise ValueError("The energy preview belongs to a different day-ahead plan")
+        if capacity is not None and report["input_sha256"]["capacity"] != sha256(capacity.read_bytes()).hexdigest():
+            raise ValueError("The energy preview belongs to a different capacity review")
+        parent = json.loads(plan)
+        read_schedule(parent)
+        expected = {**parent["battery"], "terminal_soc_mwh": parent["closing_soc_mwh"],
+                    "initial_soc_mwh": report["battery"]["initial_soc_mwh"]}
+        if report["delivery_date"] != parent["delivery_date"] or report["battery"] != expected:
+            raise ValueError("The preview changed the day-ahead delivery day, battery limits or closing charge target")
+        rows = read_balancing_preview(report)
+        health = balancing_status(report, pd.Timestamp.now(tz="UTC"))
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        st.error(f"Could not review balancing quotes. {error}")
+        return
+    st.caption(f"aFRR energy · {report['mode'].capitalize()} · {report['delivery_date']} · Expires {report['expires_utc']}")
+    messages = {"balancing_preview_expired": "The balancing-energy deadline or input snapshot has expired.",
+                "future_snapshot": "The input snapshot is dated in the future.",
+                "historical_snapshot": "Historical balancing-energy preview."}
+    if health["status"] in messages:
+        st.warning(messages[health["status"]])
+    if report["delivery_blocker"]:
+        st.error(report["delivery_blocker"])
+    elif report["quote_exceptions"]:
+        st.warning(f"{report['quote_exceptions']} directional quotes fall short of break-even within the configured price limits.")
+    obligations, quotes, exceptions = st.columns(3)
+    obligations.metric("Awarded directions", len(rows))
+    quotes.metric("Reviewed quotes", int(rows.quote_eur_mwh.notna().sum()))
+    exceptions.metric("Price exceptions", report["quote_exceptions"])
+    st.dataframe(rows, hide_index=True)
+    st.download_button("Download balancing-energy review CSV", rows.to_csv(index=False), "balancing-shadow-quotes.csv", "text/csv")
+
+
+def main(path, portfolio=None, intraday=None, continuous=None, capacity=None, balancing=None):
     st.set_page_config(page_title="Battery dispatch review", layout="wide")
     st.title("Battery dispatch review")
     labels = ["Shadow schedule"]
@@ -251,6 +289,8 @@ def main(path, portfolio=None, intraday=None, continuous=None, capacity=None):
         labels.append("Continuous review")
     if capacity is not None:
         labels.append("aFRR capacity review")
+    if balancing is not None:
+        labels.append("aFRR energy review")
     labels.append("Delivery audit")
     tabs = dict(zip(labels, st.tabs(labels), strict=True))
     with tabs["Shadow schedule"]:
@@ -267,6 +307,9 @@ def main(path, portfolio=None, intraday=None, continuous=None, capacity=None):
     if capacity is not None:
         with tabs["aFRR capacity review"]:
             capacity_review(path, capacity)
+    if balancing is not None:
+        with tabs["aFRR energy review"]:
+            balancing_review(path, balancing, capacity)
     with tabs["Delivery audit"]:
         delivery_review(path)
 
@@ -278,5 +321,6 @@ if __name__ == "__main__":
     parser.add_argument("--intraday", type=Path)
     parser.add_argument("--continuous", type=Path)
     parser.add_argument("--capacity", type=Path)
+    parser.add_argument("--balancing", type=Path)
     arguments = parser.parse_args()
-    main(arguments.plan, arguments.portfolio, arguments.intraday, arguments.continuous, arguments.capacity)
+    main(arguments.plan, arguments.portfolio, arguments.intraday, arguments.continuous, arguments.capacity, arguments.balancing)

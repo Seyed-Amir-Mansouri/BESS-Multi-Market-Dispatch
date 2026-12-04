@@ -43,6 +43,7 @@ For consecutive days in shadow operation, replace `--opening-soc-mwh` with `--pr
 Use the [intraday review workflow](owner-intraday.md) to prepare IDA1–3 shadow orders using the confirmed energy position and reserve awards.
 Use the [continuous review workflow](owner-continuous.md) between auction gates with a timestamped displayed book and working order quantities.
 Use the [capacity review workflow](owner-capacity.md) after IDA1 to check aFRR offers against site qualification, activation history and working fills.
+Use the [balancing-energy review workflow](owner-balancing.md) for backup and rolling quotes once capacity awards are confirmed.
 
 ## Review, monitor and settle
 

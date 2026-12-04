@@ -28,3 +28,5 @@ In operation the command uses the current time. Use `--as-of` for historical reh
 The preview protects fixed power modes, full calls, repeated activation, and the planned reserve-free recovery window under adverse working-order fills. Upward capacity uses the position after all pending sales. Downward capacity uses the position after all pending purchases. The preview reserves the qualified final recovery quarters and checks whether the closing charge can be reached from the later of that window's start and the last continuous gate.
 
 The forecast values are modeled gross capacity receipts using the registered price-taking estimate above the median. Offers require a nonnegative median, and prices displayed in the ledger are rounded down to cents. Use verified operator awards for subsequent energy and reserve positions. The [delivery audit](owner-pilot.md#audit-a-completed-delivery-day) reconciles supplied capacity and balancing-energy statements after delivery.
+
+Use the [balancing-energy workflow](owner-balancing.md) to review backup and rolling quotes for confirmed awards.

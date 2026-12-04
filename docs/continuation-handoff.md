@@ -23,6 +23,8 @@ The [owner continuous workflow](owner-continuous.md) reviews live-book
 snapshots with independent fill limits for working and proposed orders.
 The [owner capacity workflow](owner-capacity.md) sizes aFRR offers from
 pre-gate forecasts and checks working fills and activation stress.
+The [owner balancing-energy workflow](owner-balancing.md) prices confirmed
+awards at the backup and rolling deadlines and records delivery exceptions.
 
 ## Goal
 
