@@ -18,8 +18,9 @@ Supply current-day results through the receipt archive. The adapter anchors
 to the confirmed current-day DA curve. An earlier IDA spread contributes
 when its completed report arrived before the snapshot.
 
-Once the frozen history is too old for recovery estimates, provide a verified
-imbalance CSV with `delivery_utc,received_utc,imbalance_up,imbalance_down`.
+Once the frozen history is too old for recovery estimates, provide the
+[verified ESIOS imbalance archive](imbalance-recovery-receipts.md) or an
+equivalent CSV with `delivery_utc,received_utc,imbalance_up,imbalance_down`.
 The registered recovery calculation uses the last four quarters from at
 least ten days of valid history in its 31-day window. It retains a three-day
 delivery-date buffer. Preserve the publisher records supporting the provided
@@ -29,7 +30,7 @@ values and receipt times.
 .\.venv\Scripts\python.exe -m experiments.pilot_ida_prices issue `
   --date 2027-03-01 --market IDA2 `
   --fundamentals runs/fundamental_capture/receipts --auctions runs/omie_receipts `
-  --imbalance runs/gate_inputs/imbalance-vintages.csv `
+  --imbalance-archive runs/imbalance_receipts `
   --output runs/owner_pilot/2027-03-01-ida2-forecast
 ```
 

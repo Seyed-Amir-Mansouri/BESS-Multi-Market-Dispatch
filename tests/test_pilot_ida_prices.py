@@ -72,6 +72,10 @@ class PilotIdaPricesTest(unittest.TestCase):
         observed.loc[0, "received_utc"] = delivery
         with self.assertRaisesRegex(ValueError, "received after delivery"):
             checked_imbalance(historical, observed, self.snapshot)
+        observed.loc[0, "received_utc"] = self.snapshot - pd.Timedelta(seconds=1)
+        observed.loc[0, "imbalance_up"] = float("inf")
+        with self.assertRaisesRegex(ValueError, "directions must be finite"):
+            checked_imbalance(historical, observed, self.snapshot)
 
     def test_closed_and_early_forecast_requests_read_no_evidence(self):
         args = SimpleNamespace(date=self.day, market=self.market, command="issue", output=Path("unused"))

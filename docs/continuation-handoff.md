@@ -37,6 +37,8 @@ The [OMIE receipt collector](omie-operator-receipts.md) archives DA and IDA
 clearing reports with their observed receipt times and exports verified vintages.
 The [IDA forecast adapter](owner-ida-price-forecasts.md) issues the signed
 control's price and risk inputs for the three owner auction previews.
+The [imbalance price archive](imbalance-recovery-receipts.md) provides
+observed ESIOS receipt times for IDA recovery estimates.
 The [replay input package](pilot-replay-inputs.md) derives market eligibility,
 verifies auction and fundamental coverage, and snapshots the replay evidence
 after the reserved window closes.

@@ -4,11 +4,13 @@ import argparse
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
 from datetime import date
 from hashlib import sha256
 from io import BytesIO
 from pathlib import Path
 from time import sleep
+from typing import Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -33,6 +35,15 @@ MAX_RESPONSE_BYTES = 2 * 1024 * 1024
 
 class ForecastGateClosed(ValueError):
     """A capture cannot start once its requested gate closes."""
+
+
+@dataclass(frozen=True)
+class ReceiptSeries:
+    kind: str
+    indicators: tuple[str, ...]
+    count_field: str
+    empty_message: str
+    read_rows: Callable[[bytes, str, date, pd.Timestamp], list]
 
 
 def now_utc():
@@ -78,49 +89,61 @@ def fetch_indicator(indicator, day, token):
     return data
 
 
-def indicator_rows(payload, indicator, day, received):
+def series_rows(payload, indicator, expected, received, *, timestamp_error, value_error):
     source = json.loads(payload)["indicator"]
     if source["id"] != INDICATORS[indicator]:
         raise ValueError("Unexpected ESIOS indicator ID")
-    expected = delivery_hours(day)
     seen, rows = set(), []
     for row in source["values"]:
         if row["geo_id"] != GEOGRAPHY:
             continue
         stamp = utc_timestamp(row["datetime_utc"])
         if stamp not in expected or stamp in seen:
-            raise ValueError("Nonhourly, duplicate or out-of-day ESIOS delivery timestamp")
+            raise ValueError(timestamp_error)
         seen.add(stamp)
         if row["value"] is None:
             continue
         value = float(row["value"])
         if not np.isfinite(value):
-            raise ValueError("Nonfinite ESIOS forecast")
+            raise ValueError(value_error)
         rows.append((stamp, received, indicator, value))
     return rows
+
+
+def indicator_rows(payload, indicator, day, received):
+    return series_rows(payload, indicator, delivery_hours(day), received,
+                       timestamp_error="Nonhourly, duplicate or out-of-day ESIOS delivery timestamp",
+                       value_error="Nonfinite ESIOS forecast")
+
+
+FORECAST_SERIES = ReceiptSeries("esios_fundamental_capture", tuple(FUNDAMENTALS), "hours",
+                                "No forecast hours in the response", indicator_rows)
 
 
 def capture(day, directory, token, *, gate=Market.IDA3, fetch=fetch_indicator, clock=now_utc):
     """Keep useful on-time responses even if a different feed fails."""
     started = clock()
-    final_gate = cutoff(day, Market.IDA3)
     if started >= cutoff(day, gate):
         label = "final fundamental forecast" if gate == Market.IDA3 else str(gate)
         raise ForecastGateClosed(f"The {label} gate has already closed for this date")
+    return capture_series(day, directory, token, FORECAST_SERIES, started, fetch, clock,
+                          received_before=cutoff(day, Market.IDA3))
 
+
+def capture_series(day, directory, token, series, started, fetch, clock, *, received_before=None):
     def request(indicator):
         payload = fetch(indicator, day, token)
         received = clock()
         if received < started:
             raise ValueError("The capture clock moved backwards")
-        if received >= final_gate:
+        if received_before is not None and received >= received_before:
             raise ValueError("Response arrived after the final forecast gate")
-        rows = indicator_rows(payload, indicator, day, received)
+        rows = series.read_rows(payload, indicator, day, received)
         return payload, received, len(rows)
 
     raw, accepted, rejected = {}, {}, {}
-    with ThreadPoolExecutor(max_workers=len(FUNDAMENTALS)) as pool:
-        futures = {pool.submit(request, name): name for name in FUNDAMENTALS}
+    with ThreadPoolExecutor(max_workers=len(series.indicators)) as pool:
+        futures = {pool.submit(request, name): name for name in series.indicators}
         for task in as_completed(futures):
             name = futures[task]
             try:
@@ -133,14 +156,14 @@ def capture(day, directory, token, *, gate=Market.IDA3, fetch=fetch_indicator, c
                 rejected[name] = str(exc)
             else:
                 if count:
-                    accepted[name] = {"received_utc": received.isoformat(), "hours": count, "sha256": fingerprint(body)}
+                    accepted[name] = {"received_utc": received.isoformat(), series.count_field: count, "sha256": fingerprint(body)}
                     raw[name] = body
                 else:
-                    rejected[name] = "No forecast hours in the response"
+                    rejected[name] = series.empty_message
     completed = clock()
     if completed < started or any(completed < utc_timestamp(record["received_utc"]) for record in accepted.values()):
         raise ValueError("The capture clock moved backwards")
-    receipt = {"schema_version": 1, "kind": "esios_fundamental_capture", "delivery_date": day.isoformat(),
+    receipt = {"schema_version": 1, "kind": series.kind, "delivery_date": day.isoformat(),
                "started_utc": started.isoformat(), "completed_utc": completed.isoformat(), "geo_id": GEOGRAPHY,
                "accepted": accepted, "rejected": rejected}
     if accepted:
@@ -157,31 +180,39 @@ def capture(day, directory, token, *, gate=Market.IDA3, fetch=fetch_indicator, c
 
 
 def verify_capture(path, day, now):
+    return verify_series(path, day, now, FORECAST_SERIES, received_before=cutoff(day, Market.IDA3))
+
+
+def verify_series(path, day, now, series, *, started_at_or_after=None, received_before=None):
     payload = path.read_bytes()
     if fingerprint(payload) != path.stem:
         raise ValueError(f"{path.name}: the capture checksum differs from its filename")
     with ZipFile(BytesIO(payload)) as archive:
+        if any(member.file_size > MAX_RESPONSE_BYTES for member in archive.infolist()):
+            raise ValueError(f"{path.name}: oversized ESIOS receipt content")
         receipt = json.loads(archive.read("receipt.json"))
         accepted, failed = set(receipt["accepted"]), set(receipt["rejected"])
         names = {"receipt.json", *(f"{name}.json" for name in accepted)}
-        if (receipt["kind"] != "esios_fundamental_capture" or receipt["schema_version"] != 1
+        if (receipt["kind"] != series.kind or receipt["schema_version"] != 1
                 or receipt["delivery_date"] != day.isoformat() or receipt["geo_id"] != GEOGRAPHY
-                or not accepted or accepted & failed or (accepted | failed) != set(FUNDAMENTALS)
+                or not accepted or accepted & failed or (accepted | failed) != set(series.indicators)
                 or set(archive.namelist()) != names or len(archive.namelist()) != len(names)):
             raise ValueError(f"{path.name}: invalid capture day or indicator evidence")
         started = utc_timestamp(receipt["started_utc"])
         completed = utc_timestamp(receipt["completed_utc"])
-        if not started <= completed <= now or started >= cutoff(day, Market.IDA3):
+        if (not started <= completed <= now
+                or (started_at_or_after is not None and started < started_at_or_after)
+                or (received_before is not None and started >= received_before)):
             raise ValueError(f"{path.name}: invalid capture chronology")
         rows = []
         for name, info in receipt["accepted"].items():
             raw = archive.read(f"{name}.json")
             received = utc_timestamp(info["received_utc"])
-            if (not started <= received <= completed or received >= cutoff(day, Market.IDA3)
+            if (not started <= received <= completed or (received_before is not None and received >= received_before)
                     or fingerprint(raw) != info["sha256"]):
                 raise ValueError(f"{path.name}: invalid source receipt for {name}")
-            selected = indicator_rows(raw, name, day, received)
-            if not selected or len(selected) != info["hours"]:
+            selected = series.read_rows(raw, name, day, received)
+            if not selected or len(selected) != info[series.count_field]:
                 raise ValueError(f"{path.name}: normalized {name} rows differ from receipt")
             rows.extend(selected)
     return rows

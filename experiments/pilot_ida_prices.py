@@ -20,6 +20,7 @@ from bess_optimizer.ida1 import spread_frame
 from bess_optimizer.market import Market
 from bess_optimizer.market_inputs import parse_csv_source, read_source
 from bess_optimizer.pilot.fundamental_capture import archive_rows, cutoff, now_utc
+from bess_optimizer.pilot.imbalance_capture import archive_rows as imbalance_archive_rows, delivery_periods, paired_vintages
 from bess_optimizer.pilot.intraday import confirmed_after, forecast_snapshot, periods_for
 from bess_optimizer.pilot.omie_capture import verify_capture
 from experiments.forecast_calibration_prepare import ROOT as CALIBRATION, require_local_execution
@@ -78,10 +79,12 @@ def checked_imbalance(historical, recent, snapshot):
                 or observed.duplicated(["delivery_utc", "received_utc"]).any()):
             raise ValueError("Imbalance prices need unique vintages received after delivery")
         past = delivery_dates(observed["delivery_utc"]).dt.date
-        expected = {stamp for day in past.unique() for stamp in DA.periods(day)}
+        expected = {stamp for day in past.unique() for stamp in delivery_periods(day)}
         if not observed["delivery_utc"].isin(expected).all():
             raise ValueError("Imbalance receipts must match Spanish quarter-hour products")
-        observed[SETTLEMENT] = observed[SETTLEMENT].apply(pd.to_numeric, errors="raise")
+        observed[SETTLEMENT] = observed[SETTLEMENT].astype(float)
+        if not np.isfinite(observed[SETTLEMENT]).all().all():
+            raise ValueError("Both observed imbalance price directions must be finite")
         observed = observed.sort_values("received_utc").drop_duplicates("delivery_utc", keep="last")
         historical = pd.concat([historical.loc[~historical["delivery_utc"].isin(observed["delivery_utc"])],
                                 observed[["delivery_utc", *SETTLEMENT]]])
@@ -191,6 +194,11 @@ def issue(args, *, clock=now_utc):
         if args.imbalance is not None:
             body, evidence["imbalance_sha256"] = read_source(args.imbalance)
             settlement = parse_csv_source(body, args.imbalance)
+        elif getattr(args, "imbalance_archive", None) is not None:
+            imbalance_rows, hashes = imbalance_archive_rows(
+                args.imbalance_archive, day - 31 * DAY, day - 3 * DAY, clock(), before=snapshot)
+            settlement = paired_vintages(imbalance_rows)
+            evidence["imbalance_receipts_sha256"] = hashes
     stage, history = predict(day, market, snapshot, inputs, settings, receipts, recent=recent, settlement=settlement,
                              rehearsal=rehearsal)
     if rehearsal:
@@ -228,7 +236,9 @@ def main(argv=None):
     live = commands.add_parser("issue", help="Issue a forecast from current, verified market receipts")
     live.add_argument("--fundamentals", type=Path, required=True, help="Verified ESIOS forecast archive")
     live.add_argument("--auctions", type=Path, required=True, help="Verified OMIE receipt archive")
-    live.add_argument("--imbalance", type=Path, help="Observed imbalance prices with offset-aware receipt times")
+    imbalance = live.add_mutually_exclusive_group()
+    imbalance.add_argument("--imbalance", type=Path, help="Observed imbalance prices with offset-aware receipt times")
+    imbalance.add_argument("--imbalance-archive", type=Path, help="Verified ESIOS imbalance receipt archive")
     rehearsal = commands.add_parser("rehearsal", help="Reproduce a signed historical forecast and risk inputs")
     for command in (live, rehearsal):
         command.add_argument("--market", choices=AUCTIONS, required=True)
