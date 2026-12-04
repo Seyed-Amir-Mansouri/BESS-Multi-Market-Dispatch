@@ -44,6 +44,7 @@ Use the [intraday review workflow](owner-intraday.md) to prepare IDA1–3 shadow
 Use the [continuous review workflow](owner-continuous.md) between auction gates with a timestamped displayed book and working order quantities.
 Use the [capacity review workflow](owner-capacity.md) after IDA1 to check aFRR offers against site qualification, activation history and working fills.
 Use the [balancing-energy review workflow](owner-balancing.md) for backup and rolling quotes once capacity awards are confirmed.
+Use the [forecast gate watch](fundamental-capture.md#monitor-a-live-decision-window) to measure pre-gate ESIOS input coverage and review missing forecast hours.
 
 ## Review, monitor and settle
 
