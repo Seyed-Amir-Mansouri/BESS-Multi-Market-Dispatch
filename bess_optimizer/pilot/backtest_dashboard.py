@@ -15,6 +15,7 @@ import streamlit as st
 from bess_optimizer.market import MADRID
 from bess_optimizer.market_inputs import read_market_inputs
 
+from .backtest_charts import MARKET_NAMES, battery_schedule, market_contribution, monthly_profit, profit_history, schedule_intervals
 from .backtest_errors import BacktestError, describe_error
 from .backtest_inputs import BacktestRequest, CONTINUOUS_SCOPES, LOCAL_FILES, RESERVE_SCOPES, SCOPE_LABELS, calendar_window, eligible_windows
 from .backtest_markets import TradeSessions
@@ -167,6 +168,14 @@ def report_metrics(summary):
     """ + f'<section class="dispatch-metrics" aria-label="Profit summary">{content}</section>')
 
 
+def show_figure(figure, filename, key):
+    st.plotly_chart(
+        figure, width="stretch", key=key,
+        config={"displaylogo": False, "modeBarButtonsToRemove": ["select2d", "lasso2d"],
+                "toImageButtonOptions": {"format": "svg", "filename": filename}},
+    )
+
+
 def result_report(folder):
     summary = json.loads((folder / "report.json").read_bytes())
     st.subheader(summary["asset"])
@@ -198,8 +207,31 @@ def result_report(folder):
         if summary.get("forecast_version"):
             st.write(f'Saved forecast version {summary["forecast_version"]}.')
     performance, dispatch = st.tabs(["Profit and downside", "Battery schedule"])
+    daily = pd.read_csv(folder / "daily.csv", parse_dates=["date"]).set_index("date")
+    key = folder.parent.name
     with performance:
+        st.markdown("#### Net profit and downside")
+        loss, worst, tail = st.columns(3)
+        loss.metric("Loss days", f'{summary["loss_days"]} of {summary["days"]}')
+        worst.metric("Worst day", money(summary["worst_day_eur"]))
+        tail.metric("Worst 10% of days, average", money(summary["worst_10pct_daily_mean_eur"]))
+        show_figure(profit_history(daily), "backtest-profit-and-downside", f"{key}_profit")
+        st.caption("The top chart adds up profit across the backtest. The lower chart shows each day separately, "
+                   "with losing days in red. When present, shading marks the range between verified hindsight "
+                   "and the solver’s upper bound.")
+
+        monthly = pd.read_csv(folder / "monthly.csv")
+        if len(monthly) > 1:
+            st.markdown("#### Monthly consistency")
+            show_figure(monthly_profit(monthly), "backtest-monthly-profit", f"{key}_monthly")
+            st.caption("Each bar covers only the delivery days included in the backtest. "
+                       "Hover to see the number of days in each month.")
+
+        st.markdown("#### Where profit came from")
         market = pd.read_csv(folder / "market.csv")
+        show_figure(market_contribution(market), "backtest-market-cash", f"{key}_market")
+        st.caption("These are cash contributions within the combined schedule, including costs and imbalance. "
+                   "Hindsight may shift trading from one market to another.")
         market.insert(1, "Strategy cash (% of hindsight)", [
             money(row.strategy_eur) + (f" ({row.capture_pct:.1f}%)" if pd.notna(row.capture_pct) else "")
             for row in market.itertuples()
@@ -207,37 +239,28 @@ def result_report(folder):
         columns = ["market", "Strategy cash (% of hindsight)", "reference_eur", "reference_minus_strategy_eur", "traded_mwh"]
         if summary.get("afrr_eligible_days") is not None:
             columns.append("reserved_mw_hours")
-        st.dataframe(market[columns],
-                     hide_index=True, column_config={
-                         "market": "Market or cost", "reference_eur": st.column_config.NumberColumn("Hindsight cash (€)", format="accounting"),
-                         "reference_minus_strategy_eur": st.column_config.NumberColumn("Hindsight minus strategy (€)", format="accounting"),
-                         "traded_mwh": st.column_config.NumberColumn("Strategy volume (MWh)", format="%.2f"),
-                         "reserved_mw_hours": st.column_config.NumberColumn("Awarded capacity (MW·h)", format="%.2f"),
-                     })
-        st.caption("Market cash uses the verified schedule at the lower end of the hindsight range. "
-                   "An individual market can exceed 100% when hindsight allocates cash across markets differently. "
-                   "Traded volume counts both purchases and sales.")
-        loss, worst, tail = st.columns(3)
-        loss.metric("Loss days", f'{summary["loss_days"]} of {summary["days"]}')
-        worst.metric("Worst day", money(summary["worst_day_eur"]))
-        tail.metric("Worst 10% of days, average", money(summary["worst_10pct_daily_mean_eur"]))
-        daily = pd.read_csv(folder / "daily.csv", parse_dates=["date"]).set_index("date")
-        cash = daily[["strategy_eur", "reference_eur"]].rename(
-            columns={"strategy_eur": "Strategy", "reference_eur": "Hindsight schedule"})
-        st.line_chart(cash.cumsum(), y_label="Cumulative net profit (€)", x_label="Delivery date")
-        st.write("Monthly net profit and downside")
-        st.dataframe(pd.read_csv(folder / "monthly.csv"), hide_index=True, column_config={
-            "month": "Month", "days": "Delivery days", "strategy_eur": st.column_config.NumberColumn("Strategy (€)", format="accounting"),
-            "reference_eur": st.column_config.NumberColumn("Hindsight schedule (€)", format="accounting"),
-            "reference_upper_eur": st.column_config.NumberColumn("Hindsight bound (€)", format="accounting"),
-            "capture_pct": st.column_config.NumberColumn("Capture low (%)", format="%.1f"),
-            "capture_upper_pct": st.column_config.NumberColumn("Capture high (%)", format="%.1f"),
-            "gap_eur": st.column_config.NumberColumn("Gap to hindsight schedule (€)", format="accounting"),
-            "gap_upper_eur": st.column_config.NumberColumn("Gap to hindsight bound (€)", format="accounting"),
-            "worst_day_eur": st.column_config.NumberColumn("Worst day (€)", format="accounting"),
-            "worst_10pct_daily_mean_eur": st.column_config.NumberColumn("Worst 10% average (€)", format="accounting"),
-            "loss_days": "Loss days",
-        })
+        market["market"] = market.market.replace(MARKET_NAMES)
+        with st.expander("Market cash, capture percentages and traded volumes"):
+            st.dataframe(market[columns], hide_index=True, column_config={
+                "market": "Market or cost", "reference_eur": st.column_config.NumberColumn("Hindsight cash (€)", format="accounting"),
+                "reference_minus_strategy_eur": st.column_config.NumberColumn("Hindsight minus strategy (€)", format="accounting"),
+                "traded_mwh": st.column_config.NumberColumn("Strategy volume (MWh)", format="%.2f"),
+                "reserved_mw_hours": st.column_config.NumberColumn("Awarded capacity (MW·h)", format="%.2f"),
+            })
+            st.caption("Market percentages use the verified hindsight schedule. Traded volume counts purchases and sales.")
+        with st.expander("Monthly net profit and downside table"):
+            st.dataframe(monthly, hide_index=True, column_config={
+                "month": "Month", "days": "Delivery days", "strategy_eur": st.column_config.NumberColumn("Strategy (€)", format="accounting"),
+                "reference_eur": st.column_config.NumberColumn("Hindsight schedule (€)", format="accounting"),
+                "reference_upper_eur": st.column_config.NumberColumn("Hindsight bound (€)", format="accounting"),
+                "capture_pct": st.column_config.NumberColumn("Capture low (%)", format="%.1f"),
+                "capture_upper_pct": st.column_config.NumberColumn("Capture high (%)", format="%.1f"),
+                "gap_eur": st.column_config.NumberColumn("Gap to hindsight schedule (€)", format="accounting"),
+                "gap_upper_eur": st.column_config.NumberColumn("Gap to hindsight bound (€)", format="accounting"),
+                "worst_day_eur": st.column_config.NumberColumn("Worst day (€)", format="accounting"),
+                "worst_10pct_daily_mean_eur": st.column_config.NumberColumn("Worst 10% average (€)", format="accounting"),
+                "loss_days": "Loss days",
+            })
         with st.expander("Forecast accuracy and data coverage"):
             st.caption(f'Training dates {summary["history_start"]} through {summary["train_end"]}. '
                        f'Calibration ends {summary["calibration_end"]}. Second-day planning uses data through '
@@ -262,18 +285,27 @@ def result_report(folder):
                 st.dataframe(daily[["reference_schedule"]].rename(columns={"reference_schedule": "Verified schedule"}), hide_index=False)
     with dispatch:
         schedule = pd.read_csv(folder / "schedule.csv")
-        chosen = st.selectbox("Delivery date", schedule.date.unique(), key=f"delivery_{folder.parent.name}")
-        day = schedule.loc[schedule.date.eq(chosen)].copy()
-        delivery = pd.to_datetime(day.delivery_utc, utc=True, format="mixed")
-        day["Delivery time"] = delivery.dt.tz_convert(MADRID).dt.strftime("%H:%M %z")
-        day["Import (MW)"] = day.imported_mwh * 4
-        day["Export (MW)"] = day.exported_mwh * 4
-        charts = day.set_index(delivery.rename("Delivery time (UTC)"))
-        st.line_chart(charts[["soc_mwh"]].rename(columns={"soc_mwh": "Stored energy"}), y_label="Charge (MWh)")
-        st.line_chart(charts[["Import (MW)", "Export (MW)"]], y_label="Power (MW)")
-        st.dataframe(day[["Delivery time", "Import (MW)", "Export (MW)", "soc_mwh", "scheduled_mwh", "net_eur"]],
-                     hide_index=True, column_config={"soc_mwh": "Charge (MWh)", "scheduled_mwh": "Scheduled energy (MWh)",
-                                                     "net_eur": st.column_config.NumberColumn("Net cash (€)", format="accounting")})
+        chosen = st.selectbox("Delivery date", schedule.date.unique(), key=f"delivery_{key}",
+                              format_func=lambda value: delivery_dates(value, value))
+        day = schedule_intervals(schedule.loc[schedule.date.eq(chosen)])
+        request = folder / "request.json"
+        battery = json.loads(request.read_bytes()).get("battery", {}) if request.is_file() else {}
+        opening = daily.at[pd.Timestamp(chosen), "opening_soc_mwh"]
+        st.markdown("#### Stored energy and dispatch")
+        show_figure(battery_schedule(day, opening=opening, battery=battery), f"battery-schedule-{chosen}", f"{key}_schedule")
+        limits = "Dotted lines show the configured limits. " if battery else ""
+        st.caption("Discharging to the grid is above zero. Charging from the grid is below zero. "
+                   + limits + "If reserve was awarded, the bottom panel shows "
+                   "the power held for upward and downward balancing.")
+        st.write(f'Imported **{day.imported_mwh.sum():,.2f} MWh** · Exported **{day.exported_mwh.sum():,.2f} MWh** '
+                 f'· Stored energy **{opening:,.2f} → {day.soc_mwh.iat[-1]:,.2f} MWh**')
+        day["Delivery time"] = day.Start.dt.strftime("%H:%M %Z")
+        with st.expander("Quarter-hour schedule table"):
+            st.dataframe(day[["Delivery time", "Import (MW)", "Export (MW)", "soc_mwh", "scheduled_mwh", "net_eur"]],
+                         hide_index=True, column_config={
+                             "soc_mwh": "End-of-interval stored energy (MWh)", "scheduled_mwh": "Scheduled energy (MWh)",
+                             "net_eur": st.column_config.NumberColumn("Net cash (€)", format="accounting"),
+                         })
     st.write("Download run files")
     for label, file in (("Battery schedule", "schedule.csv"), ("Market cash", "market.csv"), ("Daily cash", "daily.csv"),
                         ("Monthly cash", "monthly.csv"), ("Run summary", "report.json"), ("Run configuration", "request.json"),
