@@ -1,0 +1,13 @@
+{
+  "status": "registered before replay",
+  "registered_on": "2026-12-04",
+  "variant": "da_recent_fixed_overnight",
+  "control": "current",
+  "annual_dates": ["2025-11-01", "2026-10-31"],
+  "joint_validation_dates": ["2026-07-01", "2026-08-31"],
+  "hypothesis": "Use recent DA calibration to reshape the current delivery day while preserving the charge commitments from the original two-day forecast. This isolates valuation within the day from movement of stored energy across days and protects the control's inventory position at later market gates.",
+  "causal_constraint": "For each gate, use the fixed-policy target obtained from the two-day point forecast available before that gate. The candidate reaches the same closing target each day, so the subsequent opening charge also agrees with the control. Use the recent median available at that gate to allocate the current day. Realized prices enter settlement only.",
+  "fixed_settings": ["current IDA1-3 forecast stages", "continuous price and volume model", "reserve prices and activation policy", "2 MWh recovery allowance", "battery limits", "wear and fees", "risk weight", "liquidity assumptions"],
+  "reference": "The rebuilt calibration hindsight union covers these actions. The candidate uses the original quotes and execution model, its opening and closing charge match the window, and the oracle may already choose its own intermediate inventory.",
+  "review": "Compare identical annual auction and combined market dates with both activation orders. Require site protection, higher net profit in both scopes and check downside, months and credit by market before a development recommendation. The March-May 2027 evaluation stays sealed. Default promotion requires validation and owner approval."
+}
