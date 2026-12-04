@@ -6,6 +6,7 @@ import pandas as pd
 from bess_optimizer.dispatch import Dispatch, TradingCosts
 from bess_optimizer.market import Market
 from experiments.forward_cash_screen_prepare import screen
+from experiments.forward_cash_screen_replay import matching_donor
 from experiments.forward_horizon_prepare import decision_shifts
 from experiments.forward_horizon_selection import choose
 
@@ -56,6 +57,14 @@ class ForwardHorizonTest(unittest.TestCase):
         self.assertFalse(stopped)
         self.assertEqual(tail, -500.)
         np.testing.assert_array_equal(chosen.exported_mwh, [1.])
+
+    def test_only_exact_delivery_schedules_can_reuse_market_cash(self):
+        day = pd.Timestamp("2026-07-01")
+        schedule = pd.DataFrame({"imported_mwh": [0., 4.], "exported_mwh": [3., 0.],
+                                 "opening_soc_mwh": [5., 5.], "target_soc_mwh": [6., 6.]})
+        donors = {"forward_aligned": {day: schedule}}
+        self.assertEqual(matching_donor(schedule.copy(), day, donors), "forward_aligned")
+        self.assertIsNone(matching_donor(schedule.assign(opening_soc_mwh=5.00000001), day, donors))
 
 
 if __name__ == "__main__":

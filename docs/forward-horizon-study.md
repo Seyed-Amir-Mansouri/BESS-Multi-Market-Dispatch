@@ -25,12 +25,35 @@ foreach ($block in $blocks) {
 
 Use the same disjoint blocks to resume. Each atomic checkpoint stores a complete delivery day's cases. The chart and [performance comparison](pilot-performance.md) use the original quote set within the rebuilt hindsight reference. The horizon variants change forecast inputs while sharing the same window opening and closing charge, asset limits, reserve policy and market execution.
 
+## First-day cash screen
+
+The [cash-screen plan](forward-cash-screen-plan.json) compares the aligned and original forward-price schedules with the same opening charge and the existing forecast cash budget. The replay reuses already verified market settlements only for an identical input schedule. Other schedules pass through the original auction and reserve checks.
+
+```powershell
+.\.venv\Scripts\python.exe -m experiments.forward_cash_screen_prepare
+$blocks = @(
+    @('auctions', '2025-11-01', '2026-02-28'),
+    @('auctions', '2026-03-01', '2026-06-30'),
+    @('auctions', '2026-07-01', '2026-10-31'),
+    @('all_markets', '2026-07-01', '2026-07-20'),
+    @('all_markets', '2026-07-21', '2026-08-10'),
+    @('all_markets', '2026-08-11', '2026-08-31')
+)
+foreach ($block in $blocks) {
+    $scope, $first, $last = $block
+    .\.venv\Scripts\python.exe -m experiments.forward_cash_screen_replay --mode $scope --start $first --end $last
+    if ($LASTEXITCODE) { throw "Cash-screen replay failed for $scope $first to $last" }
+}
+.\.venv\Scripts\python.exe -m experiments.forward_cash_screen_report
+.\.venv\Scripts\python.exe -m experiments.forecast_calibration_comparison --include-coordination --include-forward --include-cash-screen
+```
+
 ## Prospective lock
 
 After the historical report has passed its coverage, profit and downside checks, freeze the selected policy before the first gate of the [reserved delivery window](pilot-validation-plan.md).
 
 ```powershell
-.\.venv\Scripts\python.exe -m experiments.forward_horizon_selection
+.\.venv\Scripts\python.exe -m experiments.forward_horizon_selection --include-cash-screen
 .\.venv\Scripts\python.exe -m experiments.forward_horizon_selection --verify-only
 ```
 

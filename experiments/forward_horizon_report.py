@@ -35,7 +35,11 @@ def collect_forward(mode, baseline):
         frames.append(block)
     if not frames:
         raise ValueError(f"The forward {mode} replay has no checkpoints")
-    data = pd.concat(frames, ignore_index=True)
+    return validate_candidates(pd.concat(frames, ignore_index=True), baseline, mode, variants)
+
+
+def validate_candidates(data, baseline, mode, variants):
+    joint = mode == "all_markets"
     if (data.duplicated(["date", "variant", "export_first"]).any() or set(data.variant) != set(variants)
             or not data.verified.eq(True).all() or not data["mode"].eq(mode).all()):
         raise ValueError("The replay must contain unique verified cases for the registered variants")

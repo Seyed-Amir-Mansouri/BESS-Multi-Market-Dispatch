@@ -119,6 +119,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--include-coordination", action="store_true", help="Include the verified charge-matched calibration")
     parser.add_argument("--include-forward", action="store_true", help="Include the verified second-day forecast candidates")
+    parser.add_argument("--include-cash-screen", action="store_true", help="Include the verified cash-screen candidate")
     args = parser.parse_args()
     plan = json.loads(PLAN.read_text(encoding="utf-8"))
     annual_dates, summer_dates = plan["annual_dates"], plan["joint_validation_dates"]
@@ -139,12 +140,19 @@ def main():
         forward = collect_forward("auctions", auctions)
         annual = pd.concat([annual, forward], ignore_index=True)
         joint = pd.concat([joint, collect_forward("all_markets", combined)], ignore_index=True)
+    screened = None
+    if args.include_cash_screen:
+        from experiments.forward_cash_screen_report import collect_screen
+
+        screened = collect_screen("auctions", auctions)
+        annual = pd.concat([annual, screened], ignore_index=True)
+        joint = pd.concat([joint, collect_screen("all_markets", combined)], ignore_index=True)
     da = [saved_da.groupby("date", as_index=False).net_eur.sum().assign(variant="one_day", export_first=False)]
     for name in ("current", "recent"):
         ledger = pd.read_csv(ROOT / "prepared" / f"da_{name}_annual.csv")
         da.append(ledger.groupby("date", as_index=False).net_eur.sum().assign(
             variant="da_recent" if name == "recent" else name, export_first=False))
-    for candidate in (coordinated, forward):
+    for candidate in (coordinated, forward, screened):
         if candidate is not None:
             da.append(candidate[["date", "variant", "export_first", "day_ahead_only_eur"]].rename(columns={"day_ahead_only_eur": "net_eur"}))
     result = pd.DataFrame([*comparison_rows("day_ahead", annual_dates, pd.concat(da, ignore_index=True)),
@@ -156,6 +164,12 @@ def main():
         scores = pd.read_csv(FORWARD_ROOT / "prepared/forecast_scores.csv").query("period == 'annual'").set_index("variant")
         mask = result.scope.eq("day_ahead") & result.variant.isin(scores.index)
         result.loc[mask, "replay_seconds"] = result.loc[mask, "variant"].map(scores.seconds)
+    if screened is not None:
+        from experiments.forward_cash_screen_prepare import ROOT as SCREEN_ROOT
+
+        scores = pd.read_csv(SCREEN_ROOT / "prepared/day_ahead.csv").set_index("period")
+        mask = result.scope.eq("day_ahead") & result.variant.eq(screened.variant.iat[0])
+        result.loc[mask, "replay_seconds"] = scores.at["annual", "seconds"]
     portfolio = pd.concat([annual, joint], ignore_index=True)
     _, markets = monthly_and_market_cash(portfolio)
     output = Path("docs/pilot-performance.csv")
@@ -193,6 +207,10 @@ def main():
                   "market execution fixed. The rebuilt linked reference already contains the original market actions and "
                   "lets its own schedule select intermediate charge. The realized-forward diagnostic is shown only in "
                   "the second-day study.", ""]
+    if screened is not None:
+        lines += ["The [cash-screen follow-up](forward-cash-screen-results.md) chooses between the two forecast-based "
+                  "schedules at the day-ahead gate. It keeps market permissions, physical limits and execution fixed, "
+                  "so it shares the same linked opportunity reference.", ""]
     atomic_write(output.with_suffix(".md"), "\n".join(lines).encode("utf-8"))
     print(result[["scope", "variant", "export_first", "net_eur", "capture_min_percent", "capture_max_percent"]].to_string(index=False))
 
