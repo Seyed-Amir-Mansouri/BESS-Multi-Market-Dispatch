@@ -197,42 +197,51 @@ def verify_capture(path, day, market, now):
     return rows, summary
 
 
-def export_vintages(directory, first, last, markets, output, now):
+def observed_vintages(directory, first, last, markets, now, *, before=None):
+    """Rebuild complete report vintages from verified raw receipts."""
     if first > last:
         raise ValueError("Choose an ordered OMIE delivery-date range")
-    if output.resolve().is_relative_to(directory.resolve()):
-        raise ValueError("Write derived OMIE vintages outside the raw receipt archive")
-    if output.exists():
-        raise ValueError("Choose a fresh output directory for each verified OMIE export")
     hashes, snapshots, uncovered, timing_warnings = {}, {}, [], []
     for timestamp in pd.date_range(first, last):
         day = timestamp.date()
         for market in markets:
             folder = directory / day.isoformat() / market.value
-            paths = sorted(folder.glob("*.zip"))
-            if not paths:
-                uncovered.append({"date": day.isoformat(), "market": market.value})
-            for path in paths:
+            observed = False
+            for path in sorted(folder.glob("*.zip")):
                 rows, summary = verify_capture(path, day, market, now)
+                if before is not None and utc_timestamp(summary["available_utc"]) >= before:
+                    continue
+                observed = True
                 hashes[path.relative_to(directory).as_posix()] = path.stem
                 if summary["source_issue_before_gate"]:
                     timing_warnings.append({"date": day.isoformat(), "market": market.value, "archive_sha256": path.stem,
                                             "sources": summary["source_issue_before_gate"]})
                 identity = fingerprint(json_bytes([{key: str(value) for key, value in row.items()
                                                     if key != "received_utc"} for row in rows]))
-                if identity not in snapshots or rows[0]["received_utc"] < snapshots[identity][0]["received_utc"]:
+                if identity not in snapshots or utc_timestamp(rows[0]["received_utc"]) < utc_timestamp(snapshots[identity][0]["received_utc"]):
                     snapshots[identity] = [{**row, "report_vintage": identity} for row in rows]
-    if not snapshots:
+            if not observed:
+                uncovered.append({"date": day.isoformat(), "market": market.value})
+    vintages = sorted(snapshots.values(), key=lambda rows: (rows[0]["delivery_date"], rows[0]["market"],
+                                                           utc_timestamp(rows[0]["received_utc"]), rows[0]["report_vintage"]))
+    return vintages, {"archive_sha256": hashes, "uncovered": uncovered, "source_timing_warnings": timing_warnings}
+
+
+def export_vintages(directory, first, last, markets, output, now):
+    if output.resolve().is_relative_to(directory.resolve()):
+        raise ValueError("Write derived OMIE vintages outside the raw receipt archive")
+    if output.exists():
+        raise ValueError("Choose a fresh output directory for each verified OMIE export")
+    vintages, evidence = observed_vintages(directory, first, last, markets, now)
+    if not vintages:
         raise ValueError("No verified auction receipts for the requested OMIE coverage")
     buffer = StringIO(newline="")
     writer = csv.DictWriter(buffer, fieldnames=EXPORT_FIELDS, lineterminator="\n")
     writer.writeheader()
-    for group in sorted(snapshots.values(), key=lambda rows: (rows[0]["delivery_date"], rows[0]["market"],
-                                                              rows[0]["received_utc"], rows[0]["report_vintage"])):
+    for group in vintages:
         writer.writerows(group)
     content = buffer.getvalue().encode()
-    result = {"output": str(output / VINTAGES), "sha256": fingerprint(content), "vintages": len(snapshots),
-              "archive_sha256": hashes, "uncovered": uncovered, "source_timing_warnings": timing_warnings}
+    result = {"output": str(output / VINTAGES), "sha256": fingerprint(content), "vintages": len(vintages), **evidence}
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent) as work:
         staged = Path(work) / "export"

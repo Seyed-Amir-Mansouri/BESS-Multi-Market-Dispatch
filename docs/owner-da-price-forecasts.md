@@ -13,8 +13,14 @@ Use the [ESIOS gate watch](fundamental-capture.md#monitor-a-live-decision-window
 to collect the first delivery day's demand, wind and solar receipts. Pass the
 archive directory containing the verified response ZIPs.
 
-Use the [OMIE receipt collector](omie-operator-receipts.md) to export recent
-DA history, or stage a verified CSV with
+Supply the original archive from the [OMIE receipt collector](omie-operator-receipts.md)
+with `--omie-archive`. The adapter verifies its ZIPs and selects complete
+earlier DA reports whose publication and receipt precede the decision
+snapshot. The forecast evidence records the observed archive hashes and
+coverage. It reads through the day before delivery.
+
+For a separate normalized data pipeline, use `--recent-auctions` with a
+verified CSV containing
 `market,delivery_utc,status,price_eur_mwh,volume_report_issued_at,received_utc`.
 Use `DA` and `cleared` for published prices, and keep the original publication
 and receipt records. Include up to 14 days of historical reports needed by
@@ -28,14 +34,15 @@ the snapshot. It builds both target delivery calendars locally.
 ```powershell
 .\.venv\Scripts\python.exe -m experiments.pilot_da_prices issue `
   --date 2027-03-01 --receipts runs/fundamental_capture/receipts `
-  --recent-auctions runs/gate_inputs/omie-da-through-2027-02-28/auction-vintages.csv `
+  --omie-archive runs/omie_receipts `
   --output runs/owner_pilot/2027-03-01-prices
 ```
 
 The command publishes `forecasts.csv` and `evidence.json` together. The
 evidence records the input snapshot, issuance timestamp, forecast hash,
-archives, model fingerprints and runtime. Incomplete fundamentals, missing
-prior-day clearing evidence, or an expired gate stop issuance. Preserve a new
+archives, model fingerprints and runtime. The adapter checks complete
+fundamental coverage before loading the frozen fit. Missing prior-day
+clearing evidence or an expired gate also stop issuance. Preserve a new
 directory for each vintage. Leave time to build and check the owner schedule
 before the auction closes.
 

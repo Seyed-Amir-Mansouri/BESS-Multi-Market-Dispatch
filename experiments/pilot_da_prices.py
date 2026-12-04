@@ -20,7 +20,8 @@ from bess_optimizer.forecast import feature_frame, fit_forecast
 from bess_optimizer.fundamental_history import ARCHIVE_FIELDS, DELIVERY_HOUR, FUNDAMENTALS, RECEIVED, as_of_fundamentals
 from bess_optimizer.market import DA_QUARTER_HOUR, MADRID, Market
 from bess_optimizer.market_inputs import parse_csv_source, read_market_inputs, read_source
-from bess_optimizer.pilot.fundamental_capture import archive_rows, cutoff, now_utc
+from bess_optimizer.pilot.fundamental_capture import archive_rows, coverage_at_gate, cutoff, now_utc
+from bess_optimizer.pilot.omie_capture import observed_vintages
 from experiments.forecast_calibration_prepare import ROOT as CALIBRATION, require_local_execution
 from experiments.forward_prospective import PROTOCOL, SELECTION
 from experiments.two_day_results import INPUTS
@@ -76,6 +77,7 @@ def visible_updates(source, first, earliest, snapshot):
             raise ValueError(f"The recent DA archive requires offset-aware {field} timestamps")
     data["date"] = delivery_dates(data["delivery_utc"])
     visible = data.loc[data["date"].between(earliest, first, inclusive="left") & data[RECEIVED].lt(snapshot)].copy()
+    visible["price_eur_mwh"] = pd.to_numeric(visible["price_eur_mwh"], errors="raise")
     published = visible["volume_report_issued_at"] = report_times(visible["volume_report_issued_at"])
     gates = gate_times(visible["date"], DA)
     if (published.isna() | published.lt(gates) | visible[RECEIVED].lt(published)).any():
@@ -189,6 +191,30 @@ def verify_rehearsal(first, quantiles, inputs, settings, audit, prices):
             "second_day_reference_intervals": len(reference), "synthetic_fundamental_receipt_times": True}
 
 
+def live_price_inputs(args, snapshot, checked_at):
+    receipts, hashes = archive_rows(args.receipts, args.date, args.date, checked_at, before=snapshot)
+    evidence = {"fundamental_receipts_sha256": hashes}
+    coverage = coverage_at_gate(receipts, args.date, DA, snapshot)
+    if coverage["state"] != "ready":
+        hours = ", ".join(f"{name} {count}/{coverage['required_hours']}" for name, count in coverage["available_hours"].items())
+        raise ValueError(f"Incomplete pre-snapshot DA fundamentals for {args.date}: {hours}")
+    recent = None
+    directory = getattr(args, "omie_archive", None)
+    if directory is not None:
+        vintages, omie = observed_vintages(directory, args.date - 14 * DAY, args.date - DAY, (DA,),
+                                           checked_at, before=snapshot)
+        if not vintages:
+            raise ValueError("No verified earlier OMIE DA clearing receipts are visible at the forecast snapshot")
+        recent = pd.DataFrame([row for vintage in vintages for row in vintage])
+        evidence.update(omie_receipts_sha256=omie["archive_sha256"], omie_uncovered=omie["uncovered"],
+                        omie_source_timing_warnings=omie["source_timing_warnings"], omie_vintages=len(vintages))
+    elif args.recent_auctions is not None:
+        payload, digest = read_source(args.recent_auctions)
+        recent = parse_csv_source(payload, args.recent_auctions)
+        evidence["recent_auctions_sha256"] = digest
+    return receipts, recent, evidence
+
+
 def issue(args, *, clock=now_utc):
     tick = perf_counter()
     first = args.date
@@ -199,20 +225,19 @@ def issue(args, *, clock=now_utc):
         raise ValueError("The DA gate has closed. Price issuance requires a current pre-gate snapshot")
     if args.output.exists():
         raise ValueError("Choose a new output directory for each price vintage")
+    recent, live_evidence = None, {}
+    if not rehearsal:
+        checked_at = clock()
+        if not snapshot <= checked_at < gate:
+            raise ValueError("The DA input check missed the gate or the clock moved backwards")
+        receipts, recent, live_evidence = live_price_inputs(args, snapshot, checked_at)
     inputs, settings, audit, evidence = frozen_inputs()
-    recent = None
+    evidence.update(live_evidence)
     if rehearsal:
         label = first.isoformat()
         if not settings["test_start"] <= label <= settings["test_end"] or snapshot >= clock():
             raise ValueError("Rehearse on an already closed date in the signed historical year")
         receipts = rehearsal_receipts(first, snapshot, inputs[1])
-    else:
-        receipts, hashes = archive_rows(args.receipts, first, first, snapshot)
-        evidence["fundamental_receipts_sha256"] = hashes
-        if args.recent_auctions is not None:
-            payload, digest = read_source(args.recent_auctions)
-            recent = parse_csv_source(payload, args.recent_auctions)
-            evidence["recent_auctions_sha256"] = digest
     prices, quantiles = predict(first, snapshot, inputs, settings, audit, receipts, recent)
     if rehearsal:
         evidence["historical_verification"] = verify_rehearsal(first, quantiles, inputs, settings, audit, prices)
@@ -245,7 +270,9 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
     live = commands.add_parser("issue", help="Produce forecasts from verified receipts before the current DA gate")
     live.add_argument("--receipts", type=Path, required=True, help="Verified ESIOS archive directory")
-    live.add_argument("--recent-auctions", type=Path, help="Causal normalized DA history after the frozen archive")
+    auctions = live.add_mutually_exclusive_group()
+    auctions.add_argument("--omie-archive", type=Path, help="Verify original OMIE receipts for earlier DA clearing reports")
+    auctions.add_argument("--recent-auctions", type=Path, help="Causal normalized DA history after the frozen archive")
     rehearsal = commands.add_parser("rehearsal", help="Reproduce the forecasts of a signed historical market day")
     for command in (live, rehearsal):
         command.add_argument("--date", type=date.fromisoformat, required=True)
