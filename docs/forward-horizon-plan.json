@@ -1,0 +1,15 @@
+{
+  "status": "registered before replay",
+  "registered_on": "2026-12-04",
+  "annual_dates": ["2025-11-01", "2026-10-31"],
+  "joint_validation_dates": ["2026-07-01", "2026-08-31"],
+  "variants": {
+    "forward_aligned": "Apply the first delivery day's median difference between the frozen first-day and forward curves to the next delivery day's forward curve. Preserve its intraday shape and the forward model's relative day-to-day level change.",
+    "forward_recent": "Add 85% of the median of daily forward forecast residual medians over the preceding 21 delivery dates, using at least ten fully published out-of-sample dates. Fall back to the frozen second-day forecast before there is enough history."
+  },
+  "diagnostic": "Replace the second-day forecast with that day's realized price curve while retaining the frozen first-day forecast. Use this only to diagnose information and charge carry. This partial-hindsight policy is neither a trading candidate nor a bound on perfect foresight.",
+  "information": "Both fitted forecasts retain their original cutoffs. The recent correction uses complete outcomes for delivery dates before the first delivery day, with the last confirmed publication strictly before its day-ahead gate. The aligned correction uses only the signed first-day forecast and frozen forward model outputs.",
+  "fixed_settings": "Frozen day-one forecast, two-day lookahead, same window opening and closing charge, unchanged IDA1-3 forecast stages, continuous execution, aFRR capacity and energy policy, 2 MWh recovery allowance, liquidity, risk, battery limits, fees and wear. Reproduce the frozen day-ahead control on both windows with the original Gurobi solver.",
+  "reference": "The rebuilt calibration quote-union reference includes the frozen quote set and can already choose intermediate charge. These variants adjust forecast prices only. Verify each against the same physical endpoints and reserve scenarios before reusing that reference.",
+  "selection": "Complete full annual auction and combined summer results for both deployable candidates. Review net gains, worst-decile daily cash, monthly concentration, charge and market contributions. Reserve March-May 2027 for independent validation and approval before any default change."
+}
