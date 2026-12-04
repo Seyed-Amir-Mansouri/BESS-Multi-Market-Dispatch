@@ -3,7 +3,7 @@
 Status: complete. The two-day default remains the control.
 
 The annual control was reproduced at EUR 1,517,936.57. With DA fixed, auction
-hindsight earned EUR 1,890,125.88–1,930,212.96. Retaining necessary independent-fill
+hindsight earned EUR 1,890,125.88Ã¢â‚¬â€œ1,930,212.96. Retaining necessary independent-fill
 limits reduced the generous ceiling to EUR 1,549,645.14, at most EUR 31,708.57
 above the control. These are diagnostic results, not an improved trading policy.
 See [the full report](auction-gap-diagnostic.md) and its accompanying CSV tables.
@@ -14,9 +14,9 @@ them. No strategy change or publication follows automatically from this study.
 
 ## Scope
 
-Use the existing 1 November 2025–31 October 2026 two-day replay, with its original
+Use the existing 1 November 2025Ã¢â‚¬â€œ31 October 2026 two-day replay, with its original
 day-ahead commitments, daily opening and closing charge, fees, liquidity caps,
-quote choices and recovery window. Start with DA and IDA1–3 because this is the
+quote choices and recovery window. Start with DA and IDA1Ã¢â‚¬â€œ3 because this is the
 longest consistently observed market combination. Retain the shorter recovery
 window used in the annual control on eligible aFRR dates.
 
@@ -29,7 +29,7 @@ Run the following nested diagnostics on every delivery day:
 5. Repeat case 4 with necessary inventory limits for independent partial fills.
 6. Compare case 4 with the saved daily hindsight benchmark that can change DA.
 
-Cases 1–4 form an ordered decomposition of total net profit, not independent
+Cases 1Ã¢â‚¬â€œ4 form an ordered decomposition of total net profit, not independent
 market profit maxima. Case 5 is a generous ceiling subject to necessary partial
 fill constraints; its incumbent is not an executable robust policy. Case 6 keeps
 the strategy's overnight targets, so it does not measure the additional value of
@@ -71,7 +71,7 @@ IDA1 and awarded reserve retained their original 2 MWh protection.
 Keep the DA schedule, overnight charge commitments, fees, quote choices and
 liquidity assumptions fixed. Preserve worst-case physical feasibility for
 independent fills and reachability of the closing target; include the actual
-corrective energy and its charges in profit. First compare DA + IDA1–3 on the
+corrective energy and its charges in profit. First compare DA + IDA1Ã¢â‚¬â€œ3 on the
 same year, then validate any candidate with continuous and aFRR enabled on
 matching verified dates. Report total net profit, corrective MWh, daily and
 worst-decile losses, turnover, monthly consistency and solve time. These dates
@@ -84,16 +84,16 @@ evaluate gains after recovery costs. A new perfect-foresight capture claim for
 the broader budget needs a matched reference; the former 2 MWh oracle is not
 automatically an upper bound on the new policy.
 
-## Milestone 3: forecast calibration (execution blocked)
+## Milestone 3: forecast calibration (preparation complete)
 
-The [registered plan](forecast-calibration-plan.json), preparation, replay and
-reporting code are ready for review. Seventeen focused tests passed. Automatic
-approval review identified PowerShell startup usage telemetry, which runs before
-the project script can disable it. The user opt-out must be present before the
-shell starts; this session is not permitted to save user environment variables.
-The original solver has been restored. No new forecast accuracy or profit result
-is claimed. See the
-[current execution status](forecast-calibration-status.md).
+The earlier shell-startup blocker is resolved. The original Gurobi DA control
+reproduced; recent calibration added EUR 15,714.47 (1.0373%) to annual DA-only
+net profit and EUR 1,690.77 (0.4721%) in the matched summer DA-only window.
+These are development results, not combined-market gains. All frozen intraday controls matched and candidate preparation completed. The
+five-variant annual auction and combined-market replays remain pending. Seventeen focused tests passed. No default setting changed.
+See the [current status](forecast-calibration-status.md),
+[registered plan](forecast-calibration-plan.json) and
+[continuation goal](continuation-handoff.md).
 
 Rebuild the report from the saved verified blocks:
 

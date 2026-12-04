@@ -1,35 +1,35 @@
 # Forecast calibration milestone
 
-Status: prepared; full execution blocked. No new forecast or profit result is claimed.
+Status: preparation complete and verified; auction and combined-market replays pending.
 
-The registered study compares the current fixed forecasts with recent-data
-calibration at DA, IDA2 and IDA3, separately and together. It retains two-day
-planning, the original second-day point forecast and the 2 MWh recovery setting.
-The combined-market window uses matched opening and closing charge.
+A fresh shell confirmed `POWERSHELL_TELEMETRY_OPTOUT=1` and disabled startup
+telemetry. The experiment uses the original Gurobi solver and rejects Python
+network events. Security checks remain enabled.
 
-The preparation, replay and reporting entry points are:
+The full-year fixed-forecast DA control reproduced. Recent DA calibration
+increased DA-only net profit from EUR 1,514,951.67 to EUR 1,530,666.14:
+EUR 15,714.47 (1.0373%). Matched July-August DA-only profit increased from
+EUR 358,112.47 to EUR 359,803.24: EUR 1,690.77 (0.4721%). These are
+historical development results; the five-variant auction and combined-market
+replays have not run yet. Six annual months improved and six worsened;
+October contributed EUR 12,542.86 of the annual gain.
 
-- `experiments/forecast_calibration_prepare.py`
-- `experiments/forecast_calibration_study.py`
-- `experiments/forecast_calibration_report.py`
+DA, IDA2 and IDA3 preparation completed successfully. The original DA dispatch
+reproduced exactly, including its annual cash; both intraday frozen forecast
+sets matched. Prepared input and source hashes, artifact hashes and calibration
+audits are saved in `runs/forecast_calibration_study/prepared/`.
 
-Automatic approval review identified PowerShell startup usage telemetry to
-`dc.services.visualstudio.com`. The shell's telemetry client was confirmed enabled
-and pointed to that destination. A process-level telemetry switch is too late to
-prevent the startup request. Python network guards also cannot stop a request
-made by the parent shell. Security checks remain enabled.
+| Market | Fixed median MAE EUR/MWh | Recent median MAE EUR/MWh | Fixed Q10-Q90 coverage | Recent Q10-Q90 coverage |
+|---|---:|---:|---:|---:|
+| DA | 20.9208 | 16.6233 | 54.53% | 70.80% |
+| IDA2 | 8.5982 | 8.4610 | 78.61% | 78.84% |
+| IDA3 | 9.0810 | 9.0876 | 79.36% | 79.44% |
 
-The documented fix is to set the user environment variable
-`POWERSHELL_TELEMETRY_OPTOUT=1` before the shell starts. This session cannot save
-user environment variables because registry access is denied. On the PC, run
-`setx POWERSHELL_TELEMETRY_OPTOUT 1` in Command Prompt, then fully close and reopen
-the execution app. Verify that a fresh process sees the opt-out before retrying.
+Forecast error and coverage are statistical metrics; they do not establish
+combined-market profit. IDA3 median error was slightly worse. Evaluate every
+registered variant before drawing a trading conclusion.
 
-The original Gurobi solver was restored after the blocker was identified as shell
-telemetry. The original control must reproduce before a calibration comparison
-is accepted. No solver-related difference is attributed to calibration.
-
-Seventeen focused tests passed. They cover publication-time filtering, exclusion of
-the decision day's outcome, isolated market changes, matched charge boundaries,
-numeric settlement charges, paired solver controls and rejection of Python network events. The default
-model, README and settlement reconciliation edits remain unchanged.
+Seventeen focused tests passed. The two-day default, 2 MWh recovery allowance,
+IDA1 participation, README and settlement reconciliation edits remain unchanged.
+The continuation goal and exact next commands are in
+[the handoff](continuation-handoff.md).
