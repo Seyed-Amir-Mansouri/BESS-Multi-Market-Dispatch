@@ -30,6 +30,9 @@ responses and checks which forecast hours are available for each gate.
 The [gate watch](fundamental-capture.md#monitor-a-live-decision-window)
 records retries and measures how much time remains when a complete forecast
 first becomes available to the operator.
+The [day-ahead forecast adapter](owner-da-price-forecasts.md) uses archived
+fundamentals and available clearing reports to produce the two-day forecast
+CSV for the owner shadow plan.
 The [replay input package](pilot-replay-inputs.md) derives market eligibility,
 verifies auction and fundamental coverage, and snapshots the replay evidence
 after the reserved window closes.
