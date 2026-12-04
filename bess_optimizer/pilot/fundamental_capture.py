@@ -68,11 +68,15 @@ def delivery_hours(day):
 
 
 def fetch_indicator(indicator, day, token):
+    return fetch_indicator_id(INDICATORS[indicator], day, token)
+
+
+def fetch_indicator_id(indicator_id, day, token):
     timeline = pd.DatetimeIndex(Market.DAY_AHEAD.periods(day))
     query = urlencode({"start_date": timeline[0].isoformat(),
                        "end_date": (timeline[-1] + pd.Timedelta(Market.DAY_AHEAD.duration(day)) - pd.Timedelta(seconds=1)).isoformat(),
                        "geo_ids[]": GEOGRAPHY})
-    request = Request(f"{ESIOS_BASE}{INDICATORS[indicator]}?{query}", headers={
+    request = Request(f"{ESIOS_BASE}{indicator_id}?{query}", headers={
         "Accept": "application/json; application/vnd.esios-api-v1+json",
         "Cache-Control": "no-cache",
     })
@@ -89,9 +93,9 @@ def fetch_indicator(indicator, day, token):
     return data
 
 
-def series_rows(payload, indicator, expected, received, *, timestamp_error, value_error):
+def series_rows(payload, indicator, expected, received, *, timestamp_error, value_error, indicator_id=None):
     source = json.loads(payload)["indicator"]
-    if source["id"] != INDICATORS[indicator]:
+    if source["id"] != (INDICATORS[indicator] if indicator_id is None else indicator_id):
         raise ValueError("Unexpected ESIOS indicator ID")
     seen, rows = set(), []
     for row in source["values"]:

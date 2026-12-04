@@ -21,6 +21,8 @@ Run after the relevant auction reports are received and before the capacity cuto
 - **Reserve price history** uses `delivery_utc,received_utc,afrr_reserve_up_price,afrr_reserve_down_price`. Include original receipt times for the previously published prices. The capture selects the last eligible revision for the registered 3- and 7-day lags. Missing lag or IDA1 features appear in the coverage counts. The model accepts those missing features, and reserve participation remains subject to position confirmation and replay checks.
 
 The [ESIOS receipt collector](fundamental-capture.md) builds the fundamentals file from fresh, timestamped responses.
+The [public aFRR collector](afrr-market-receipts.md) supplies the reserve
+price history with observed receipts.
 
 ```powershell
 .\.venv\Scripts\python.exe -m experiments.capacity_gate_evidence capture `

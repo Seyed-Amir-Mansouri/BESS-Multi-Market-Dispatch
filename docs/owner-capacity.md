@@ -10,6 +10,8 @@ The owner pilot sizes whole-MW upward and downward capacity offers from a captur
 - **Qualification** provides the approved upward and downward limits, full-call duration and recovery settings. Use a JSON object with `asset_sha256,valid_from,valid_through,received_utc,max_up_mw,max_down_mw,full_call_quarters,recovery_quarters,terminal_margin_mwh`. The SHA-256 is that of the original asset JSON. The owner supplies the qualification dates, configured call window and closing margin from site evidence.
 - **Activation history** uses `delivery_utc,received_utc,afrr_activation_up_mwh,afrr_activation_down_mwh,afrr_reserve_up_mw,afrr_reserve_down_mw`. Each receipt follows delivery. The planner uses the latest eligible revision per quarter, the registered three-day publication gap, and the 28-day lookback. The repeated-call guard needs at least seven historical observations per wall-clock quarter.
 
+The [public aFRR collector](afrr-market-receipts.md) exports this activation history from verified ESIOS receipts.
+
 ```powershell
 .\.venv\Scripts\python.exe -m bess_optimizer.pilot plan-capacity `
   --plan runs/owner_pilot/2027-03-01.json --asset-config data/asset.json `

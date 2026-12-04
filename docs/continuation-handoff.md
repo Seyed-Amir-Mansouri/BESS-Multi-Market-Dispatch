@@ -39,6 +39,8 @@ The [IDA forecast adapter](owner-ida-price-forecasts.md) issues the signed
 control's price and risk inputs for the three owner auction previews.
 The [imbalance price archive](imbalance-recovery-receipts.md) provides
 observed ESIOS receipt times for IDA recovery estimates.
+The [public aFRR archive](afrr-market-receipts.md) provides observed capacity
+price, assigned reserve and activation inputs for the owner and replay.
 The [replay input package](pilot-replay-inputs.md) derives market eligibility,
 verifies auction and fundamental coverage, and snapshots the replay evidence
 after the reserved window closes.
