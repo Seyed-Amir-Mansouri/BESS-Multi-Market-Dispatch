@@ -27,6 +27,8 @@ Save an asset configuration using the same `battery`, `costs` and optional `auct
 Supply a forecast CSV with `delivery_utc,received_utc,price_eur_mwh`. Archive each revision with its original receipt timestamp. Both timestamps require explicit UTC offsets. Include both consecutive Spanish delivery days and a finite forecast for every quarter-hour. The snapshot selects the newest eligible receipt per interval. When the clock changes, use the actual delivery calendar with 92 or 100 intervals on the affected day. The later planning day influences closing charge and stays out of the first-day export.
 
 The [day-ahead forecast adapter](owner-da-price-forecasts.md) turns verified ESIOS receipts and recent DA auction history into this CSV using the registered two-day control fit.
+Use the [frozen challenger review](owner-da-price-forecasts.md#review-the-frozen-challenger)
+to compare the two day-ahead schedules at the same owner decision snapshot.
 
 The command defaults to the current time. Use `--as-of` with a recorded timestamp to reproduce a historical decision. The default maximum forecast age is 24 hours. An operator can supply the applicable service threshold with `--max-forecast-age-hours`.
 

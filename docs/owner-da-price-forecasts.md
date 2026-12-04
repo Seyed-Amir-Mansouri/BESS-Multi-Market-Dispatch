@@ -52,6 +52,36 @@ site's asset configuration and opening charge estimate. Use the
 first-day plan. The two-day forecasts use calendar and lag features for the
 second day and verified fundamental receipts for the first.
 
+## Review the frozen challenger
+
+Add `--cash-screen-inputs` when issuing the forecast package. The adapter
+saves its 32 frozen first-day price scenarios and reconstructs the forward
+forecast for that first delivery day. Run the separate shadow review from
+the scientific checkout with the same battery configuration and opening
+charge you would use for the control.
+
+```powershell
+.\.venv\Scripts\python.exe -m experiments.pilot_da_challenger `
+  --forecast-package runs/owner_pilot/2027-03-01-prices `
+  --asset-config data/asset.json --opening-soc-mwh 20 `
+  --output runs/owner_pilot/2027-03-01-challenger-review
+```
+
+The review uses the signed cash-screen rule. It compares the original
+forward prices with the aligned forward prices using the same physical
+limits, costs, opening charge and second-day terminal charge. The lower
+decile of first-day forecast cash differences selects the aligned plan
+unless it falls below the registered budget of EUR 12.50 per usable MWh.
+First-day closing charge can differ because each schedule values overnight
+inventory over the full horizon.
+
+`comparison.json` records the selected challenger plan, relative cash tail,
+asset and forecast evidence hashes, and each first-day closing charge.
+Use either plan file with the existing `status`, `dashboard` and `settle`
+commands. The cash tail is a forecast measure for one site and decision
+snapshot. The [prospective evaluation](pilot-validation-plan.md) governs
+promotion.
+
 ## Reproduce a historical decision
 
 ```powershell
@@ -65,3 +95,5 @@ from the original archives. Rehearsal timestamps are simulated from the
 historical files and labeled in `evidence.json`. On 25 October the output
 covers 100 decision-day and 96 second-day quarters. For a historical owner
 plan, set `--as-of` to the issuance timestamp in the rehearsal evidence.
+Use the same timestamp for the challenger review when the rehearsal package
+was created with `--cash-screen-inputs`.

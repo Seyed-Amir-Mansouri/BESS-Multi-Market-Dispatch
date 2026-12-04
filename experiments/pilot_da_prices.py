@@ -31,6 +31,7 @@ DAY = timedelta(days=1)
 DA = Market.DAY_AHEAD
 AUCTION_FIELDS = ["market", "delivery_utc", "status", "price_eur_mwh", "volume_report_issued_at"]
 PRICE_FILES = ("forecasts.csv", "evidence.json")
+CASH_SCREEN_INPUTS = "cash-screen-inputs.json"
 
 
 def frozen_inputs():
@@ -133,7 +134,7 @@ def planning_auctions(historical, recent, first, calibration_end, snapshot):
     return pd.concat([training[AUCTION_FIELDS], history[AUCTION_FIELDS], awaiting], ignore_index=True), today, following
 
 
-def predict(first, snapshot, inputs, settings, frozen, receipts, recent=None):
+def predict(first, snapshot, inputs, settings, frozen, receipts, recent=None, *, cash_screen=False):
     calibration_end = pd.Timestamp(settings["calibration_end"])
     if first < DA_QUARTER_HOUR or pd.Timestamp(first) <= calibration_end:
         raise ValueError("Price issuance needs quarter-hour delivery after the registered calibration window")
@@ -154,13 +155,23 @@ def predict(first, snapshot, inputs, settings, frozen, receipts, recent=None):
         raise ValueError(f"Missing a pre-snapshot forecast receipt for {selected.loc[missing, 'delivery_utc'].iloc[0].isoformat()}")
     model = fit_forecast(train, calibration, use_gas=False, rolling=False)
     lead_one = model.predict(selected, calibration, update_offsets=False)
-    lead_two, unknown, forward_audit = forward_forecast((auctions, esios, gas), settings, following)
+    forecast_days = today.append(following) if cash_screen else following
+    forward, unknown, forward_audit = forward_forecast((auctions, esios, gas), settings, forecast_days)
     if forward_audit != frozen["second_day_fit"] or not np.isnan(unknown).all():
         raise ValueError("The frozen second-day fit or unobserved planning calendar differs")
-    if not np.isfinite(lead_one).all() or not np.isfinite(lead_two).all():
+    if not np.isfinite(lead_one).all() or not np.isfinite(forward).all():
         raise ValueError("The two-day price predictions must be finite")
-    prices = pd.DataFrame({"delivery_utc": today.append(following), "price_eur_mwh": np.r_[lead_one[:, 4], lead_two]})
-    return prices, lead_one
+    prices = pd.DataFrame({"delivery_utc": today.append(following), "price_eur_mwh": np.r_[lead_one[:, 4], forward[-len(following):]]})
+    cash_inputs = None
+    if cash_screen:
+        scenarios = model.scenarios(lead_one, selected.quarter.to_numpy(), settings["scenarios"], int(first.strftime("%Y%m%d")))
+        if not np.isfinite(scenarios).all():
+            raise ValueError("The frozen cash screen requires finite first-day forecast scenarios")
+        cash_inputs = {"schema": 1, "kind": "frozen_day_ahead_cash_inputs", "delivery_date": first.isoformat(),
+                       "delivery_utc": today.map(pd.Timestamp.isoformat).tolist(),
+                       "first_day_forward_prices_eur_mwh": forward[:len(today)].tolist(),
+                       "scenario_prices_eur_mwh": scenarios.tolist()}
+    return prices, lead_one, cash_inputs
 
 
 def rehearsal_receipts(first, snapshot, historical):
@@ -238,7 +249,8 @@ def issue(args, *, clock=now_utc):
         if not settings["test_start"] <= label <= settings["test_end"] or snapshot >= clock():
             raise ValueError("Rehearse on an already closed date in the signed historical year")
         receipts = rehearsal_receipts(first, snapshot, inputs[1])
-    prices, quantiles = predict(first, snapshot, inputs, settings, audit, receipts, recent)
+    prices, quantiles, cash_inputs = predict(first, snapshot, inputs, settings, audit, receipts, recent,
+                                            cash_screen=getattr(args, "cash_screen_inputs", False))
     if rehearsal:
         evidence["historical_verification"] = verify_rehearsal(first, quantiles, inputs, settings, audit, prices)
     received = snapshot if rehearsal else clock()
@@ -258,6 +270,10 @@ def issue(args, *, clock=now_utc):
                    "forecast_intervals": len(prices), "first_day_intervals": len(quantiles),
                    "forecasts_sha256": fingerprint(path), "inputs": evidence,
                    "runtime_seconds": perf_counter() - tick}
+        if cash_inputs is not None:
+            inputs_path = staged / CASH_SCREEN_INPUTS
+            inputs_path.write_bytes((json.dumps(cash_inputs, allow_nan=False, separators=(",", ":")) + "\n").encode())
+            payload["cash_screen_inputs_sha256"] = fingerprint(inputs_path)
         (staged / PRICE_FILES[1]).write_bytes((json.dumps(payload, sort_keys=True, indent=2, allow_nan=False) + "\n").encode())
         if not rehearsal and not received <= clock() < gate:
             raise ValueError("The forecast package missed the DA gate or the clock moved backwards")
@@ -277,6 +293,7 @@ def main(argv=None):
     for command in (live, rehearsal):
         command.add_argument("--date", type=date.fromisoformat, required=True)
         command.add_argument("--output", type=Path, required=True)
+        command.add_argument("--cash-screen-inputs", action="store_true", help="Save the frozen scenarios for an optional shadow comparison")
     args = parser.parse_args(argv)
     require_local_execution()
     try:

@@ -93,7 +93,7 @@ class PilotDayAheadPricesTest(unittest.TestCase):
             clock = iter((self.snapshot, self.snapshot, self.opening))
             with patch("experiments.pilot_da_prices.frozen_inputs", return_value=(None, None, None, {})), \
                     patch("experiments.pilot_da_prices.live_price_inputs", return_value=(None, None, {})), \
-                    patch("experiments.pilot_da_prices.predict", return_value=(None, None)):
+                    patch("experiments.pilot_da_prices.predict", return_value=(None, None, None)):
                 with self.assertRaisesRegex(ValueError, "forecast finished after"):
                     issue(args, clock=lambda: next(clock))
             self.assertFalse(args.output.exists())
@@ -125,7 +125,7 @@ class PilotDayAheadPricesTest(unittest.TestCase):
             forecasts = pd.DataFrame({"delivery_utc": today + following, "price_eur_mwh": 30.})
             clock = iter((self.snapshot, checked_at, checked_at, checked_at))
             with patch("experiments.pilot_da_prices.frozen_inputs", return_value=(None, None, None, {})), \
-                    patch("experiments.pilot_da_prices.predict", return_value=(forecasts, today)) as predict:
+                    patch("experiments.pilot_da_prices.predict", return_value=(forecasts, today, None)) as predict:
                 result = issue(args, clock=lambda: next(clock))
             _, snapshot, _, _, _, receipts, raw_reports = predict.call_args.args
             selected = visible_updates(raw_reports, pd.Timestamp(self.first), self.calibration_end + DAY, snapshot)
