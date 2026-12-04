@@ -96,6 +96,27 @@ files are complete.
 .\.venv\Scripts\python.exe -m experiments.forecast_calibration_comparison
 ```
 
+Run the charge-matched follow-up over the same dates using these disjoint blocks.
+Each completed delivery date can be resumed with the identical command and inputs.
+
+```powershell
+$blocks = @(
+    @('auctions', '2025-11-01', '2026-02-28'),
+    @('auctions', '2026-03-01', '2026-06-30'),
+    @('auctions', '2026-07-01', '2026-10-31'),
+    @('all_markets', '2026-07-01', '2026-07-20'),
+    @('all_markets', '2026-07-21', '2026-08-10'),
+    @('all_markets', '2026-08-11', '2026-08-31')
+)
+foreach ($block in $blocks) {
+    $scope, $first, $last = $block
+    .\.venv\Scripts\python.exe -m experiments.forecast_coordination_study --mode $scope --start $first --end $last
+    if ($LASTEXITCODE) { throw "Charge-matched replay failed for $scope $first to $last" }
+}
+.\.venv\Scripts\python.exe -m experiments.forecast_coordination_report
+.\.venv\Scripts\python.exe -m experiments.forecast_calibration_comparison --include-coordination
+```
+
 The [owner shadow workflow](owner-pilot.md) uses the existing two-day optimizer
 for a configurable asset, checks input freshness and physical dispatch, and
 supports local schedule and modeled clearing review. The [prospective pilot

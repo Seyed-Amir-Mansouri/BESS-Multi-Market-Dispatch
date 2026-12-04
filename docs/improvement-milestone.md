@@ -98,15 +98,20 @@ See the [calibration results](forecast-calibration-results.md),
 [registered plan](forecast-calibration-plan.json) and
 [continuation goal](continuation-handoff.md).
 
-## Milestone 4: charge-matched calibration
+## Milestone 4: charge-matched calibration (complete)
 
 In the summer replay, recent DA calibration increased gross DA cash and
 reduced capacity and activation cash. DA overnight carry also moved net cash
 between adjoining delivery days. The [registered follow-up](forecast-coordination-plan.json)
 tests the recent DA median with a fixed two-day control charge commitment at
 each boundary. Intraday execution, costs and reserve protections use their
-original models. The [prospective window](pilot-validation-plan.md) stays sealed
-for policy evaluation.
+original models. The [follow-up replay](forecast-coordination-results.md) lost
+EUR 4,244.69 across the annual auctions and EUR 487.59 in the combined window
+against the two-day control. It lost EUR 4,142.14 on annual day-ahead dispatch
+alone. Preserving the daily target removed the earlier annual gain. The
+next forecast comparison should measure the value of the second-day forecast
+and carried charge, with the first-day forecast and execution model held fixed.
+The [prospective window](pilot-validation-plan.md) stays sealed for that review.
 
 Rebuild the report from the saved verified blocks:
 

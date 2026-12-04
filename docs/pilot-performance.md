@@ -1,0 +1,41 @@
+# Historical pilot performance
+
+Each row uses the stated delivery window and shares opening and closing charge, asset limits, costs, and modeled market access with its comparison. Hindsight ranges span a verified feasible value and a solver upper bound. The annual auction floor uses the stronger verified feasible schedule from the original quote set, which is included in the rebuilt reference. Activation orders are alternative replays.
+
+| Scope | Policy | Export first | Net EUR | Hindsight EUR | Gap EUR | Profit capture | Worst-decile daily EUR | Better / worse months | Replay seconds |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|
+| day_ahead | current | False | 1,514,951.67 | 1,765,364.55–1,765,364.55 | 250,412.88–250,412.88 | 85.82–85.82% | -569.69 | 0 / 0 | Unrecorded |
+| day_ahead | da_recent | False | 1,530,666.14 | 1,765,364.55–1,765,364.55 | 234,698.41–234,698.41 | 86.71–86.71% | -321.84 | 6 / 6 | Unrecorded |
+| day_ahead | da_recent_fixed_overnight | False | 1,510,809.53 | 1,765,364.55–1,765,364.55 | 254,555.02–254,555.02 | 85.58–85.58% | -579.90 | 1 / 11 | Unrecorded |
+| day_ahead | one_day | False | 1,494,658.43 | 1,765,364.55–1,765,364.55 | 270,706.12–270,706.12 | 84.67–84.67% | 602.77 | 4 / 8 | Unrecorded |
+| auctions | all_recent | False | 1,531,436.79 | 2,452,724.45–2,604,429.40 | 921,287.66–1,072,992.61 | 58.80–62.44% | -308.48 | 6 / 6 | 584.8 |
+| auctions | current | False | 1,517,936.57 | 2,452,724.45–2,604,429.40 | 934,787.88–1,086,492.84 | 58.28–61.89% | -550.47 | 0 / 0 | 588.4 |
+| auctions | da_recent | False | 1,531,424.45 | 2,452,724.45–2,604,429.40 | 921,300.00–1,073,004.95 | 58.80–62.44% | -307.30 | 6 / 6 | 584.6 |
+| auctions | da_recent_fixed_overnight | False | 1,513,691.87 | 2,452,724.45–2,604,429.40 | 939,032.58–1,090,737.53 | 58.12–61.71% | -560.68 | 1 / 11 | 632.7 |
+| auctions | ida2_recent | False | 1,517,848.91 | 2,452,724.45–2,604,429.40 | 934,875.54–1,086,580.50 | 58.28–61.88% | -551.19 | 2 / 4 | 582.2 |
+| auctions | ida3_recent | False | 1,517,767.54 | 2,452,724.45–2,604,429.40 | 934,956.91–1,086,661.86 | 58.28–61.88% | -555.28 | 2 / 4 | 576.5 |
+| auctions | one_day | False | 1,500,903.23 | 2,452,724.45–2,604,429.40 | 951,821.22–1,103,526.17 | 57.63–61.19% | 606.01 | 4 / 8 | 663.2 |
+| all_markets | all_recent | False | 361,778.25 | 503,104.29–690,491.12 | 141,326.05–328,712.87 | 52.39–71.91% | 1,383.56 | 1 / 1 | 878.4 |
+| all_markets | current | False | 361,864.76 | 503,104.29–690,491.12 | 141,239.54–328,626.36 | 52.41–71.93% | 368.68 | 0 / 0 | 891.1 |
+| all_markets | da_recent | False | 361,778.25 | 503,104.29–690,491.12 | 141,326.05–328,712.87 | 52.39–71.91% | 1,383.56 | 1 / 1 | 935.2 |
+| all_markets | da_recent_fixed_overnight | False | 361,377.17 | 503,104.29–690,491.12 | 141,727.13–329,113.95 | 52.34–71.83% | 371.49 | 0 / 2 | 955.2 |
+| all_markets | ida2_recent | False | 361,864.76 | 503,104.29–690,491.12 | 141,239.54–328,626.36 | 52.41–71.93% | 368.68 | 0 / 0 | 880.0 |
+| all_markets | ida3_recent | False | 361,864.76 | 503,104.29–690,491.12 | 141,239.54–328,626.36 | 52.41–71.93% | 368.68 | 0 / 0 | 871.9 |
+| all_markets | one_day | False | 359,365.29 | 503,104.29–690,491.12 | 143,739.01–331,125.83 | 52.04–71.43% | 2,826.40 | 1 / 1 | 662.5 |
+| all_markets | all_recent | True | 361,778.25 | 500,528.06–691,010.62 | 138,749.81–329,232.37 | 52.35–72.28% | 1,383.56 | 1 / 1 | 878.6 |
+| all_markets | current | True | 361,864.76 | 500,528.06–691,010.62 | 138,663.30–329,145.86 | 52.37–72.30% | 368.68 | 0 / 0 | 891.2 |
+| all_markets | da_recent | True | 361,778.25 | 500,528.06–691,010.62 | 138,749.81–329,232.37 | 52.35–72.28% | 1,383.56 | 1 / 1 | 935.3 |
+| all_markets | da_recent_fixed_overnight | True | 361,377.17 | 500,528.06–691,010.62 | 139,150.89–329,633.45 | 52.30–72.20% | 371.49 | 0 / 2 | 955.3 |
+| all_markets | ida2_recent | True | 361,864.76 | 500,528.06–691,010.62 | 138,663.30–329,145.86 | 52.37–72.30% | 368.68 | 0 / 0 | 880.1 |
+| all_markets | ida3_recent | True | 361,864.76 | 500,528.06–691,010.62 | 138,663.30–329,145.86 | 52.37–72.30% | 368.68 | 0 / 0 | 872.1 |
+| all_markets | one_day | True | 359,365.29 | 500,528.06–691,010.62 | 141,162.77–331,645.33 | 52.01–71.80% | 2,826.40 | 1 / 1 | 662.6 |
+
+Day-ahead and the four auctions cover 1 November 2025 through 31 October 2026. The combined comparison covers 1 July through 31 August 2026. Its one-day baseline uses the matched opening and closing charge on the boundary days and carries its usual fixed daily target on the interior days.
+
+Daily downside and monthly changes measure delivered cash. Carrying stored energy can shift cash between days and months when policies set different overnight targets.
+
+The [calibration report](forecast-calibration-results.md) lists observed market coverage and forecast scores. [Market cash](pilot-performance-markets.csv) covers the registered auction and combined variants and both matched one-day baselines.
+
+The [prospective evaluation](pilot-validation-plan.md) remains the policy review gate.
+
+The [charge-matched calibration](forecast-coordination-results.md) uses the original quote and execution choices and shares each daily endpoint with the two-day control. The same linked reference covers the full set of its feasible trades and the window charge.

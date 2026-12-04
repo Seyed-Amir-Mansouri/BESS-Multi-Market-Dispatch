@@ -6,6 +6,8 @@ Reserve **1 March through 31 May 2027**, inclusive, in the Spanish market delive
 
 Exclude the reserved outcomes from development, policy selection and interim performance reports. After policy lock, a frozen rolling policy may use earlier outcomes from the window only after their verified publication and strictly before the applicable decision gate. Keep raw records, original receipt times, dependencies and the data manifest so the sequence can be reconstructed.
 
+Both historical calibration studies finished on 4 December 2026. A candidate for the reserved period remains to be selected after a challenger improves both historical comparison scopes. The local shadow release uses the current two-day policy as the control.
+
 ## Freeze before the first gate
 
 Finish both registered historical calibration comparisons before selecting a candidate. Record the selected commit and artifact hashes, asset settings, allowed market actions, timestamps and fallback rules. Lock the end-to-end control, candidate and evaluation code. Where data permits, replay the one-day baseline as well. If the freeze misses the first gate, record a new untouched window before opening its outcomes.

@@ -2,6 +2,14 @@
 
 Updated: 4 December 2026.
 
+The [owner shadow pilot](owner-pilot.md) is available for local review. The
+[performance report](pilot-performance.md) compares the verified one-day and
+two-day policies, five registered calibration variants and the charge-matched
+follow-up against their matched hindsight references. Neither calibration
+study produced a challenger with higher net profit in both windows. The next
+forecast experiment should isolate the second-day forecast and carry decision.
+The [March–May 2027 evaluation](pilot-validation-plan.md) remains reserved.
+
 ## Goal
 
 Deliver a review-ready improvement to the current two-day battery trading policy.

@@ -61,8 +61,9 @@ def one_day_replay(matched, sources, *, mode):
 
 
 def reference(mode, order, dates, source):
+    published = pd.read_csv(HISTORICAL / "comparison.csv").set_index("markets")
     if mode == "day_ahead":
-        row = pd.read_csv(HISTORICAL / "comparison.csv").query("markets == 'Day-ahead'").iloc[0]
+        row = published.loc["Day-ahead"]
         return row.foresight_feasible_eur, row.foresight_upper_eur
     folder = ROOT / "reference" / f"{mode}_{order}"
     report = json.loads((folder / "report.json").read_text(encoding="utf-8"))
@@ -73,7 +74,15 @@ def reference(mode, order, dates, source):
             or abs(report["opening_mwh"] - source.opening_soc_mwh.iat[0]) > 1e-6
             or abs(report["closing_mwh"] - source.closing_soc_mwh.iat[-1]) > 1e-6):
         raise ValueError("The linked reference differs from the compared replay's coverage, records or charge boundary")
-    return report["hindsight_feasible_eur"], report["hindsight_upper_eur"]
+    lower = report["hindsight_feasible_eur"]
+    if mode == "auctions":
+        audited = published.loc["Day-ahead + IDA1-3"]
+        if abs(audited.two_day_eur - source.net_eur.sum()) > .02:
+            raise ValueError("The archived feasible auction schedule needs the same verified annual control")
+        # The registered union contains every original quote. The archived feasible
+        # schedule therefore remains a floor under the expanded reference.
+        lower = max(lower, audited.foresight_feasible_eur)
+    return lower, report["hindsight_upper_eur"]
 
 
 def comparison_rows(mode, dates, data):
@@ -82,6 +91,8 @@ def comparison_rows(mode, dates, data):
         current = frame.loc[frame.variant.eq("current")].set_index("date").sort_index()
         lower, upper = reference(mode, order, dates, current)
         lower = max(lower, frame.groupby("variant").net_eur.sum().max())
+        if not np.isfinite([lower, upper]).all() or lower <= 0.:
+            raise ValueError("Profit capture needs finite, positive hindsight references")
         if lower > upper + .02:
             raise ValueError("A policy exceeded the matched hindsight upper bound")
         upper = max(lower, upper)
@@ -138,7 +149,9 @@ def main():
     atomic_write(ROOT / "portfolio_daily.csv", portfolio.to_csv(index=False).encode("utf-8"))
     lines = ["# Historical pilot performance", "", "Each row uses the stated delivery window and shares opening and closing "
              "charge, asset limits, costs, and modeled market access with its comparison. Hindsight ranges span a verified "
-             "feasible value and a solver upper bound. Activation orders are alternative replays.", "",
+             "feasible value and a solver upper bound. The annual auction floor uses the stronger verified feasible "
+             "schedule from the original quote set, which is included in the rebuilt reference. Activation orders are "
+             "alternative replays.", "",
              "| Scope | Policy | Export first | Net EUR | Hindsight EUR | Gap EUR | Profit capture | Worst-decile daily EUR | Better / worse months | Replay seconds |",
              "|---|---|---|---:|---:|---:|---:|---:|---:|---:|"]
     for row in result.itertuples():
@@ -150,13 +163,16 @@ def main():
     lines += ["", "Day-ahead and the four auctions cover 1 November 2025 through 31 October 2026. The "
               "combined comparison covers 1 July through 31 August 2026. Its one-day baseline uses the matched opening "
               "and closing charge on the boundary days and carries its usual fixed daily target on the interior days.", "",
+              "Daily downside and monthly changes measure delivered cash. Carrying stored energy can shift cash between "
+              "days and months when policies set different overnight targets.", "",
               "The [calibration report](forecast-calibration-results.md) lists observed market coverage and forecast scores. "
               "[Market cash](pilot-performance-markets.csv) covers the registered auction and combined variants and both "
               "matched one-day baselines.", "",
               "The [prospective evaluation](pilot-validation-plan.md) remains the policy review gate.", ""]
     if coordinated is not None:
         lines += ["The [charge-matched calibration](forecast-coordination-results.md) uses the original quote and execution "
-                  "choices. The same linked reference covers the full set of its feasible trades and the window charge.", ""]
+                  "choices and shares each daily endpoint with the two-day control. The same linked reference covers "
+                  "the full set of its feasible trades and the window charge.", ""]
     atomic_write(output.with_suffix(".md"), "\n".join(lines).encode("utf-8"))
     print(result[["scope", "variant", "export_first", "net_eur", "capture_min_percent", "capture_max_percent"]].to_string(index=False))
 
