@@ -44,6 +44,11 @@ def schedule_review(path):
     st.dataframe(schedule, hide_index=True)
     st.download_button("Download shadow schedule CSV", schedule.to_csv(index=False), "shadow-schedule.csv", "text/csv")
     with st.expander("Input and solve checks"):
+        source = health["opening_soc_source"]
+        if source["kind"] == "prior_shadow_plan":
+            st.write(f"Opening charge carries the verified projection for {source['delivery_date']}.")
+        else:
+            st.write("Opening charge uses the operator's projection.")
         st.write(f"Oldest forecast received {plan['oldest_forecast_received_utc']}. "
                  f"Forecast age limit {plan['max_forecast_age_hours']:g} hours.")
         st.write(f"{plan['schedule_intervals']} scheduled intervals and {plan['planning_intervals']} planning intervals. "
@@ -83,7 +88,8 @@ def portfolio_review(path):
     data = data.loc[data["mode"].eq(mode)]
     label = {"current": "Current two-day", "one_day": "One-day baseline", "da_recent": "Recent day-ahead calibration",
              "ida2_recent": "Recent IDA2 calibration", "ida3_recent": "Recent IDA3 calibration", "all_recent": "All recent calibrations",
-             "da_recent_fixed_overnight": "Recent day-ahead with matched charge"}
+             "da_recent_fixed_overnight": "Recent day-ahead with matched charge", "forward_aligned": "Aligned second-day forecast",
+             "forward_recent": "Recent second-day correction"}
     variants = sorted(data.variant.unique(), key=lambda variant: (variant != "current", variant))
     strategy = policy.selectbox("Policy", variants, format_func=lambda value: label.get(value, value))
     data = data.loc[data.variant.eq(strategy)]

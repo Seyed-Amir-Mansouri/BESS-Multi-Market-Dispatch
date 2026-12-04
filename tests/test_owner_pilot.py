@@ -3,6 +3,7 @@ import subprocess
 import sys
 import unittest
 from datetime import date, timedelta
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
@@ -10,9 +11,10 @@ from unittest.mock import patch
 import pandas as pd
 from streamlit.testing.v1 import AppTest
 
+from bess_optimizer.dispatch import Battery
 from bess_optimizer.five_market_benchmark import MARKET_CASH_FIELDS
 from bess_optimizer.market import Market
-from bess_optimizer.pilot.schedule import plan_status, read_schedule
+from bess_optimizer.pilot.schedule import carried_opening, plan_status, read_schedule
 
 
 class OwnerPilotTest(unittest.TestCase):
@@ -76,6 +78,32 @@ class OwnerPilotTest(unittest.TestCase):
             self.assertEqual(app.tabs[1].label, "Portfolio replay")
             self.assertEqual(app.metric[4].value, "€80.00")
             self.assertEqual(app.metric[6].value, "€-20.00")
+
+            next_delivery = delivery + timedelta(days=1)
+            next_snapshot = snapshot + pd.Timedelta(days=1)
+            third = list(Market.DAY_AHEAD.periods(delivery + timedelta(days=2)))
+            next_forecast, next_plan = target / "next-forecast.csv", target / "next-plan.json"
+            pd.DataFrame({"delivery_utc": following + third, "received_utc": next_snapshot - pd.Timedelta(hours=1),
+                          "price_eur_mwh": [15. if timestamp.hour < 12 else 145. for timestamp in following + third]}
+                         ).to_csv(next_forecast, index=False)
+            linked = [*cli, "plan", "--asset-config", str(asset), "--forecast", str(next_forecast),
+                      "--delivery-date", next_delivery.isoformat(), "--prior-plan", str(plan_path), "--solver", "highs",
+                      "--as-of", next_snapshot.isoformat(), "--output", str(next_plan)]
+            built = subprocess.run(linked, capture_output=True, text=True)
+            self.assertEqual(built.returncode, 0, built.stderr)
+            successor = json.loads(next_plan.read_text(encoding="utf-8"))
+            self.assertAlmostEqual(successor["battery"]["initial_soc_mwh"], plan["closing_soc_mwh"])
+            self.assertEqual(successor["opening_soc_source"], {"kind": "prior_shadow_plan", "delivery_date": delivery.isoformat(),
+                                                                "plan_sha256": sha256(plan_path.read_bytes()).hexdigest()})
+            self.assertEqual(plan_status(successor, next_snapshot)["opening_soc_source"], successor["opening_soc_source"])
+            read_schedule(successor)
+            battery = Battery(**plan["battery"])
+            with self.assertRaisesRegex(ValueError, "gate must have closed"):
+                carried_opening(plan_path.read_bytes(), next_delivery, snapshot, battery, plan["asset_sha256"])
+            with self.assertRaisesRegex(ValueError, "identical asset configuration"):
+                carried_opening(plan_path.read_bytes(), next_delivery, next_snapshot, battery, "unmatched")
+            with self.assertRaisesRegex(ValueError, "immediately preceding"):
+                carried_opening(plan_path.read_bytes(), next_delivery + timedelta(days=1), next_snapshot, battery, plan["asset_sha256"])
 
             before_failure = plan_path.read_bytes()
             stale = subprocess.run([*command, "--max-forecast-age-hours", "0.5"], capture_output=True, text=True)

@@ -118,6 +118,7 @@ def comparison_rows(mode, dates, data):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--include-coordination", action="store_true", help="Include the verified charge-matched calibration")
+    parser.add_argument("--include-forward", action="store_true", help="Include the verified second-day forecast candidates")
     args = parser.parse_args()
     plan = json.loads(PLAN.read_text(encoding="utf-8"))
     annual_dates, summer_dates = plan["annual_dates"], plan["joint_validation_dates"]
@@ -131,16 +132,30 @@ def main():
         coordinated = collect_candidate("auctions", auctions)
         annual = pd.concat([annual, coordinated], ignore_index=True)
         joint = pd.concat([joint, collect_candidate("all_markets", combined)], ignore_index=True)
+    forward = None
+    if args.include_forward:
+        from experiments.forward_horizon_report import collect_forward
+
+        forward = collect_forward("auctions", auctions)
+        annual = pd.concat([annual, forward], ignore_index=True)
+        joint = pd.concat([joint, collect_forward("all_markets", combined)], ignore_index=True)
     da = [saved_da.groupby("date", as_index=False).net_eur.sum().assign(variant="one_day", export_first=False)]
     for name in ("current", "recent"):
         ledger = pd.read_csv(ROOT / "prepared" / f"da_{name}_annual.csv")
         da.append(ledger.groupby("date", as_index=False).net_eur.sum().assign(
             variant="da_recent" if name == "recent" else name, export_first=False))
-    if coordinated is not None:
-        da.append(coordinated[["date", "variant", "export_first", "day_ahead_only_eur"]].rename(columns={"day_ahead_only_eur": "net_eur"}))
+    for candidate in (coordinated, forward):
+        if candidate is not None:
+            da.append(candidate[["date", "variant", "export_first", "day_ahead_only_eur"]].rename(columns={"day_ahead_only_eur": "net_eur"}))
     result = pd.DataFrame([*comparison_rows("day_ahead", annual_dates, pd.concat(da, ignore_index=True)),
                            *comparison_rows("auctions", annual_dates, annual),
                            *comparison_rows("all_markets", summer_dates, joint)])
+    if forward is not None:
+        from experiments.forward_horizon_prepare import ROOT as FORWARD_ROOT
+
+        scores = pd.read_csv(FORWARD_ROOT / "prepared/forecast_scores.csv").query("period == 'annual'").set_index("variant")
+        mask = result.scope.eq("day_ahead") & result.variant.isin(scores.index)
+        result.loc[mask, "replay_seconds"] = result.loc[mask, "variant"].map(scores.seconds)
     portfolio = pd.concat([annual, joint], ignore_index=True)
     _, markets = monthly_and_market_cash(portfolio)
     output = Path("docs/pilot-performance.csv")
@@ -173,6 +188,11 @@ def main():
         lines += ["The [charge-matched calibration](forecast-coordination-results.md) uses the original quote and execution "
                   "choices and shares each daily endpoint with the two-day control. The same linked reference covers "
                   "the full set of its feasible trades and the window charge.", ""]
+    if forward is not None:
+        lines += ["The [second-day forecast comparison](forward-horizon-results.md) keeps the first-day forecast and "
+                  "market execution fixed. The rebuilt linked reference already contains the original market actions and "
+                  "lets its own schedule select intermediate charge. The realized-forward diagnostic is shown only in "
+                  "the second-day study.", ""]
     atomic_write(output.with_suffix(".md"), "\n".join(lines).encode("utf-8"))
     print(result[["scope", "variant", "export_first", "net_eur", "capture_min_percent", "capture_max_percent"]].to_string(index=False))
 

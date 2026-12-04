@@ -38,6 +38,8 @@ The command defaults to the current time. Use `--as-of` with a recorded timestam
 
 Stale, missing, ambiguous or late inputs stop the plan before publication. The command reconstructs state of charge from the schedule and checks power, usable energy, simultaneous charging and discharging, and terminal charge before writing the artifact. It records input hashes, asset settings, forecast receipt times, lookahead and runtime. Failed runs preserve the preceding artifact. Use a separate artifact name per delivery date and check the command's exit code before handing a new file to an operator.
 
+For consecutive days in shadow operation, replace `--opening-soc-mwh` with `--prior-plan runs/owner_pilot/2026-10-25.json` when building the 26 October plan. Use a fresh two-day forecast and a new output file. The command checks the prior plan's delivery date, battery limits, charge path and closed auction gate against the new inputs. Keep the same asset configuration file. The result and `status` record the previous file's SHA-256 and the carried opening charge. Use `--opening-soc-mwh` to supply an updated projection based on site measurements and commitments.
+
 ## Review, monitor and settle
 
 ```powershell

@@ -10,7 +10,7 @@ Both historical calibration studies finished on 4 December 2026. A candidate for
 
 ## Freeze before the first gate
 
-Finish both registered historical calibration comparisons before selecting a candidate. Record the selected commit and artifact hashes, asset settings, allowed market actions, timestamps and fallback rules. Lock the end-to-end control, candidate and evaluation code. Where data permits, replay the one-day baseline as well. If the freeze misses the first gate, record a new untouched window before opening its outcomes.
+Finish the registered historical comparisons before selecting a candidate. Record the selected commit and artifact hashes, asset settings, allowed market actions, timestamps and fallback rules. Lock the end-to-end control, candidate and evaluation code. The [forward study](forward-horizon-study.md#prospective-lock) includes a command to verify and record that selection before the gate. Where data permits, replay the one-day baseline as well. If the freeze misses the first gate, record a new untouched window before opening its outcomes.
 
 Compare policies over identical dates with common opening and closing charge, asset limits, trading and battery costs, and modeled execution. Keep daily charge handoffs from each policy. Check chronological order from raw receipt timestamps through each decision, including days with daylight-saving changes. Check for late prices, incomplete dispatch, independent partial fills, unearned capacity cash, missing activations and reserve delivery failures. Rerun the matched hindsight reference whenever eligible actions or execution assumptions change.
 

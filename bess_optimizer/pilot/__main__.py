@@ -26,7 +26,9 @@ def main(argv=None):
     plan.add_argument("--asset-config", type=Path, required=True)
     plan.add_argument("--forecast", type=Path, required=True, help="CSV of timestamped day-ahead price vintages")
     plan.add_argument("--delivery-date", type=date.fromisoformat, required=True)
-    plan.add_argument("--opening-soc-mwh", type=float, required=True, help="Projected charge at delivery start")
+    opening = plan.add_mutually_exclusive_group(required=True)
+    opening.add_argument("--opening-soc-mwh", type=float, help="Projected charge at delivery start")
+    opening.add_argument("--prior-plan", type=Path, help="Carry projected closing charge from the previous shadow plan")
     plan.add_argument("--as-of", help="Historical snapshot time with UTC offset. Defaults to the current time.")
     plan.add_argument("--max-forecast-age-hours", type=float, default=24.)
     plan.add_argument("--adverse-price-eur-mwh", type=float, help="Stress each scheduled purchase and sale by this amount")
@@ -60,7 +62,10 @@ def main(argv=None):
                                 "--browser.gatherUsageStats=false", "--", *files])
     try:
         if args.command == "plan":
-            distinct_output(args.output, (args.asset_config, args.forecast))
+            sources = [args.asset_config, args.forecast]
+            if args.prior_plan is not None:
+                sources.append(args.prior_plan)
+            distinct_output(args.output, sources)
             result = build_plan(args)
             atomic_write(args.output, json.dumps(result, indent=2, allow_nan=False).encode("utf-8"))
             print(f"Saved {result['schedule_intervals']} verified shadow schedule intervals to {args.output}")

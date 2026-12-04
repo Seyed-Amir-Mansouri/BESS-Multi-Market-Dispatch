@@ -1,5 +1,6 @@
 """Build a two-day plan from timestamped forecast vintages."""
 
+import json
 from dataclasses import asdict, replace
 from datetime import timedelta
 from hashlib import sha256
@@ -55,6 +56,23 @@ def verify_dispatch(dispatch, battery):
         raise ValueError("The schedule failed independent battery limit and closing charge checks")
 
 
+def carried_opening(payload, delivery_date, as_of, battery, asset_sha256):
+    prior = json.loads(payload)
+    read_schedule(prior)
+    preceding = (delivery_date - timedelta(days=1)).isoformat()
+    if prior["delivery_date"] != preceding:
+        raise ValueError("The prior shadow plan must cover the immediately preceding delivery day")
+    if utc_timestamp(prior["expires_utc"]) > as_of:
+        raise ValueError("The prior day's auction gate must have closed before this snapshot")
+    if prior["asset_sha256"] != asset_sha256:
+        raise ValueError("The prior shadow plan requires identical asset configuration bytes")
+    configured = replace(battery, initial_soc_mwh=prior["battery"]["initial_soc_mwh"], terminal_soc_mwh=battery.target_soc_mwh)
+    if asdict(configured) != prior["battery"]:
+        raise ValueError("The prior shadow plan's battery limits differ from the asset configuration")
+    return float(prior["closing_soc_mwh"]), {"kind": "prior_shadow_plan", "delivery_date": preceding,
+                                             "plan_sha256": sha256(payload).hexdigest()}
+
+
 def build_plan(args):
     start = perf_counter()
     first = args.delivery_date
@@ -73,13 +91,21 @@ def build_plan(args):
     payload = args.forecast.read_bytes()
     forecast = forecast_at(payload, timeline, as_of, pd.Timedelta(hours=args.max_forecast_age_hours))
     asset_payload = args.asset_config.read_bytes()
+    asset_sha256 = sha256(asset_payload).hexdigest()
     battery, costs, assumptions, _ = asset_settings(SimpleNamespace(
         asset_config=args.asset_config, import_mw=None, export_mw=None, usable_mwh=None,
         import_cost=None, export_cost=None, import_tax=None, export_tax=None, wear_cost=None,
     ))
     if args.asset_config.read_bytes() != asset_payload:
         raise ValueError("The asset configuration changed while the plan was being built")
-    asset = replace(battery, initial_soc_mwh=args.opening_soc_mwh, terminal_soc_mwh=battery.target_soc_mwh)
+    prior_plan = getattr(args, "prior_plan", None)
+    if (args.opening_soc_mwh is None) == (prior_plan is None):
+        raise ValueError("Supply either the projected opening charge or the prior shadow plan")
+    if prior_plan is None:
+        opening, basis = float(args.opening_soc_mwh), {"kind": "operator_projection"}
+    else:
+        opening, basis = carried_opening(prior_plan.read_bytes(), first, as_of, battery, asset_sha256)
+    asset = replace(battery, initial_soc_mwh=opening, terminal_soc_mwh=battery.target_soc_mwh)
     fee = assumptions.final_import_fee_eur_mwh if assumptions else 0.
     objective_costs = replace(costs, import_eur_mwh=costs.import_eur_mwh + fee)
     prices = forecast.price_eur_mwh.to_numpy()
@@ -104,11 +130,12 @@ def build_plan(args):
             "as_of_utc": as_of.isoformat(), "expires_utc": gate.isoformat(), "solver": dispatch.solver,
             "lookahead_days": 2, "schedule_intervals": periods, "planning_intervals": len(timeline),
             "battery": asdict(asset), "costs": asdict(objective_costs), "scheduled_import_fee_eur_mwh": fee,
+            "opening_soc_source": basis,
             "expected_net_eur": float(net[:periods].sum()), "closing_soc_mwh": float(dispatch.soc_mwh[periods - 1]),
             "oldest_forecast_received_utc": forecast.received_utc.min().isoformat(),
             "max_forecast_age_hours": args.max_forecast_age_hours, "runtime_seconds": perf_counter() - start,
             "adverse_price_eur_mwh": shock, "adverse_net_eur": stress_profit,
-            "asset_sha256": sha256(asset_payload).hexdigest(), "forecast_sha256": sha256(payload).hexdigest(),
+            "asset_sha256": asset_sha256, "forecast_sha256": sha256(payload).hexdigest(),
             "schedule": scheduled.to_dict("records")}
 
 
@@ -128,12 +155,20 @@ def settled_plan(plan, payload):
 
 
 def read_schedule(plan):
-    if plan.get("schema_version") != 1 or plan.get("kind") != "day_ahead_shadow_plan":
+    if not isinstance(plan, dict) or plan.get("schema_version") != 1 or plan.get("kind") != "day_ahead_shadow_plan":
         raise ValueError("Choose a supported day-ahead shadow plan")
     rows = pd.DataFrame(plan["schedule"])
     for column in ("delivery_utc", "forecast_received_utc"):
         rows[column] = rows[column].map(utc_timestamp)
     date = pd.Timestamp(plan["delivery_date"]).date()
+    source = plan.get("opening_soc_source", {"kind": "operator_projection"})
+    if not isinstance(source, dict) or source.get("kind") not in ("operator_projection", "prior_shadow_plan"):
+        raise ValueError("The schedule's opening charge source is invalid")
+    if source["kind"] == "prior_shadow_plan":
+        digest = source.get("plan_sha256", "")
+        if (source.get("delivery_date") != (date - timedelta(days=1)).isoformat() or not isinstance(digest, str)
+                or len(digest) != 64 or any(character not in "0123456789abcdef" for character in digest)):
+            raise ValueError("The schedule's opening charge source does not identify a prior delivery plan")
     expected = pd.DatetimeIndex(Market.DAY_AHEAD.periods(date))
     if not pd.DatetimeIndex(rows.delivery_utc).equals(expected) or len(rows) != plan["schedule_intervals"]:
         raise ValueError("The saved schedule has an incomplete or unordered delivery day")
@@ -166,4 +201,6 @@ def plan_status(plan, now):
     else:
         state = "ready_for_shadow_review"
     return {"status": state, "checked_utc": now.isoformat(), "expires_utc": gate.isoformat(),
-            "oldest_forecast_age_hours": age_hours, "schedule_intervals": plan["schedule_intervals"]}
+            "oldest_forecast_age_hours": age_hours, "schedule_intervals": plan["schedule_intervals"],
+            "opening_soc_mwh": plan["battery"]["initial_soc_mwh"],
+            "opening_soc_source": plan.get("opening_soc_source", {"kind": "operator_projection"})}
