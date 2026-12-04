@@ -17,6 +17,7 @@ from .capacity import build_capacity, capacity_status
 from .continuous import build_continuous, continuous_status
 from .delivery import MARKETS, SOC_TOLERANCE_MWH, delivery_audit
 from .intraday import INTRADAY, build_intraday, intraday_status
+from .order_handoff import reconcile_for_review
 from .schedule import build_plan, plan_status, settled_plan, utc_timestamp
 
 
@@ -59,6 +60,11 @@ def main(argv=None):
     continuous.add_argument("--terminal-tolerance-mwh", type=float, default=2.)
     continuous.add_argument("--reserve-duration-quarters", type=int, default=1)
     continuous.add_argument("--solver", choices=("auto", "highs", "gurobi"), default="auto")
+    reconcile = commands.add_parser("reconcile-continuous", help="Apply venue-confirmed fills and working order changes")
+    for source in ("positions", "previous-orders", "current-orders", "output"):
+        reconcile.add_argument(f"--{source}", type=Path, required=True)
+    reconcile.add_argument("--as-of", help="Historical review time with UTC offset")
+    reconcile.add_argument("--max-position-age-seconds", type=float, default=120.)
     capacity = commands.add_parser("plan-capacity", help="Review deliverable aFRR capacity offers from a locked forecast")
     capacity_sources = ("plan", "asset-config", "forecast-archive", "model-lock", "positions", "opening",
                         "qualification", "activation-history")
@@ -150,6 +156,9 @@ def main(argv=None):
             result = build_continuous(args)
             atomic_write(args.output, json.dumps(result, indent=2, allow_nan=False).encode("utf-8"))
             print(f"Continuous shadow review has {result['active_orders']} verified order intervals")
+        elif args.command == "reconcile-continuous":
+            result = reconcile_for_review(args)
+            print(f"Reconciled {len(result['fill_deltas'])} fill changes and {result['open_orders']} working orders")
         elif args.command == "plan-capacity":
             distinct_output(args.output, [getattr(args, field.replace("-", "_")) for field in capacity_sources])
             result = build_capacity(args)

@@ -2,6 +2,9 @@
 
 The continuous shadow planner starts from the owner's saved two-day plan and confirmed energy and reserve positions. Each preview uses a timestamped displayed book and the open quantities of working orders. It keeps the day-ahead plan's closing charge. Run it again when positions, quotes, reserve, or the projected battery charge change.
 
+Use [continuous position reconciliation](continuous-position-reconciliation.md)
+to carry confirmed fills and remaining order exposure into a new snapshot.
+
 ## Prepare one snapshot
 
 - **Plan and asset** use the saved day-ahead schedule and the original asset configuration. The continuous fee, displayed depth share and slippage allowance use `continuous_assumptions`. The defaults use 1% of displayed depth and a EUR 2/MWh slippage allowance.

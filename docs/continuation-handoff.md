@@ -21,6 +21,8 @@ The [owner intraday workflow](owner-intraday.md) reviews IDA1–3 orders
 against confirmed commitments and battery limits.
 The [owner continuous workflow](owner-continuous.md) reviews live-book
 snapshots with independent fill limits for working and proposed orders.
+The [continuous position reconciler](continuous-position-reconciliation.md)
+advances confirmed fills and working quantities between venue snapshots.
 The [owner capacity workflow](owner-capacity.md) sizes aFRR offers from
 pre-gate forecasts and checks working fills and activation stress.
 The [owner balancing-energy workflow](owner-balancing.md) prices confirmed
