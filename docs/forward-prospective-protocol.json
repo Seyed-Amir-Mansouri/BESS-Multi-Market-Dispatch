@@ -1,0 +1,33 @@
+{
+  "window": [
+    "2027-03-01",
+    "2027-05-31"
+  ],
+  "selection_sha256": "837c294881c38bdf009c23667a8e27369b78a6151390b90f4ed479b261e48211",
+  "sources": {
+    "experiments/forward_prospective.py": "0ed26bf9786806bd642a8fa654a768f9f10d138f548a40b4bd1206c31bb8c81c",
+    "experiments/forward_prospective_inputs.py": "1468b47301098c877abb2bc5ece37770ce307ad749c3c6d7fe8af9cb30c3fd61",
+    "experiments/forward_prospective_planning.py": "2bc9232e9596ab164ca1511f3d245c3e0d32939f339596681ebda1cd690f3950",
+    "experiments/forward_prospective_replay.py": "3970137457403334962c9adc38268cb13fad63222c241c817b5d5be55013ed7a",
+    "experiments/forward_prospective_report.py": "6068d9cb83942d5f3d59990dd648ec4210cd2fb990cbfb908b84835f6e1c730b",
+    "experiments/annual_market_availability.py": "3b11ed4bdf68212341ecc3bee44fa624279434213913a5beecbc4694430d9ddf",
+    "experiments/forecast_calibration_one_day.py": "f210e61c0a0f64bf9360d3ea2708cac2a81becfd6a791cb48fc629ad7147bb47",
+    "experiments/forecast_calibration_report.py": "fca7c8c94bf5f004dcc00f7ab71ffa2ab794e6c19314b7bd5bde2e3de2e0e2d9",
+    "experiments/forecast_calibration_study.py": "97d8deb93c5d00c46027a6a70432e86e3e2cc5ab1f1780862412b00028f98158",
+    "experiments/recovery_budget_report.py": "68e667e107a1b427248636c1042b60751f480dd2f824858b7aa00dd68f05f5f6",
+    "experiments/two_day_results.py": "4ec5cb19b577df45ed110a98f52cc9c8551e4d4b956e3188cc2a1f53c70f9f22"
+  },
+  "environment": {
+    "python": "3.11.9",
+    "numpy": "2.4.6",
+    "pandas": "3.1.1",
+    "lightgbm": "4.7.0",
+    "pyomo": "6.10.1",
+    "gurobipy": "14.0.0",
+    "xlrd": "2.0.2",
+    "tzdata": "2026.6"
+  },
+  "kind": "forward_prospective_replay",
+  "first_gate_utc": "2027-02-28T12:00:00+01:00",
+  "locked_at_utc": "2026-12-04T02:18:57.083037+00:00"
+}

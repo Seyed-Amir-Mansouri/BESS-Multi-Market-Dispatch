@@ -10,6 +10,9 @@ worst-decile daily cash average in both historical windows. The [frozen challeng
 is reserved for the [March–May 2027 evaluation](pilot-validation-plan.md).
 Review aFRR-eligible dates separately and preserve the original two-day default
 pending the owner's decision after prospective validation.
+The [prospective replay runbook](forward-prospective-replay.md) describes the
+locked procedure, the required point-in-time archives and the historical
+rehearsal. Use it to prepare data before the reserved decision gates.
 
 ## Goal
 
