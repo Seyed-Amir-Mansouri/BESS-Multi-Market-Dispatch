@@ -7,6 +7,7 @@ import sys
 from datetime import date
 from pathlib import Path
 from uuid import uuid4
+from zipfile import BadZipFile
 
 import pandas as pd
 import streamlit as st
@@ -14,10 +15,14 @@ import streamlit as st
 from bess_optimizer.market import MADRID
 from bess_optimizer.market_inputs import read_market_inputs
 
-from .backtest_inputs import BacktestRequest, LOCAL_FILES, calendar_window, eligible_windows
+from .backtest_errors import BacktestError, describe_error
+from .backtest_inputs import BacktestRequest, CONTINUOUS_SCOPES, LOCAL_FILES, RESERVE_SCOPES, SCOPE_LABELS, calendar_window, eligible_windows
+from .backtest_markets import TradeSessions
 from .backtest_run import POLICY, write_json
 
-SCOPES = {"day_ahead": "Day-ahead only", "four_auctions": "Day-ahead + IDA1, IDA2 and IDA3"}
+SCOPES = SCOPE_LABELS
+SCOPE_CHOICES = {**SCOPE_LABELS, "with_continuous": "Auctions + continuous intraday",
+                 "with_afrr": "Auctions + aFRR", "all_markets": "All markets"}
 SOURCES = ("Local CSV archives", "Download from market sources")
 DEFAULTS = {
     "auctions": "data/omie_2025-10-01_2026-10-31.csv",
@@ -27,10 +32,15 @@ DEFAULTS = {
 
 
 @st.cache_data(show_spinner=False, max_entries=8)
-def source_coverage(sources, scope):
+def source_coverage(sources, scope, trades_source):
     paths = [Path(path) for path, _ in sources]
     frames, _ = read_market_inputs(*paths)
-    return eligible_windows(calendar_window(*frames[:2], scope))
+    calendar = calendar_window(*frames[:2], scope)
+    if scope in CONTINUOUS_SCOPES:
+        path, _ = trades_source
+        trades = TradeSessions(Path(path))
+        calendar["Continuous intraday"] = [trades.available(day) for day in calendar.index]
+    return eligible_windows(calendar)
 
 
 def start_job(root, request, *, prepare_only=False, refresh_data=False):
@@ -56,27 +66,38 @@ def start_job(root, request, *, prepare_only=False, refresh_data=False):
 
 def asset_inputs():
     left, middle, right = st.columns(3)
-    usable = left.number_input("Usable energy (MWh)", min_value=.001, value=40., format="%.3f")
-    import_power = middle.number_input("Maximum charging power (MW)", min_value=.001, value=20., format="%.3f")
-    export_power = right.number_input("Maximum discharging power (MW)", min_value=.001, value=20., format="%.3f")
-    charge_eff = left.number_input("Charging efficiency (%)", min_value=.01, max_value=100., value=95.)
-    discharge_eff = middle.number_input("Discharging efficiency (%)", min_value=.01, max_value=100., value=95.)
-    opening = right.number_input("Opening charge (%)", min_value=0., max_value=100., value=50.)
-    closing = right.number_input("Closing charge (%)", min_value=0., max_value=100., value=50.)
+    usable = left.number_input("Usable energy (MWh)", min_value=.001, value=40., format="%.3f",
+                               help="Energy you can use between the battery’s operating limits.")
+    import_power = middle.number_input("Maximum charging power (MW)", min_value=.001, value=20., format="%.3f",
+                                       help="The battery’s maximum grid import while charging.")
+    export_power = right.number_input("Maximum discharging power (MW)", min_value=.001, value=20., format="%.3f",
+                                       help="The battery’s maximum grid export while discharging.")
+    charge_eff = left.number_input("Charging efficiency (%)", min_value=.01, max_value=100., value=95.,
+                                   help="The share of energy bought from the grid that is stored in the battery.")
+    discharge_eff = middle.number_input("Discharging efficiency (%)", min_value=.01, max_value=100., value=95.,
+                                         help="The share of energy removed from the battery that reaches the grid. Enter one-way efficiency.")
+    opening = right.number_input("Opening charge (%)", min_value=0., max_value=100., value=50.,
+                                help="Share of usable energy stored at the start of the first delivery day.")
+    closing = right.number_input("Closing charge (%)", min_value=0., max_value=100., value=50.,
+                                 help="Required share of usable energy stored at the end of the last delivery day.")
     with st.expander("Tariffs, taxes and battery wear"):
         buy, sell = st.columns(2)
         costs = {
-            "import_eur_mwh": buy.number_input("Import tariff (EUR/MWh)", min_value=0.),
-            "export_eur_mwh": sell.number_input("Export tariff (EUR/MWh)", min_value=0.),
-            "import_tax_eur_mwh": buy.number_input("Import energy tax (EUR/MWh)", min_value=0.),
-            "export_tax_eur_mwh": sell.number_input("Export energy tax (EUR/MWh)", min_value=0.),
-            "wear_eur_mwh_discharged": buy.number_input("Wear cost per MWh discharged (EUR)", min_value=0., value=5.),
-            "revenue_tax_fraction": sell.number_input("Tax on positive sales revenue (%)", min_value=0., max_value=99.99) / 100,
+            "import_eur_mwh": buy.number_input("Import tariff (EUR/MWh)", min_value=0., help="Flat network charge per MWh imported at the meter."),
+            "export_eur_mwh": sell.number_input("Export tariff (EUR/MWh)", min_value=0., help="Flat network charge per MWh exported at the meter."),
+            "import_tax_eur_mwh": buy.number_input("Import energy tax (EUR/MWh)", min_value=0., help="Fixed tax per MWh physically imported."),
+            "export_tax_eur_mwh": sell.number_input("Export energy tax (EUR/MWh)", min_value=0., help="Fixed tax per MWh physically exported."),
+            "wear_eur_mwh_discharged": buy.number_input("Wear cost per MWh discharged (EUR)", min_value=0., value=5.,
+                                                      help="Your assumed variable cost of battery degradation."),
+            "revenue_tax_fraction": sell.number_input("Tax on positive sales revenue (%)", min_value=0., max_value=99.99,
+                                                     help="Percentage levy on eligible positive energy sales revenue.") / 100,
         }
         auction = {
             "final_import_fee_eur_mwh": buy.number_input("Fee on scheduled imports (EUR/MWh)", min_value=0.,
-                                                         value=.04070, format="%.5f"),
-            "fee_eur_mwh": sell.number_input("Intraday fee per MWh traded (EUR)", min_value=0., value=.10),
+                                                         value=.04070, format="%.5f",
+                                                         help="Charge per MWh of scheduled imports after the selected energy markets."),
+            "fee_eur_mwh": sell.number_input("Intraday fee per MWh traded (EUR)", min_value=0., value=.10,
+                                             help="Charge per MWh filled in intraday auctions or continuous trading."),
         }
     return {"usable_mwh": usable, "import_mw": import_power, "export_mw": export_power,
             "charge_efficiency": charge_eff / 100, "discharge_efficiency": discharge_eff / 100,
@@ -90,9 +111,38 @@ def money(value):
 def metric_interval(low, high, display):
     if low is None:
         return "—"
-    if abs(high - low) < .02:
-        return display(low)
-    return f"{display(low)} to {display(high)}"
+    lower, upper = display(low), display(high)
+    return lower if lower == upper else f"{lower} to {upper}"
+
+
+def report_metrics(summary):
+    cards = (
+        ("Strategy net profit", money(summary["strategy_eur"])),
+        ("Hindsight net profit", metric_interval(summary["reference_eur"], summary["reference_upper_eur"], money)),
+        ("Hindsight captured", metric_interval(summary["capture_pct"], summary["capture_upper_pct"], lambda n: f"{n:.1f}%")),
+        ("Profit gap", metric_interval(summary["gap_eur"], summary["gap_upper_eur"], money)),
+    )
+    content = "".join(f'<div class="dispatch-card"><div>{label}</div><strong>{value}</strong></div>' for label, value in cards)
+    st.html("""
+        <style>
+        .dispatch-metrics {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+            gap: .75rem;
+        }
+        .dispatch-card {
+            min-width: 0;
+            padding: .8rem 1rem;
+            border: 1px solid var(--st-border-color, #b8c5ce);
+            border-radius: .6rem;
+        }
+        .dispatch-card strong {
+            font-size: clamp(1.15rem, 2.2vw, 1.65rem);
+            font-variant-numeric: tabular-nums;
+            overflow-wrap: anywhere;
+        }
+        </style>
+    """ + f'<section class="dispatch-metrics" aria-label="Profit summary">{content}</section>')
 
 
 def result_report(folder):
@@ -101,15 +151,25 @@ def result_report(folder):
     st.write(f'{SCOPES[summary["scope"]]} · {summary["start"]} through {summary["end"]} · '
              f'{summary["days"]} delivery days · {summary["runtime_seconds"]:,.1f} s')
     st.caption(f'{summary["policy"]} · {summary["solver"]} solver · {summary["reference"]}')
-    actual, reference, capture, gap = st.columns(4)
-    actual.metric("Strategy net profit", money(summary["strategy_eur"]))
-    reference.metric("Hindsight net profit", metric_interval(summary["reference_eur"], summary["reference_upper_eur"], money))
-    capture.metric("Hindsight captured", metric_interval(summary["capture_pct"], summary["capture_upper_pct"], lambda n: f"{n:.1f}%"))
-    gap.metric("Profit gap", metric_interval(summary["gap_eur"], summary["gap_upper_eur"], money))
-    if summary["scope"] == "four_auctions":
-        st.caption("The auction hindsight shares the strategy’s daily charge handoffs. A range shows the best feasible "
-                   "hindsight schedule found and the solver’s upper bound. Hindsight can optimize same-direction terminal "
+    report_metrics(summary)
+    if summary["scope"] != "day_ahead":
+        st.caption("Hindsight shares the strategy’s daily charge handoffs. A range runs from the best verified "
+                   "schedule to the full-scope solver’s upper bound. Hindsight can optimize same-direction terminal "
                    "repair inside the last two hours. The strategy restores charge as late as feasible.")
+    if summary.get("afrr_eligible_days") is not None:
+        st.caption(f'aFRR evidence verified on {summary["afrr_eligible_days"]} of {summary["days"]} delivery days. '
+                   f'Capacity awarded on {summary["afrr_awarded_days"]} days. The report uses import-first activation.')
+    with st.expander("How to read these results"):
+        st.markdown(
+            "- **Strategy net profit** is simulated market cash after the configured variable fees, tariffs, taxes and wear.\n"
+            "- **Hindsight net profit** is the perfect-foresight comparison. It uses observed outcomes with the same "
+            "battery and available market actions. A range shows what a verified schedule achieved and the solver’s "
+            "upper limit on possible profit.\n"
+            "- **Hindsight captured** is strategy net profit divided by hindsight net profit. "
+            "**Profit gap** is hindsight net profit minus strategy net profit.\n"
+            "- **Market cash** allocates the combined schedule’s cash by market. A zero trade volume means the "
+            "strategy had no fills. Use **Market coverage** to see where inputs were missing."
+        )
     performance, dispatch = st.tabs(["Profit and downside", "Battery schedule"])
     with performance:
         market = pd.read_csv(folder / "market.csv")
@@ -117,14 +177,19 @@ def result_report(folder):
             money(row.strategy_eur) + (f" ({row.capture_pct:.1f}%)" if pd.notna(row.capture_pct) else "")
             for row in market.itertuples()
         ])
-        st.dataframe(market[["market", "Strategy cash (% of hindsight)", "reference_eur", "reference_minus_strategy_eur", "traded_mwh"]],
+        columns = ["market", "Strategy cash (% of hindsight)", "reference_eur", "reference_minus_strategy_eur", "traded_mwh"]
+        if summary.get("afrr_eligible_days") is not None:
+            columns.append("reserved_mw_hours")
+        st.dataframe(market[columns],
                      hide_index=True, column_config={
                          "market": "Market or cost", "reference_eur": st.column_config.NumberColumn("Hindsight cash (€)", format="accounting"),
                          "reference_minus_strategy_eur": st.column_config.NumberColumn("Hindsight minus strategy (€)", format="accounting"),
                          "traded_mwh": st.column_config.NumberColumn("Strategy volume (MWh)", format="%.2f"),
+                         "reserved_mw_hours": st.column_config.NumberColumn("Awarded capacity (MW·h)", format="%.2f"),
                      })
-        st.caption("Market cash comes from the same portfolio schedules. Percentages use positive hindsight market cash. "
-                   "Traded volume counts both purchases and sales. Download the market ledger for the numeric percentages.")
+        st.caption("Market cash uses the verified schedule at the lower end of the hindsight range. "
+                   "An individual market can exceed 100% when hindsight allocates cash across markets differently. "
+                   "Traded volume counts both purchases and sales.")
         loss, worst, tail = st.columns(3)
         loss.metric("Loss days", f'{summary["loss_days"]} of {summary["days"]}')
         worst.metric("Worst day", money(summary["worst_day_eur"]))
@@ -155,6 +220,19 @@ def result_report(folder):
                  "Intervals scored": scores.get("observations")}
                 for name, scores in summary["forecast_scores"].items()
             ]), hide_index=True)
+            st.caption("MAE is the average absolute error of the median price forecast. "
+                       "It measures price accuracy in EUR/MWh. Hindsight capture measures trading performance.")
+            if (folder / "market_coverage.csv").is_file():
+                coverage = pd.read_csv(folder / "market_coverage.csv").set_index("date")
+                if "afrr_status" in daily and "aFRR evidence" in coverage:
+                    coverage["aFRR result"] = daily.afrr_status.set_axis(daily.index.strftime("%Y-%m-%d")).where(
+                        coverage["aFRR evidence"].eq("Verified"), "Reserve inactive")
+                st.dataframe(coverage.reset_index(), hide_index=True)
+            if summary.get("afrr_eligible_days") is not None and "export_first_strategy_eur" in daily:
+                st.caption(f'Net profit under export-first activation was {money(float(daily.export_first_strategy_eur.sum()))}.')
+            if "reference_schedule" in daily:
+                st.write("Which schedule sets the hindsight lower bound")
+                st.dataframe(daily[["reference_schedule"]].rename(columns={"reference_schedule": "Verified schedule"}), hide_index=False)
     with dispatch:
         schedule = pd.read_csv(folder / "schedule.csv")
         chosen = st.selectbox("Delivery date", schedule.date.unique(), key=f"delivery_{folder.parent.name}")
@@ -171,7 +249,10 @@ def result_report(folder):
                                                      "net_eur": st.column_config.NumberColumn("Net cash (€)", format="accounting")})
     st.write("Download run files")
     for label, file in (("Battery schedule", "schedule.csv"), ("Market cash", "market.csv"), ("Daily cash", "daily.csv"),
-                        ("Monthly cash", "monthly.csv"), ("Run summary", "report.json"), ("Run configuration", "request.json")):
+                        ("Monthly cash", "monthly.csv"), ("Run summary", "report.json"), ("Run configuration", "request.json"),
+                        ("Market coverage", "market_coverage.csv")):
+        if not (folder / file).is_file():
+            continue
         st.download_button(label, (folder / file).read_bytes(), file_name=file, key=f"{folder.parent.name}_{file}")
 
 
@@ -181,7 +262,8 @@ def job_status(job):
     status = json.loads((status_path if status_path.is_file() else job / "job.json").read_bytes())
     process = st.session_state.get("owner_process") if st.session_state.get("owner_job") == job.name else None
     if process is not None and process.poll() not in (0, None) and status["phase"] != "failed":
-        return {"phase": "failed", "error": "The backtest stopped before writing a result. Review the run log below."}
+        return {"phase": "failed", "error": "The backtest stopped before writing a result.",
+                "action": "Open Recent run log. Check your archive paths and dates, then try the smallest eligible date range."}
     return status
 
 
@@ -206,11 +288,18 @@ def job_progress(job, status):
                            file_name="inputs.json", key=f"input_{job.name}")
     elif phase == "failed":
         st.error(status["error"])
+        st.info(status.get("action", "Check the selected dates and archive paths. If the run still fails, share the Recent run log and your backtest request."))
+        st.download_button("Download run request", (job / "request.json").read_bytes(),
+                           file_name="backtest-request.json", key=f"failed_request_{job.name}")
     else:
         st.info({"starting": "Starting the local backtest.", "preparing": "Preparing and checking market data.",
                  "running": "Fitting forecasts, replaying trades and solving hindsight."}[phase])
     if coverage.is_file():
         st.dataframe(pd.read_csv(coverage), hide_index=True)
+    detailed = results / "market_coverage.csv"
+    if detailed.is_file():
+        st.write("Market coverage on the requested dates")
+        st.dataframe(pd.read_csv(detailed), hide_index=True)
     if (job / "run.log").is_file() and phase != "data_ready":
         with (job / "run.log").open("rb") as log:
             log.seek(max((job / "run.log").stat().st_size - 4000, 0))
@@ -220,11 +309,59 @@ def job_progress(job, status):
                 st.code(recent, language=None)
 
 
+def show_error(error):
+    message, action = describe_error(error)
+    st.error(message)
+    st.info(action)
+
+
+def data_help():
+    with st.expander("Data access and API setup"):
+        st.markdown(
+            "**ESIOS forecasts, imbalance and aFRR.** Open the [ESIOS API page](https://www.esios.ree.es/es/pagina/api). "
+            "Choose **Solicitud de Token** (Request a token) in the upper-right corner. Once you receive your personal token, "
+            "set it in PowerShell and start the dashboard from that same window. Keep the token out of requests and shared files."
+        )
+        st.code('$env:ESIOS_API_KEY = "paste-token-here"\n.\\.venv\\Scripts\\python.exe -m bess_optimizer.pilot dashboard',
+                language="powershell")
+        st.markdown(
+            "**OMIE continuous intraday.** Download the original [Transactions made in the continuous intraday market]"
+            "(https://www.omie.es/en/file-access-list?realdir=trades) ZIPs. Select one ZIP or a folder of monthly ZIPs. "
+            "A delivery date needs its own session and the preceding session."
+        )
+        st.markdown(
+            "**aFRR archives.** Supply an ESIOS balancing CSV and a folder with the dated Excel offer curves. "
+            "If you have a separate historical system activation CSV, enter it as well. "
+            "[ESIOS offer curves](https://www.esios.ree.es/es/curvas-de-ofertas) · "
+            "[Source terms](https://www.esios.ree.es/es/aviso-legal-y-politica-de-privacidad)"
+        )
+        st.code(
+            ".\\.venv\\Scripts\\python.exe -m bess_optimizer.balancing download --start 2026-03-01 --end 2026-07-19 --output data/balancing.csv\n"
+            ".\\.venv\\Scripts\\python.exe -m bess_optimizer.afrr_public download --start 2026-07-18 --end 2026-07-19 --output data/afrr_public",
+            language="powershell",
+        )
+        st.caption("Use dates that cover your training and backtest windows. These historical backtests use source data you are authorized to use.")
+
+
 def backtest_panel(workspace):
     st.header("New backtest")
     st.caption(f"{POLICY} for mainland Spain using historical market data.")
-    scope = st.radio("Markets to replay", tuple(SCOPES), format_func=SCOPES.get, horizontal=True)
-    st.caption("Continuous intraday and aFRR are available in the project’s research replays and separate dispatch review workflows.")
+    scope = st.selectbox("Markets to replay", tuple(SCOPE_CHOICES), format_func=SCOPE_CHOICES.get)
+    if scope in CONTINUOUS_SCOPES or scope in RESERVE_SCOPES:
+        st.caption(SCOPES[scope])
+    with st.expander("What each market does"):
+        st.markdown(
+            "- **Day-ahead** sets the battery’s initial energy position for the next delivery day.\n"
+            "- **IDA1, IDA2 and IDA3** are three scheduled intraday auctions that can adjust that position. "
+            "IDA3 covers the afternoon and evening.\n"
+            "- **Continuous intraday** adjusts positions between auctions using timestamped trade data and modeled fills.\n"
+            "- **aFRR capacity** pays the battery to keep power available for frequency restoration. "
+            "**aFRR balancing energy** settles the energy delivered when that capacity is activated."
+        )
+    if scope in RESERVE_SCOPES:
+        st.caption("aFRR capacity and balancing energy run on dates with verified reserve evidence. "
+                   "The other selected markets run throughout the backtest. The results list coverage by date.")
+    st.subheader("Market data")
     source = st.radio("Market data source", SOURCES, horizontal=True)
     local = source == SOURCES[0]
     paths = None
@@ -233,27 +370,53 @@ def backtest_panel(workspace):
         columns = st.columns(3)
         paths = {key: columns[i].text_input(label, DEFAULTS[key]) for i, (key, label) in enumerate(
             zip(LOCAL_FILES, ("OMIE auction CSV", "ESIOS forecast and imbalance CSV", "MIBGAS index CSV"), strict=True))}
+    extras = {}
+    if scope in CONTINUOUS_SCOPES:
+        combined = "runs/_verification/annual_market_availability/continuous.zip"
+        extras["trades"] = st.text_input("OMIE trade ZIP or monthly ZIP folder",
+                                        combined if (workspace / combined).is_file() else "data/raw/continuous")
+    if scope in RESERVE_SCOPES:
+        extra_columns = st.columns(2)
+        extras["reserve_prices"] = extra_columns[0].text_input("ESIOS balancing CSV", "data/balancing.csv")
+        extras["reserve_curves"] = extra_columns[1].text_input("ESIOS offer curves folder", "data")
+        activation = "runs/_verification/share_readiness_longest_joint/activation_inputs.csv"
+        extras["reserve_activation"] = st.text_input("Separate activation CSV (optional)", activation if (workspace / activation).is_file() else "")
+    data_help()
+    if local:
+        checked_key = (tuple(paths.values()), scope, tuple(extras.values()))
         if st.button("Check archive dates"):
             try:
                 files = [(workspace / path).resolve() for path in paths.values()]
+                tape_source = None
                 with st.spinner("Checking complete market days and the two-day planning buffer…"):
-                    coverage = source_coverage(tuple((str(file), file.stat().st_mtime_ns) for file in files), scope)
-                st.session_state["owner_coverage"] = (tuple(paths.values()), scope, coverage)
-            except (OSError, KeyError, TypeError, ValueError) as error:
+                    if scope in CONTINUOUS_SCOPES:
+                        if not extras.get("trades"):
+                            raise BacktestError("Continuous intraday needs a trade archive.", "Enter the OMIE trade ZIP or ZIP folder first.")
+                        tape_path = (workspace / extras["trades"]).resolve()
+                        tapes = sorted(tape_path.glob("trades*.zip")) if tape_path.is_dir() else [tape_path]
+                        tape_source = (str(tape_path), tuple((str(path), path.stat().st_mtime_ns) for path in tapes))
+                    coverage = source_coverage(tuple((str(file), file.stat().st_mtime_ns) for file in files), scope, tape_source)
+                st.session_state["owner_coverage"] = (checked_key, coverage)
+            except (OSError, KeyError, TypeError, ValueError, RuntimeError, BadZipFile) as error:
                 st.session_state.pop("owner_coverage", None)
-                st.error(str(error))
+                show_error(error)
         checked = st.session_state.get("owner_coverage")
-        if checked is not None and checked[:2] == (tuple(paths.values()), scope):
-            st.write("Continuous runs of eligible delivery dates")
-            st.dataframe(checked[2], hide_index=True)
-            st.caption("The date check includes the extra day-ahead planning day. The run also checks training and calibration coverage.")
+        if checked is not None and checked[0] == checked_key:
+            if checked[1].empty:
+                st.warning("No eligible delivery dates overlap. Choose archives with overlapping dates and include the following day’s day-ahead inputs.")
+            else:
+                st.write("Uninterrupted delivery windows")
+                st.dataframe(checked[1], hide_index=True)
+            st.caption("This check covers auction inputs and continuous ZIP sessions where applicable. "
+                       "Check selected dates to also verify forecast history and aFRR evidence.")
     else:
-        st.caption("The downloader uses OMIE, ESIOS and MIBGAS for the requested period. Set ESIOS_API_KEY before "
-                   "starting the dashboard and use data you are permitted to use. Downloaded files remain in this workspace.")
+        st.caption("This downloads OMIE auction data, ESIOS fundamentals and imbalance prices, and the MIBGAS index. "
+                   "Continuous trade ZIPs and aFRR archives are supplied above.")
         if not os.environ.get("ESIOS_API_KEY"):
             st.info("New downloads require an ESIOS API key. Previously downloaded files are available from the local cache.")
         refresh = st.checkbox("Refresh previously downloaded data")
     with st.form("owner_backtest_form"):
+        st.subheader("Battery and delivery dates")
         name = st.text_input("Battery name", "My battery")
         left, middle, right = st.columns(3)
         start = left.date_input("Backtest starts", date(2026, 7, 18))
@@ -262,9 +425,14 @@ def backtest_panel(workspace):
         battery, costs, auction = asset_inputs()
         with st.expander("Forecast history"):
             first, final = st.columns(2)
-            history = first.date_input("Training starts", date(2025, 10, 1))
-            train_end = final.date_input("Training ends", date(2026, 5, 31))
-            st.caption("Calibration uses the following days through the day before the backtest.")
+            history = first.date_input("Training starts", date(2025, 10, 1),
+                                       help="The first historical delivery date the price models may learn from.")
+            train_end = final.date_input("Training ends", date(2026, 5, 31),
+                                         help="The last date used to fit the price models. The following days calibrate their forecast ranges.")
+            st.caption("Training fits the model. Calibration tunes its forecast range using later historical data. "
+                       "The selected backtest dates measure trading performance.")
+        st.caption("Check selected dates verifies date coverage and forecast history. Run backtest produces the report. "
+                   "Prepare request for review exports your settings for someone else to run.")
         controls = st.columns(3)
         go = controls[0].form_submit_button("Run backtest" if local else "Prepare data and run", type="primary")
         prepare = controls[1].form_submit_button("Check selected dates" if local else "Download and check dates")
@@ -274,7 +442,7 @@ def backtest_panel(workspace):
         try:
             request = BacktestRequest.parse({"version": 1, "asset_name": name, "scope": scope, "history_start": history.isoformat(),
                                              "train_end": train_end.isoformat(), "start": start.isoformat(), "end": end.isoformat(),
-                                             "battery": battery, "costs": costs, "auction": auction, "inputs": paths}, workspace)
+                                             "battery": battery, "costs": costs, "auction": auction, "inputs": paths, **extras}, workspace)
             if go or prepare:
                 active = st.session_state.get("owner_process")
                 if active is not None and active.poll() is None:
@@ -284,7 +452,7 @@ def backtest_panel(workspace):
             if export:
                 st.session_state["owner_request_payload"] = request.payload()
         except (OSError, KeyError, TypeError, ValueError) as error:
-            st.error(str(error))
+            show_error(error)
     if "owner_request_payload" in st.session_state:
         st.download_button("Download backtest request", json.dumps(st.session_state["owner_request_payload"], indent=2),
                            file_name="backtest-request.json", mime="application/json")

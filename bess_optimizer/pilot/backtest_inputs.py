@@ -18,9 +18,20 @@ from bess_optimizer.ida1 import AuctionAssumptions, spread_frame
 from bess_optimizer.market import DA_QUARTER_HOUR, MADRID, Market
 from bess_optimizer.market_inputs import read_market_inputs
 
+from .backtest_errors import BacktestError
+
 ONE_DAY = timedelta(days=1)
 LOCAL_FILES = ("auctions", "esios", "gas")
-MARKET_SCOPES = {"day_ahead": (Market.DAY_AHEAD,), "four_auctions": tuple(Market)}
+SCOPE_LABELS = {
+    "day_ahead": "Day-ahead only",
+    "four_auctions": "Day-ahead + IDA1–3",
+    "with_continuous": "Day-ahead + IDA1–3 + continuous intraday",
+    "with_afrr": "Day-ahead + IDA1–3 + aFRR capacity and energy",
+    "all_markets": "Day-ahead + IDA1–3 + continuous intraday + aFRR capacity and energy",
+}
+MARKET_SCOPES = {scope: (Market.DAY_AHEAD,) if scope == "day_ahead" else tuple(Market) for scope in SCOPE_LABELS}
+CONTINUOUS_SCOPES = ("with_continuous", "all_markets")
+RESERVE_SCOPES = ("with_afrr", "all_markets")
 MIN_TRAINING_DAYS = 30
 MIN_CALIBRATION_DAYS = 10
 
@@ -38,6 +49,10 @@ class BacktestRequest:
     auction: AuctionAssumptions
     inputs: dict[str, Path] | None
     solver: str = "auto"
+    trades: Path | None = None
+    reserve_prices: Path | None = None
+    reserve_curves: Path | None = None
+    reserve_activation: Path | None = None
 
     @classmethod
     def parse(cls, raw, base):
@@ -46,6 +61,11 @@ class BacktestRequest:
             raise ValueError("Unsupported owner backtest request version")
         for field in ("history_start", "train_end", "start", "end"):
             data[field] = date.fromisoformat(data[field])
+        for field in ("trades", "reserve_prices", "reserve_curves", "reserve_activation"):
+            if data.get(field):
+                data[field] = (base / data[field]).resolve()
+            else:
+                data[field] = None
         for field, constructor in (("battery", Battery), ("costs", TradingCosts), ("auction", AuctionAssumptions)):
             data[field] = constructor(**data[field])
         inputs = data["inputs"]
@@ -59,13 +79,17 @@ class BacktestRequest:
         if not isinstance(request.asset_name, str) or not request.asset_name.strip():
             raise ValueError("Enter a battery name")
         if not (request.history_start <= request.train_end < request.start <= request.end):
-            raise ValueError("Use chronological history, training, calibration and backtest dates")
+            raise BacktestError("The dates are out of order.", "Choose training dates first, leave time for calibration, then select the backtest start and end.")
         if request.start < DA_QUARTER_HOUR:
             raise ValueError("Quarter-hour backtesting starts on 2025-10-01")
         if (request.train_end - request.history_start).days < MIN_TRAINING_DAYS - 1:
-            raise ValueError(f"Allow at least {MIN_TRAINING_DAYS} calendar days for training")
+            raise BacktestError("Training history is too short.", f"Move Training starts earlier so the period contains at least {MIN_TRAINING_DAYS} calendar days.")
         if (request.start - request.train_end).days <= MIN_CALIBRATION_DAYS:
-            raise ValueError(f"Allow at least {MIN_CALIBRATION_DAYS} calendar days after training for calibration")
+            raise BacktestError("Calibration history is too short.", f"Move Training ends earlier or the backtest start later. Allow at least {MIN_CALIBRATION_DAYS} days between training and the backtest.")
+        if request.scope in CONTINUOUS_SCOPES and request.trades is None:
+            raise BacktestError("Continuous intraday needs a trade archive.", "Under Market data, enter the path to an OMIE trades ZIP or a folder of monthly trade ZIPs. See Data access for the download link.")
+        if request.scope in RESERVE_SCOPES and (request.reserve_prices is None or request.reserve_curves is None):
+            raise BacktestError("aFRR needs public market observations and offer curves.", "Under Market data, enter the balancing CSV and the folder of dated ESIOS offer curve files. See Data access for the download instructions.")
         return request
 
     def payload(self):
@@ -74,6 +98,9 @@ class BacktestRequest:
             data[key] = data[key].isoformat()
         if self.inputs is not None:
             data["inputs"] = {key: str(path) for key, path in self.inputs.items()}
+        for key in ("trades", "reserve_prices", "reserve_curves", "reserve_activation"):
+            if data[key] is not None:
+                data[key] = str(data[key])
         return {"version": 1, **data}
 
     @property
@@ -163,15 +190,18 @@ def inspect_request(inputs, request, calendar):
     missing = delivery.columns[~delivery.all(axis=0)]
     if len(missing):
         detail = ", ".join(f"{key} ({delivery.index[~delivery[key]][0]:%Y-%m-%d})" for key in missing)
-        raise ValueError(f"Missing backtest data for {detail}")
+        raise BacktestError(f"Missing required backtest data for {detail}.",
+                            "Choose an eligible date range or supply the missing archive. Continuous intraday needs both the delivery date’s trade session and the previous session.")
     if not calendar[["DA", "D+1 forecasts"]].reindex([next_day], fill_value=False).all().all():
-        raise ValueError(f"The two-day plan needs day-ahead and D+1 coverage on {next_day:%Y-%m-%d}")
+        raise BacktestError(f"The two-day plan needs day-ahead and D+1 data on {next_day:%Y-%m-%d}.",
+                            "Add the next day to the input archive or choose an earlier backtest end date.")
     frame = feature_frame(*inputs, as_of=Market.DAY_AHEAD)
     frame["known_at"] = confirmed_prices(frame)
     train, calibration, audit = published_history(frame, pd.Timestamp(request.train_end + ONE_DAY), start)
     valid = calibration.loc[calibration.duration_minutes.eq(15)].groupby("date").quarter.nunique()
     if train.date.nunique() < MIN_TRAINING_DAYS or valid.ge(96).sum() < MIN_CALIBRATION_DAYS:
-        raise ValueError("The archive needs at least 30 confirmed training days and 10 complete quarter-hour calibration days")
+        raise BacktestError("The archive lacks 30 confirmed training days or 10 complete calibration days.",
+                            "Use a longer archive or adjust Forecast history to leave enough confirmed quarter-hour results before the backtest.")
     for name, partition in (("training", train), ("calibration", calibration)):
         if not np.isfinite(partition[list(FUNDAMENTALS)]).all().all():
             raise ValueError(f"The {name} dates have incomplete ESIOS day-ahead forecast data")
@@ -186,8 +216,8 @@ def inspect_request(inputs, request, calendar):
         )
         complete = calibrated.groupby("date").quarter.nunique().ge(96 - first_quarter).sum()
         if fitted.empty or complete < MIN_CALIBRATION_DAYS:
-            raise ValueError(f"{market.value} has {complete} complete, confirmed calibration days. "
-                             f"Allow at least {MIN_CALIBRATION_DAYS} and check the earlier auction training history.")
+            raise BacktestError(f"{market.value} has {complete} complete, confirmed calibration days.",
+                                f"Leave at least {MIN_CALIBRATION_DAYS} complete days for calibration and include earlier confirmed auction results for training.")
     return frame, train, calibration, audit
 
 
@@ -199,7 +229,8 @@ def downloaded_inputs(request, cache, *, refresh=False):
         print(f"Using cached market inputs for {start} through {end}.", flush=True)
         return paths
     if not os.environ.get("ESIOS_API_KEY"):
-        raise ValueError("Set ESIOS_API_KEY before downloading, or choose local CSV archives")
+        raise BacktestError("New downloads need an ESIOS API token.",
+                            "Request a personal token through ESIOS. Set ESIOS_API_KEY before launching the dashboard, or choose Local CSV archives. See Data access for the steps.")
     args = ["--start", start, "--end", end, "--output", str(cache)]
     if refresh:
         args.append("--refresh")
@@ -207,5 +238,6 @@ def downloaded_inputs(request, cache, *, refresh=False):
         print(f"Preparing {source} market inputs for {start} through {end}.", flush=True)
         result = subprocess.run([sys.executable, "-m", f"bess_optimizer.{source}", *args], check=False)
         if result.returncode:
-            raise RuntimeError(f"The {source} download failed. Check source access or use local archives.")
+            raise BacktestError(f"The {source.upper()} download failed.",
+                                "Open Recent run log for the provider response. For HTTP 401 or 403, check your ESIOS token and access. For missing files or a connection error, retry or use a local archive.")
     return paths

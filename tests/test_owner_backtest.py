@@ -5,18 +5,45 @@ from datetime import date, timedelta
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from zipfile import ZipFile
 
 import numpy as np
 import pandas as pd
 from streamlit.testing.v1 import AppTest
 
 from bess_optimizer.dispatch import Battery, TradingCosts, make_solver
+from bess_optimizer.five_market_benchmark import BenchmarkSolution
 from bess_optimizer.market import Market
+from bess_optimizer.pilot.backtest_dashboard import metric_interval, money
+from bess_optimizer.pilot.backtest_errors import BacktestError, describe_error
 from bess_optimizer.pilot.backtest_inputs import BacktestRequest, calendar_window, downloaded_inputs, eligible_windows
-from bess_optimizer.pilot.backtest_run import cash_screened_dispatch, portfolio_metrics
+from bess_optimizer.pilot.backtest_markets import TradeSessions
+from bess_optimizer.pilot.backtest_run import cash_screened_dispatch, hindsight_cash, portfolio_metrics
 
 
 class OwnerBacktestTest(unittest.TestCase):
+    def test_continuous_archive_requires_both_sessions_and_rejects_conflicting_copies(self):
+        day = pd.Timestamp("2026-07-18")
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with ZipFile(root / "trades_202607.zip", "w") as archive:
+                archive.writestr("trades_20260717.1", "previous")
+                archive.writestr("trades_20260718.1", "current")
+            sessions = TradeSessions(root)
+            self.assertTrue(sessions.available(day))
+            self.assertFalse(sessions.available(day + timedelta(days=1)))
+            with sessions.open(day) as contents:
+                self.assertEqual(contents.read(), b"current")
+            with ZipFile(root / "trades_other.zip", "w") as archive:
+                archive.writestr("trades_20260718.1", "conflict")
+            with self.assertRaises(BacktestError) as error:
+                TradeSessions(root)
+            self.assertIn("one official copy", describe_error(error.exception)[1])
+
+    def test_summary_displays_complete_euro_range_and_collapses_identical_percentages(self):
+        self.assertEqual(metric_interval(3274.13, 3275.62, money), "€3,274.13 to €3,275.62")
+        self.assertEqual(metric_interval(68.1905, 68.2217, lambda n: f"{n:.1f}%"), "68.2%")
+
     def test_delivery_calendar_uses_clock_change_and_last_auction_products(self):
         first = date(2026, 10, 25)
         next_day = first + timedelta(days=1)
@@ -61,6 +88,22 @@ class OwnerBacktestTest(unittest.TestCase):
             self.assertEqual(request.planning_end, request.end + timedelta(days=1))
             self.assertTrue(request.inputs["auctions"].is_absolute())
 
+    def test_market_picker_explains_the_missing_optional_archive(self):
+        with TemporaryDirectory() as temporary:
+            dashboard = Path(__file__).resolve().parents[1] / "bess_optimizer/pilot/dashboard.py"
+            app = AppTest.from_file(str(dashboard), default_timeout=20)
+            with patch.object(sys, "argv", [str(dashboard), "--workspace", temporary]):
+                app.run()
+                scope = next(field for field in app.selectbox if field.label == "Markets to replay")
+                self.assertEqual(len(scope.options), 5)
+                scope.set_value("all_markets").run()
+                self.assertTrue(any("ESIOS offer curves" in field.label for field in app.text_input))
+                next(field for field in app.text_input if field.label.startswith("OMIE trade ZIP")).set_value("")
+                next(button for button in app.button if button.label == "Run backtest").click().run()
+            self.assertFalse(app.exception)
+            self.assertIn("Continuous intraday needs a trade archive", app.error[0].value)
+            self.assertTrue(any("OMIE trades ZIP" in info.value for info in app.info))
+
     def test_downloads_start_at_training_and_include_following_day(self):
         settings = {"version": 1, "asset_name": "Example", "scope": "day_ahead", "history_start": "2026-02-01",
                     "train_end": "2026-05-31", "start": "2026-07-18", "end": "2026-07-19",
@@ -92,6 +135,17 @@ class OwnerBacktestTest(unittest.TestCase):
         self.assertEqual(metrics["gap_eur"], 75.)
         self.assertEqual(metrics["worst_10pct_daily_mean_eur"], -50.)
         self.assertEqual(metrics["loss_days"], 1)
+
+    def test_reference_floor_preserves_verified_cash_and_full_bound(self):
+        day = pd.Timestamp("2026-07-23")
+        primary = BenchmarkSolution(30., 100., market_cash={"DA": 30.})
+        strategy = {"DA": 60., "Continuous": -5.}
+        self.assertEqual(hindsight_cash(primary, strategy, day), (strategy, 100., "Audited strategy schedule"))
+        restricted = BenchmarkSolution(75., 80., market_cash={"DA": 65., "IDA1": 10.})
+        self.assertEqual(hindsight_cash(primary, strategy, day, restricted),
+                         (restricted.market_cash, 100., "Hindsight with continuous orders switched off"))
+        with self.assertRaisesRegex(RuntimeError, "excludes a verified schedule"):
+            hindsight_cash(primary, {"DA": 110.}, day)
 
     def test_settlement_prices_cannot_change_cash_screen_dispatch(self):
         day = pd.Timestamp("2026-07-18")

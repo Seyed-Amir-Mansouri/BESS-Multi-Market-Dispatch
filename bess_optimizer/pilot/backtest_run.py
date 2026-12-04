@@ -7,16 +7,19 @@ from time import perf_counter
 import numpy as np
 import pandas as pd
 
-from bess_optimizer.auction_stack import STACK_LABELS, fit_auction, replay_auction_day
+from bess_optimizer.auction_stack import fit_auction
 from bess_optimizer.day_ahead_horizon import forward_forecast
 from bess_optimizer.dispatch import battery_for_delivery, make_solver, solve_dispatch
-from bess_optimizer.five_market_benchmark import TradingBatch, auction_opportunities, replay_market_cash, solve_benchmark
+from bess_optimizer.five_market_benchmark import check_continuous_fills, replay_market_cash, solve_benchmark
 from bess_optimizer.forecast import fit_forecast
 from bess_optimizer.market import Market
 from bess_optimizer.omie import atomic_write
+from bess_optimizer.rolling_continuous import recovery_history, recovery_premiums
 from bess_optimizer.settlement import metered_charges, wear_charges
 
-from .backtest_inputs import BacktestRequest, ONE_DAY, calendar_window, downloaded_inputs, eligible_windows, inspect_request, load_inputs
+from .backtest_errors import BacktestError, describe_error
+from .backtest_inputs import BacktestRequest, MARKET_SCOPES, ONE_DAY, calendar_window, downloaded_inputs, eligible_windows, inspect_request, load_inputs
+from .backtest_markets import capacity_forecasts, capacity_history, energy_replay, market_coverage, reserve_replay, trade_reference
 
 POLICY = "Cash-screened two-day dispatch"
 CASH_BUDGET_EUR_MWH = 12.50
@@ -24,6 +27,7 @@ SCENARIOS = 32
 RECOVERY_PERIODS = 8
 REFERENCE_SECONDS_PER_DAY = 15
 RISK_WEIGHT = 0.10
+CASH_TOLERANCE_EUR = .02
 
 
 def write_json(path, data):
@@ -92,6 +96,10 @@ def verify_delivery(rows, battery, recovery):
     buy, sell = rows.imported_mwh.to_numpy(), rows.exported_mwh.to_numpy()
     soc = battery.initial_soc_mwh + np.cumsum(buy * battery.charge_efficiency - sell / battery.discharge_efficiency)
     deviation = sell - buy - rows.scheduled_mwh.to_numpy()
+    activation = "delivered_up_mwh" in rows
+    if activation:
+        # Capacity activation can charge and discharge at different moments in the same quarter.
+        deviation -= (rows.delivered_up_mwh - rows.delivered_down_mwh).to_numpy()
     tol = 1e-6
     if (not np.isfinite(rows[["net_eur", "soc_mwh", "scheduled_mwh"]]).all().all()
             or not np.allclose(soc, rows.soc_mwh, atol=tol, rtol=0)
@@ -99,22 +107,51 @@ def verify_delivery(rows, battery, recovery):
             or np.abs(deviation[:recovery]).max(initial=0.) > tol
             or max(buy.max() - battery.import_mw / 4, sell.max() - battery.export_mw / 4) > tol
             or min(buy.min(), sell.min(), soc.min()) < -tol or soc.max() > battery.usable_mwh + tol
-            or np.minimum(buy, sell).max() > tol or abs(soc[-1] - battery.target_soc_mwh) > tol):
+            or (not activation and np.minimum(buy, sell).max() > tol)
+            or abs(soc[-1] - battery.target_soc_mwh) > tol):
         raise RuntimeError(f"Delivery failed the power, inventory or recovery check on {rows.date.iat[0]:%Y-%m-%d}")
     charges = rows[["grid_charge_eur", "energy_tax_eur", "wear_eur", "final_import_fee_eur"]].sum().sum()
-    if abs(replay_market_cash(rows)["Battery costs"] + charges) > .005:
+    if abs(settled_cash(rows)["Battery costs"] + charges) > .005:
         raise RuntimeError(f"Market cash does not reconcile with metered battery costs on {rows.date.iat[0]:%Y-%m-%d}")
 
 
+def settled_cash(rows):
+    return replay_market_cash(rows, capacity_eur=rows["capacity_eur"].sum() if "capacity_eur" in rows else 0.,
+                              activation_eur=rows["activation_eur"].sum() if "activation_eur" in rows else 0.)
+
+
+def hindsight_cash(primary, verified_strategy_cash, day, restricted=None):
+    """Keep the strongest audited feasible schedule and the full market upper bound."""
+    candidates = []
+    if primary.market_cash is not None:
+        source = "Day-ahead fallback" if primary.used_day_ahead_fallback else "Full-scope hindsight"
+        candidates.append((source, primary.market_cash))
+    if restricted is not None and restricted.market_cash is not None:
+        candidates.append(("Hindsight with continuous orders switched off", restricted.market_cash))
+    candidates.append(("Audited strategy schedule", verified_strategy_cash))
+    source, cash = max(candidates, key=lambda candidate: sum(candidate[1].values()))
+    feasible = sum(cash.values())
+    if feasible > primary.upper_eur + CASH_TOLERANCE_EUR:
+        raise RuntimeError(f"The hindsight upper bound excludes a verified schedule on {day:%Y-%m-%d}. Check execution assumptions.")
+    return cash, max(feasible, primary.upper_eur), source
+
+
 def market_report(rows, reference, markets):
-    actual = replay_market_cash(rows)
-    volume = {"DA": ((rows.da_scheduled_mwh if "da_scheduled_mwh" in rows else rows.scheduled_mwh).abs().sum())}
-    for market in markets[1:]:
-        volume[market] = rows[f"{market.lower()}_filled_mwh"].abs().sum()
+    actual = settled_cash(rows)
+    da = rows.da_scheduled_mwh if "da_scheduled_mwh" in rows else rows.scheduled_mwh
+    volume = {"DA": da.abs().sum()}
+    for market in ("IDA1", "IDA2", "IDA3", "Continuous"):
+        field = f"{market.lower()}_filled_mwh"
+        if field in rows:
+            volume[market] = rows[field].abs().sum()
+    if "aFRR energy" in markets:
+        volume["aFRR energy"] = rows.reindex(columns=["delivered_up_mwh", "delivered_down_mwh"]).sum().sum()
+    reserve = rows.reindex(columns=["reserve_up_mw", "reserve_down_mw"]).sum().sum() / 4
     return [{"market": market, "strategy_eur": actual[market], "reference_eur": reference[market],
              "reference_minus_strategy_eur": reference[market] - actual[market],
              "traded_mwh": float(volume[market]) if market in volume else None,
-             "capture_pct": 100 * actual[market] / reference[market] if reference[market] > .005 and market in volume else None}
+             "reserved_mw_hours": float(reserve) if market == "aFRR capacity" else None,
+             "capture_pct": 100 * actual[market] / reference[market] if reference[market] > .005 and market in markets else None}
             for market in (*markets, "Imbalance", "Battery costs")]
 
 
@@ -132,6 +169,7 @@ def portfolio_metrics(rows):
 def run(request_path, output, cache=None, *, prepare_only=False, refresh_data=False):
     request = BacktestRequest.parse(json.loads(request_path.read_text(encoding="utf-8-sig")), request_path.parent)
     output.mkdir(parents=True, exist_ok=False)
+    phase = "preparing"
     try:
         write_json(output / "status.json", {"phase": "preparing"})
         started = perf_counter()
@@ -141,27 +179,44 @@ def run(request_path, output, cache=None, *, prepare_only=False, refresh_data=Fa
         )
         frames, fingerprints = load_inputs(paths, request)
         calendar = calendar_window(*frames[:2], request.scope)
+        dates = pd.date_range(request.start, request.end)
+        calendar, evidence, trades, reserve = market_coverage(
+            calendar, request.scope, dates, trades_path=request.trades, reserve_prices=request.reserve_prices,
+            reserve_curves=request.reserve_curves, reserve_activation=request.reserve_activation,
+        )
         coverage = eligible_windows(calendar)
         atomic_write(output / "coverage.csv", coverage.to_csv(index=False).encode())
+        if len(evidence.columns):
+            atomic_write(output / "market_coverage.csv", evidence.reindex(dates).rename_axis("date").to_csv().encode())
+        history, train, calibration, audit = inspect_request(frames, request, calendar)
+        if reserve is not None and not reserve.curves:
+            raise BacktestError("None of the selected dates has verified aFRR coverage.",
+                                "Review the market coverage table. Choose dates with complete ESIOS records and matched offer curves, or choose a scope without aFRR.")
+        if trades is not None:
+            fingerprints.update(trades.fingerprints(dates))
+        if reserve is not None:
+            fingerprints.update(reserve.fingerprints)
         if prepare_only:
+            if reserve is not None:
+                capacity_history(history, request, reserve)
             write_json(output / "inputs.json", {"paths": {key: str(path) for key, path in paths.items()}, "sha256": fingerprints})
-            inspect_request(frames, request, calendar)
             write_json(output / "status.json", {"phase": "data_ready"})
             return None
-        history, train, calibration, audit = inspect_request(frames, request, calendar)
-        write_json(output / "status.json", {"phase": "running"})
-        report = replay(request, frames, history, train, calibration, audit, output)
+        phase = "running"
+        write_json(output / "status.json", {"phase": phase})
+        report = replay(request, frames, history, train, calibration, audit, output, trades=trades, reserve=reserve)
         report.update(input_paths={key: str(path) for key, path in paths.items()}, input_sha256=fingerprints,
                       runtime_seconds=round(perf_counter() - started, 2))
         write_json(output / "report.json", report)
         write_json(output / "status.json", {"phase": "complete"})
         return report
     except Exception as error:
-        write_json(output / "status.json", {"phase": "failed", "error": str(error)})
+        message, action = describe_error(error, phase=phase)
+        write_json(output / "status.json", {"phase": "failed", "error": message, "action": action})
         raise
 
 
-def replay(request, inputs, history, train, calibration, audit, output):
+def replay(request, inputs, history, train, calibration, audit, output, *, trades=None, reserve=None):
     battery, costs, assumption = request.battery, request.costs, request.auction
     fee = assumption.final_import_fee_eur_mwh
     live = make_solver(request.solver)
@@ -179,14 +234,21 @@ def replay(request, inputs, history, train, calibration, audit, output):
         raise ValueError("The forecast models did not produce finite prices for every planning interval")
     plans = cash_screened_dispatch(planning, estimates, forward, forecast, battery, costs, fee, live, end)
     output_cash, daily, dispatch = [], [], []
-    auction_mode = request.scope == "four_auctions"
-    markets = [market.value for market in Market] if auction_mode else ["DA"]
+    markets = [market.value for market in MARKET_SCOPES[request.scope]]
+    auction_mode = len(markets) > 1
+    if trades is not None:
+        markets.append("Continuous")
+    if reserve is not None:
+        markets.extend(("aFRR capacity", "aFRR energy"))
+    continuous = replace(assumption, quote_buffer_eur_mwh=3.)
     tolerance = min(2., .05 * battery.usable_mwh)
     forecast_scores = {"DA": {"observations": len(test),
                               "median_mae_eur_mwh": float((test.price_eur_mwh - estimates[test.index, 4]).abs().mean())}}
     if auction_mode:
         auctions, esios, gas = inputs
         archive = esios.set_index(pd.to_datetime(esios.delivery_utc, utc=True, format="mixed"))[["imbalance_up", "imbalance_down"]]
+        recovery_inputs = recovery_history(archive, auctions) if trades is not None or reserve is not None else None
+        reserve_forecast = capacity_forecasts(inputs, history, request, reserve) if reserve is not None else None
         stages = {}
         for market in (Market.IDA1, Market.IDA2, Market.IDA3):
             print(f"Fitting {market.value} spreads and fill scenarios.", flush=True)
@@ -203,42 +265,59 @@ def replay(request, inputs, history, train, calibration, audit, output):
             print(f"Replaying {day:%Y-%m-%d} with {live[0]}.", flush=True)
         asset = battery_for_delivery(battery, plan)
         recovery = len(plan)
+        reserve_status = None
+        alternate_eur = None
+        excluded_prints = 0
+        reference_source = "Full-window day-ahead hindsight"
         if auction_mode:
             recovery -= RECOVERY_PERIODS
             timeline = pd.DatetimeIndex(plan.delivery_utc)
             rows = plan.join(archive, on="delivery_utc", validate="one_to_one").reset_index(drop=True)
             prices, up, down = (rows[column].to_numpy() for column in ("price_eur_mwh", "imbalance_up", "imbalance_down"))
-            settled = list(replay_auction_day(rows, stages, day, asset, costs, assumption, live, RISK_WEIGHT,
-                                             tolerance, recovery_start=recovery))[-1]
-            if settled.strategy.iat[0] != STACK_LABELS[-1]:
-                raise RuntimeError("The auction replay stopped before IDA3")
+            tape, joint = {}, None
+            if trades is not None:
+                tape, excluded_prints = trades.read(day, timeline)
+            premiums = recovery_premiums(recovery_inputs, day) if tape else np.zeros(2)
+            settled, orders = energy_replay(rows, day, stages, tape, premiums, asset, request, live, recovery, tolerance, continuous)
+            if reserve is not None:
+                if day in reserve.curves:
+                    settled, orders, joint, reserve_status, alternate_eur = reserve_replay(
+                        day, rows, stages, tape, premiums, asset, request, live, recovery, tolerance, continuous,
+                        settled, orders, recovery_inputs, reserve, reserve_forecast,
+                    )
+                else:
+                    reserve_status = reserve.available.at[day]
             planned = settled.assign(da_scheduled_mwh=plan.scheduled_mwh.to_numpy())
-            batches = []
-            for market, days in stages.items():
-                stage = days[day]
-                opportunities = auction_opportunities(stage, timeline, asset, assumption)
-                if opportunities:
-                    publication = stage[0].ida_published_at
-                    result_time = publication.max() if publication.notna().all() else pd.NaT
-                    batches.append(TradingBatch(stage[0].gate.iat[0], opportunities, market.value, result_time))
+            batches, order_frame = trade_reference(day, timeline, rows, stages, tape, asset, request, continuous, orders)
+            if order_frame is not None:
+                check_continuous_fills(day, timeline, rows, planned, batches, order_frame, continuous.fee_eur_mwh)
+            verify_delivery(planned, asset, recovery)
+            actual_cash = settled_cash(planned)
             reference = solve_benchmark(prices, up, down, batches, recovery, tolerance, asset, costs, fee,
-                                        reference_solver, fallback_solver=live)
-            benchmark_cash, upper = reference.market_cash, reference.upper_eur
-            if benchmark_cash is None:
-                raise RuntimeError(f"No feasible hindsight comparison for {day:%Y-%m-%d}")
+                                        reference_solver, fallback_solver=live, joint_reserve=joint)
+            restricted = None
+            auctions_only = tuple(batch for batch in batches if batch.market != "Continuous")
+            if (len(auctions_only) < len(batches)
+                    and (reference.feasible_eur is None or reference.feasible_eur < sum(actual_cash.values()))):
+                # Zero continuous orders are also feasible in the full model. The extra solve
+                # improves the feasible schedule without weakening the full-scope bound.
+                restricted = solve_benchmark(prices, up, down, auctions_only, recovery, tolerance, asset, costs, fee,
+                                             reference_solver, fallback_solver=live, joint_reserve=joint)
+            benchmark_cash, upper, reference_source = hindsight_cash(reference, actual_cash, day, restricted)
         else:
             planned = plan
+            verify_delivery(planned, asset, recovery)
             benchmark_cash = replay_market_cash(hindsight.get_group(day))
             upper = sum(benchmark_cash.values())
-        verify_delivery(planned, asset, recovery)
         label = day.date().isoformat()
         output_cash.extend({"date": label, **entry} for entry in market_report(planned, benchmark_cash, markets))
         actual = float(planned.net_eur.sum())
-        if auction_mode and actual > upper + .02:
-            raise RuntimeError(f"The strategy exceeds the hindsight bound on {label}. Check execution assumptions.")
         daily.append({"date": label, "strategy_eur": actual, "reference_eur": sum(benchmark_cash.values()),
                       "reference_upper_eur": upper, "opening_soc_mwh": asset.initial_soc_mwh,
                       "closing_soc_mwh": asset.target_soc_mwh, "discharged_mwh": float(planned.exported_mwh.sum()),
+                      "reference_schedule": reference_source,
+                      "continuous_excluded_prints": excluded_prints, "afrr_status": reserve_status,
+                      "export_first_strategy_eur": alternate_eur if alternate_eur is not None else actual,
                       "used_original_forward": bool(planned.used_original_forward.iat[0])})
         dispatch.append(planned)
 
@@ -249,7 +328,7 @@ def replay(request, inputs, history, train, calibration, audit, output):
     metrics = portfolio_metrics(daily)
     if metrics["strategy_eur"] > metrics["reference_upper_eur"] + .02:
         raise RuntimeError("The strategy exceeds the full reference bound")
-    market = market_daily.groupby("market", sort=False)[["strategy_eur", "reference_eur", "traded_mwh"]].sum(min_count=1)
+    market = market_daily.groupby("market", sort=False)[["strategy_eur", "reference_eur", "traded_mwh", "reserved_mw_hours"]].sum(min_count=1)
     market["reference_minus_strategy_eur"] = market.reference_eur - market.strategy_eur
     market["capture_pct"] = (100 * market.strategy_eur / market.reference_eur).where(
         market.reference_eur.gt(.005) & market.index.isin(markets))
@@ -267,6 +346,10 @@ def replay(request, inputs, history, train, calibration, audit, output):
             "reference": "Daily hindsight with the strategy’s overnight charge handoffs" if auction_mode
             else "Full-window day-ahead perfect foresight",
             "reference_time_limit_seconds_per_day": REFERENCE_SECONDS_PER_DAY if auction_mode else None,
+            "reference_schedule_counts": daily.reference_schedule.value_counts().to_dict(),
             "recovery_periods": RECOVERY_PERIODS if auction_mode else 0,
             "auction_terminal_tolerance_mwh": tolerance if auction_mode else None,
+            "afrr_eligible_days": len(reserve.curves) if reserve is not None else None,
+            "afrr_awarded_days": int(daily.afrr_status.eq("Capacity awarded").sum()) if reserve is not None else None,
+            "continuous_days": len(daily) if trades is not None else None,
             "publication_audit": audit, "second_day_publication_audit": forward_audit, "forecast_scores": forecast_scores}
