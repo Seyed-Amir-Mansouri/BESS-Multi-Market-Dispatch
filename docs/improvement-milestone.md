@@ -113,6 +113,22 @@ next forecast comparison should measure the value of the second-day forecast
 and carried charge, with the first-day forecast and execution model held fixed.
 The [prospective window](pilot-validation-plan.md) stays sealed for that review.
 
+## Milestone 5: second-day forecast alignment (complete)
+
+The [second-day study](forward-horizon-results.md) changed the forward price
+curve with the first-day forecast, execution policy and costs fixed. Aligning
+the two forecast levels added EUR 56,039.45 across the annual auctions and
+EUR 5,348.07 in the combined summer market replay under each activation order.
+It improved 11 of 12 auction months. Annual worst-decile daily cash fell by
+EUR 84.28. A common forecast-based inventory mark improved the marked tail,
+which identifies cash timing as a consideration for the owner. The raw daily
+cash threshold stays in force for the prospective selection.
+
+The recent residual correction lowered price MAE and reduced profits. The
+realized second-day input also reduced day-ahead profits with the original
+first-day forecast still in place. The evidence supports testing the forecast
+level relationship and its effect on cash before adding new predictor inputs.
+
 Rebuild the report from the saved verified blocks:
 
 ```powershell

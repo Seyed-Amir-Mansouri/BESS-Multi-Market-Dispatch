@@ -7,11 +7,13 @@ import numpy as np
 import pandas as pd
 
 from bess_optimizer.auction_holdout import fingerprint
+from bess_optimizer.dispatch import Battery, TradingCosts
 from bess_optimizer.five_market_benchmark import MARKET_CASH_FIELDS
 from bess_optimizer.omie import atomic_write
 from experiments.forecast_calibration_report import collect, monthly_and_market_cash, performance_by_condition, summary
 from experiments.forward_horizon_prepare import CALIBRATION, DIAGNOSTIC, PLAN, ROOT
 from experiments.forward_horizon_replay import load_dispatch
+from experiments.recovery_budget_report import tail_mean
 
 
 def collect_forward(mode, baseline):
@@ -76,6 +78,33 @@ def historical_passes(result):
             and cases.gain_eur.gt(.02).all() and cases.worst_decile_gain_eur.ge(-.02).all()]
 
 
+def liquidity_diagnostic(parts):
+    folder = ROOT / "prepared"
+    manifest = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
+    if fingerprint(folder / "gate_audit.csv") != manifest["files"]["gate_audit.csv"]:
+        raise ValueError("The archived forward-curve level corrections changed")
+    shift = pd.read_csv(folder / "gate_audit.csv").set_index("date").forward_aligned_shift
+    da = load_dispatch(("current",), "annual")["current"]
+    points = pd.Series({day.date().isoformat(): rows.q50.median() for day, rows in da.items()}).sort_index()
+    settings = json.loads((CALIBRATION / "prepared/settings.json").read_text(encoding="utf-8"))
+    efficiency = Battery(**settings["battery"]).discharge_efficiency
+    costs = TradingCosts(**settings["costs"]).marginal_export_eur_mwh
+    # For closing day D use the frozen forward median of its second delivery day.
+    marks = ((points - shift) - costs) * efficiency
+    closing_mark = marks.shift(-1).ffill()
+    outcomes = []
+    for data in parts:
+        for (variant, order), rows in data.groupby(["variant", "export_first"], sort=True):
+            rows = rows.set_index("date").sort_index()
+            adjusted = rows.net_eur + rows.closing_soc_mwh * closing_mark.reindex(rows.index) - rows.opening_soc_mwh * marks.reindex(rows.index)
+            if not np.isfinite(adjusted).all():
+                raise ValueError("The diagnostic requires a common forward inventory mark on every delivery date")
+            outcomes.append({"mode": rows["mode"].iat[0], "variant": variant, "export_first": order,
+                             "cash_worst_decile_eur": tail_mean(rows.net_eur), "marked_worst_decile_eur": tail_mean(adjusted),
+                             "window_inventory_value_eur": float(adjusted.sum() - rows.net_eur.sum())})
+    return pd.DataFrame(outcomes)
+
+
 def main():
     plan = json.loads(PLAN.read_text(encoding="utf-8"))
     parts = []
@@ -87,6 +116,7 @@ def main():
     monthly, markets = monthly_and_market_cash(data)
     conditions = performance_by_condition(*parts)
     carry = pd.DataFrame([row for period in ("annual", "summer") for row in charge_changes(period, plan["variants"])])
+    liquidity = liquidity_diagnostic(parts)
     folder = ROOT / "prepared"
     prepared = json.loads((folder / "manifest.json").read_text(encoding="utf-8"))
     if fingerprint(folder / "forecast_scores.csv") != prepared["files"]["forecast_scores.csv"]:
@@ -117,6 +147,9 @@ def main():
         lines.append(f"| {row.mode} | {row.variant} | {row.export_first} | {row.net_eur:,.2f} | {row.gain_eur:+,.2f} | "
                      f"{row.worst_decile_eur:,.2f} | {row.better_months} / {row.worse_months} | {row.seconds:,.1f} |")
     lines += ["", f"Variants passing both historical net-profit and worst-decile checks are **{others}**.", "",
+              "The [liquidity diagnostic](forward-horizon-results-liquidity.csv) credits carried charge at the common frozen "
+              "forward median less marginal export costs and adjusted for discharge efficiency. The final annual mark carries "
+              "forward the previous available median. The diagnostic explains cash timing. Qualification uses the delivered cash tail.", "",
               "The [registered plan](forward-horizon-plan.json) keeps these comparisons on development windows. "
               "The [monthly results](forward-horizon-results-monthly.csv) and [market cash](forward-horizon-results-markets.csv) "
               "show the distribution of gains. The [market conditions](forward-horizon-results-conditions.csv) use realized "
@@ -125,7 +158,7 @@ def main():
     output = Path("docs/forward-horizon-results.md")
     atomic_write(output, "\n".join(lines).encode("utf-8"))
     for suffix, frame in (("", result), ("-forward", da), ("-monthly", monthly), ("-markets", markets),
-                          ("-conditions", conditions), ("-carry", carry)):
+                          ("-conditions", conditions), ("-carry", carry), ("-liquidity", liquidity)):
         atomic_write(output.with_name(f"{output.stem}{suffix}.csv"), frame.to_csv(index=False).encode())
     print(result[["mode", "variant", "export_first", "net_eur", "gain_eur", "worst_decile_gain_eur"]].to_string(index=False), flush=True)
 

@@ -1,0 +1,9 @@
+period,variant,handoffs,handoffs_changed,mean_absolute_change_mwh,mean_signed_change_mwh
+annual,current,364,0,0.0,0.0
+annual,forward_aligned,364,166,11.192813765182187,-8.665991902834007
+annual,forward_recent,364,145,8.835200983227299,0.051800173510699994
+annual,forward_realized_diagnostic,364,241,16.950874783111626,2.5282316367842697
+summer,current,61,0,0.0,0.0
+summer,forward_aligned,61,19,8.015746333045728,-7.394521138912856
+summer,forward_recent,61,30,13.727566867989646,12.570966350301985
+summer,forward_realized_diagnostic,61,47,25.961820534943914,23.51143226919758
