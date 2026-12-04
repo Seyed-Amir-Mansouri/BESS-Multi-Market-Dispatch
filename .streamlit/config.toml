@@ -11,3 +11,6 @@ address = "127.0.0.1"
 
 [browser]
 gatherUsageStats = false
+
+[logger]
+hideWelcomeMessage = true
