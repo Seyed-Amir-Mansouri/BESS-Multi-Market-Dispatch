@@ -106,14 +106,23 @@ def run(args):
     plan = json.loads(PLAN.read_text(encoding="utf-8"))
     dates = plan["joint_validation_dates" if args.mode == "all_markets" else "annual_dates"]
     settings, stages, _ = load_prepared()
-    replay = collect(args.mode, *dates)
-    paired = replay.loc[replay.export_first.eq(args.export_first)]
-    control = paired.loc[paired.variant.eq("current")].set_index("date")
-    source = {str(path): fingerprint(path) for path in sorted((ROOT / args.mode).glob("*/daily.csv"))}
+    references = [CONTROL_ROOT / block / "daily.csv" for block in BLOCKS]
+    published = pd.concat([pd.read_csv(path) for path in references], ignore_index=True)
+    control = published.loc[published["mode"].eq(args.mode) & published.export_first.eq(args.export_first)
+                            & published.date.between(*dates)].rename(columns={"strategy_eur": "net_eur"}).set_index("date").sort_index()
+    if not pd.DatetimeIndex(pd.to_datetime(control.index)).equals(pd.date_range(*dates)):
+        raise ValueError("The published control is missing matched dates")
+    if not args.prepare:
+        replay = collect(args.mode, *dates)
+        paired = replay.loc[replay.export_first.eq(args.export_first)]
+        reproduced = paired.loc[paired.variant.eq("current")].set_index("date").sort_index()
+        if not np.allclose(reproduced.net_eur, control.net_eur, atol=.02, rtol=0):
+            raise ValueError("The replay does not reproduce the reference's published control")
     output = ROOT / "reference" / f"{args.mode}_{args.export_first}"
     output.mkdir(parents=True, exist_ok=True)
     contract = {"mode": args.mode, "export_first": args.export_first, "dates": dates, "seconds": args.seconds,
-                "block_days": args.block_days, "replays": source, "code_sha256": fingerprint(Path(__file__)),
+                "block_days": args.block_days, "published_control": {str(path): fingerprint(path) for path in references},
+                "code_sha256": fingerprint(Path(__file__)),
                 "prepared_manifest_sha256": fingerprint(ROOT / "prepared" / "manifest.json"),
                 "prepared_audit_sha256": fingerprint(ROOT / "prepared" / "audit.json")}
     manifest = output / "manifest.json"
@@ -126,6 +135,9 @@ def run(args):
     costs = TradingCosts(**settings["costs"])
     report = compare(days, args.block_days, (0., battery.usable_mwh), battery, costs, fee, 2., solver,
                      checkpoint=output / "blocks.csv")
+    if args.prepare:
+        print(f"Prepared {len(report)} verified hindsight blocks through {dates[1]}", flush=True)
+        return
     nets = paired.groupby("variant").net_eur.sum()
     lower = max(report.hindsight_feasible_eur.sum(), nets.max())
     upper = report.priced_upper_eur.sum()
@@ -133,13 +145,15 @@ def run(args):
         raise RuntimeError("The rebuilt linked reference excludes a verified strategy")
     write_json(output / "report.json", {"dates": dates, "opening_mwh": days[0].opening_mwh,
                "closing_mwh": days[-1].closing_mwh, "days": len(days), "hindsight_feasible_eur": float(lower),
-               "hindsight_upper_eur": float(max(lower, upper)), "quote_scope": "Union of the registered calibration variants"})
+               "hindsight_upper_eur": float(max(lower, upper)), "quote_scope": "Union of the registered calibration variants",
+               "replays": {str(path): fingerprint(path) for path in sorted((ROOT / args.mode).glob("*/daily.csv"))}})
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("auctions", "all_markets"), required=True)
     parser.add_argument("--export-first", action="store_true")
+    parser.add_argument("--prepare", action="store_true", help="Solve reference blocks while the strategy replay runs")
     parser.add_argument("--block-days", type=int, default=7)
     parser.add_argument("--seconds", type=float, default=8.)
     args = parser.parse_args()

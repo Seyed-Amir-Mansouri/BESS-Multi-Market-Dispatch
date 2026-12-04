@@ -25,12 +25,20 @@ def collect(mode, first, last):
         for name, digest in manifest["code"].items():
             if fingerprint(Path(name)) != digest:
                 raise ValueError(f"Replay source changed: {name}")
-        frames.append(pd.read_csv(path))
+        for name, digest in manifest.get("references", {}).items():
+            if fingerprint(Path(name)) != digest:
+                raise ValueError(f"Published replay control changed: {name}")
+        block = pd.read_csv(path)
+        actual_days = pd.DatetimeIndex(pd.to_datetime(block.date.unique())).sort_values()
+        if not actual_days.equals(pd.date_range(manifest["start"], manifest["end"])) or not block["mode"].eq(mode).all():
+            raise ValueError(f"The checkpoint does not cover its registered dates and mode: {path.parent.name}")
+        frames.append(block)
     if not frames:
         raise ValueError(f"The {mode} replays have not completed")
     data = pd.concat(frames, ignore_index=True).sort_values(["date", "variant", "export_first"])
     if (data.duplicated(["date", "variant", "export_first"]).any() or not data.verified.eq(True).all()
-            or set(data.variant.unique()) != set(VARIANTS) or not np.isfinite(data.net_eur).all()):
+            or set(data.variant.unique()) != set(VARIANTS)
+            or not np.isfinite(data[["net_eur", "opening_soc_mwh", "closing_soc_mwh"]]).all().all()):
         raise ValueError("Only unique verified registered variants may be reported")
     orders = (False,) if mode == "auctions" else (False, True)
     for (variant, order), rows in data.groupby(["variant", "export_first"]):
@@ -77,16 +85,20 @@ def summary(data):
             rows = rows.set_index("date").sort_index()
             gains = rows.net_eur - control.net_eur
             monthly = gains.groupby(gains.index.str[:7]).sum()
+            worst_decile = tail_mean(rows.net_eur)
             output.append({"mode": rows["mode"].iat[0], "variant": variant, "export_first": bool(order),
                 "days": len(rows), "net_eur": float(rows.net_eur.sum()), "gain_eur": float(gains.sum()),
                 "gain_percent": 100 * float(gains.sum()) / float(control.net_eur.sum()),
-                "worst_day_eur": float(rows.net_eur.min()), "worst_decile_eur": tail_mean(rows.net_eur),
+                "worst_day_eur": float(rows.net_eur.min()), "worst_decile_eur": worst_decile,
+                "worst_decile_gain_eur": worst_decile - tail_mean(control.net_eur),
+                "losing_days": int(rows.net_eur.lt(0.).sum()), "weaker_days": int(gains.lt(-.01).sum()),
                 "better_months": int(monthly.gt(.01).sum()), "worse_months": int(monthly.lt(-.01).sum()),
                 "best_month": monthly.idxmax(), "best_month_gain_eur": float(monthly.max()),
                 "weakest_month": monthly.idxmin(), "weakest_month_gain_eur": float(monthly.min()),
                 "corrective_mwh": float(rows.corrective_mwh.sum()), "seconds": float(rows.seconds.sum()),
                 "auction_turnover_mwh": float(rows.auction_turnover_mwh.sum()),
                 "discharged_mwh": float(rows.discharged_mwh.sum()),
+                "afrr_awarded_days": int(rows.reserve_status.eq("awarded").sum()) if "reserve_status" in rows else None,
                 "published_control_eur": float(rows.published_control_eur.sum())})
     return pd.DataFrame(output)
 

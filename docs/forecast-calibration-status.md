@@ -60,15 +60,20 @@ receipts, activation receipts and metered costs.
 The linked references combine the registered quote opportunities under a
 common calendar and window charge. They report feasible profit and a solver
 upper bound. Small linked auction and reserve-eligible smoke cases verified both
-the feasible schedule and the bound.
+the feasible schedule and the bound. Add `--prepare` to solve and checkpoint
+links alongside the strategy replays. Use the same command without `--prepare`
+after the strategy results finish to verify the shared reference against them.
 
-Reproduce the matched summer one-day baseline in two disjoint blocks. The first
+Reproduce the annual one-day auction baseline to recover the full market
+cash ledger and replay runtime. Run the summer one-day baseline in two disjoint blocks. The first
 and last delivery dates use the two-day control's window opening and closing
 charge. Interior dates use the original one-day schedule and reproduce its
 settled net cash. Run the cross-policy report after the replay and hindsight
 files are complete.
 
 ```powershell
+.\.venv\Scripts\python.exe -m experiments.forecast_calibration_one_day_auctions --start 2025-11-01 --end 2026-04-30
+.\.venv\Scripts\python.exe -m experiments.forecast_calibration_one_day_auctions --start 2026-05-01 --end 2026-10-31
 .\.venv\Scripts\python.exe -m experiments.forecast_calibration_one_day --start 2026-07-01 --end 2026-07-31
 .\.venv\Scripts\python.exe -m experiments.forecast_calibration_one_day --start 2026-08-01 --end 2026-08-31
 .\.venv\Scripts\python.exe -m experiments.forecast_calibration_comparison

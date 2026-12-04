@@ -41,17 +41,23 @@ def main(argv=None):
     status.add_argument("--as-of", help="Check against a historical time with UTC offset")
     dashboard = commands.add_parser("dashboard", help="Open a local schedule and cash dashboard")
     dashboard.add_argument("--plan", type=Path, required=True)
+    dashboard.add_argument("--portfolio", type=Path, help="Verified historical portfolio daily ledger CSV")
     dashboard.add_argument("--port", type=int, default=8502)
     args = parser.parse_args(argv)
     if args.command == "dashboard":
         if not args.plan.is_file():
             parser.error("The schedule file is unavailable")
+        if args.portfolio is not None and not args.portfolio.is_file():
+            parser.error("The portfolio ledger is unavailable")
         if not 1 <= args.port <= 65535:
             parser.error("The port must be between 1 and 65535")
         app = Path(__file__).with_name("dashboard.py")
+        files = [str(args.plan.resolve())]
+        if args.portfolio is not None:
+            files.append(str(args.portfolio.resolve()))
         return subprocess.call([sys.executable, "-m", "streamlit", "run", str(app),
                                 "--server.address=127.0.0.1", f"--server.port={args.port}",
-                                "--browser.gatherUsageStats=false", "--", str(args.plan.resolve())])
+                                "--browser.gatherUsageStats=false", "--", *files])
     try:
         if args.command == "plan":
             distinct_output(args.output, (args.asset_config, args.forecast))

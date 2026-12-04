@@ -10,6 +10,7 @@ from unittest.mock import patch
 import pandas as pd
 from streamlit.testing.v1 import AppTest
 
+from bess_optimizer.five_market_benchmark import MARKET_CASH_FIELDS
 from bess_optimizer.market import Market
 from bess_optimizer.pilot.schedule import plan_status, read_schedule
 
@@ -58,14 +59,23 @@ class OwnerPilotTest(unittest.TestCase):
             self.assertEqual(review.returncode, 0, review.stderr)
             self.assertAlmostEqual(pd.read_csv(settled).shadow_net_eur.sum(), plan["expected_net_eur"])
 
+            portfolio = target / "portfolio.csv"
+            records = [{**{f"cash_{market}": 0. for market in MARKET_CASH_FIELDS}, "date": day,
+                        "mode": "all_markets", "variant": "current", "export_first": False, "verified": True,
+                        "net_eur": net, "cash_DA": net}
+                       for day, net in (("2026-10-24", -20.), ("2026-10-25", 100.))]
+            pd.DataFrame(records).to_csv(portfolio, index=False)
             dashboard = Path(__file__).resolve().parents[1] / "bess_optimizer/pilot/dashboard.py"
             app = AppTest.from_file(str(dashboard), default_timeout=20)
-            with patch.object(sys, "argv", [str(dashboard), str(plan_path)]):
+            with patch.object(sys, "argv", [str(dashboard), str(plan_path), str(portfolio)]):
                 app.run()
             self.assertEqual(len(app.exception), 0)
             self.assertEqual(app.metric[0].label, "Forecast net profit")
             self.assertEqual(len(app.dataframe[0].value), 100)
             self.assertIn("auction gate has closed", app.warning[0].value)
+            self.assertEqual(app.tabs[1].label, "Portfolio replay")
+            self.assertEqual(app.metric[4].value, "€80.00")
+            self.assertEqual(app.metric[6].value, "€-20.00")
 
             before_failure = plan_path.read_bytes()
             stale = subprocess.run([*command, "--max-forecast-age-hours", "0.5"], capture_output=True, text=True)

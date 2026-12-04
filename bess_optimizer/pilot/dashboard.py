@@ -4,15 +4,15 @@ import json
 import sys
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import streamlit as st
 
+from bess_optimizer.five_market_benchmark import MARKET_CASH_FIELDS
 from bess_optimizer.pilot.schedule import plan_status, read_schedule, settled_plan
 
 
-def main(path):
-    st.set_page_config(page_title="Battery dispatch review", layout="wide")
-    st.title("Battery dispatch review")
+def schedule_review(path):
     try:
         plan = json.loads(path.read_text(encoding="utf-8"))
         schedule = read_schedule(plan)
@@ -62,5 +62,63 @@ def main(path):
             st.download_button("Download modeled settlement CSV", actual.to_csv(index=False), "shadow-settlement.csv", "text/csv")
 
 
+def portfolio_review(path):
+    cash_columns = [f"cash_{market}" for market in MARKET_CASH_FIELDS]
+    keys = ["date", "mode", "variant", "export_first"]
+    try:
+        data = pd.read_csv(path, usecols=[*keys, *cash_columns, "net_eur", "verified"])
+        data["date"] = pd.to_datetime(data.date, format="%Y-%m-%d")
+        if (data.empty or data[keys].isna().any().any() or data.duplicated(keys).any() or not data.verified.eq(True).all()
+                or not data.export_first.isin([True, False]).all()
+                or not np.isfinite(data[[*cash_columns, "net_eur"]]).all().all()
+                or not np.allclose(data[cash_columns].sum(axis=1), data.net_eur, atol=.02, rtol=0)):
+            raise ValueError("Every portfolio case needs unique verified dates and a reconciling market ledger")
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        st.error(f"Portfolio unavailable. {error}")
+        return
+
+    scope, policy, activation = st.columns(3)
+    names = {"auctions": "Day-ahead and IDA1–3", "all_markets": "Combined markets"}
+    mode = scope.selectbox("Market scope", sorted(data["mode"].unique()), format_func=lambda value: names.get(value, value))
+    data = data.loc[data["mode"].eq(mode)]
+    label = {"current": "Current two-day", "one_day": "One-day baseline", "da_recent": "Recent day-ahead calibration",
+             "ida2_recent": "Recent IDA2 calibration", "ida3_recent": "Recent IDA3 calibration", "all_recent": "All recent calibrations"}
+    variants = sorted(data.variant.unique(), key=lambda variant: (variant != "current", variant))
+    strategy = policy.selectbox("Policy", variants, format_func=lambda value: label.get(value, value))
+    data = data.loc[data.variant.eq(strategy)]
+    if data.export_first.nunique() > 1:
+        order = activation.selectbox("Modeled aFRR activation", [False, True], format_func=lambda value: "Export first" if value else "Import first")
+        data = data.loc[data.export_first.eq(order)]
+    data = data.sort_values("date")
+    first, last = data.date.iloc[[0, -1]].dt.strftime("%d %b %Y")
+    st.caption(f"Historical replay · {len(data)} delivery dates · {first} to {last}")
+    values = np.sort(data.net_eur.to_numpy())
+    weights = np.clip(len(values) * .10 - np.arange(len(values)), 0., 1.)
+    net, worst, tail = st.columns(3)
+    net.metric("Net profit", f"€{values.sum():,.2f}")
+    worst.metric("Worst day", f"€{values[0]:,.2f}")
+    tail.metric("Worst 10% of days", f"€{weights @ values / weights.sum():,.2f}")
+    st.subheader("Cumulative net profit (EUR)")
+    st.line_chart(data.assign(cumulative_eur=data.net_eur.cumsum()), x="date", y="cumulative_eur")
+    st.subheader("Contribution by market and cost (EUR)")
+    cash = data[cash_columns].sum().rename_axis("market").rename("net_eur").reset_index()
+    cash["market"] = cash.market.str.removeprefix("cash_")
+    st.bar_chart(cash, x="market", y="net_eur", horizontal=True)
+    st.download_button("Download this replay CSV", data.to_csv(index=False), "portfolio-replay.csv", "text/csv")
+
+
+def main(path, portfolio=None):
+    st.set_page_config(page_title="Battery dispatch review", layout="wide")
+    st.title("Battery dispatch review")
+    if portfolio is None:
+        schedule_review(path)
+        return
+    schedule, replay = st.tabs(["Shadow schedule", "Portfolio replay"])
+    with schedule:
+        schedule_review(path)
+    with replay:
+        portfolio_review(portfolio)
+
+
 if __name__ == "__main__":
-    main(Path(sys.argv[1]))
+    main(Path(sys.argv[1]), Path(sys.argv[2]) if len(sys.argv) > 2 else None)
