@@ -53,8 +53,8 @@ foreach ($block in $blocks) {
 After the historical report has passed its coverage, profit and downside checks, freeze the selected policy before the first gate of the [reserved delivery window](pilot-validation-plan.md).
 
 ```powershell
-.\.venv\Scripts\python.exe -m experiments.forward_horizon_selection --include-cash-screen
-.\.venv\Scripts\python.exe -m experiments.forward_horizon_selection --verify-only
+.\.venv\Scripts\python.exe -m experiments.forward_horizon_selection --include-cash-screen --selection docs/forward-horizon-selection.json
+.\.venv\Scripts\python.exe -m experiments.forward_horizon_selection --verify-only --selection docs/forward-horizon-selection.json
 ```
 
 The selection records the tested rule and control, the historical scores and the named source fingerprints. The gate check uses the Spanish day-ahead calendar. Compare the selected policy using the complete reserved window and point-in-time archived inputs. Preserve forecast receipts, market publication times, cleared quantities, physical charge, fees and each reserve case. The aligned rule needs the frozen first-day curve, the forward curve for that same delivery day, and the forward curve for the second day. All three are available before the first day's gate. Use the same frozen fit and rebuild decisions in chronological order. Market and site access, data licensing and prospective outcomes are dependencies for independent validation. Promotion requires that validation and owner approval.

@@ -6,7 +6,7 @@ Reserve **1 March through 31 May 2027**, inclusive, in the Spanish market delive
 
 Exclude the reserved outcomes from development, policy selection and interim performance reports. After policy lock, a frozen rolling policy may use earlier outcomes from the window only after their verified publication and strictly before the applicable decision gate. Keep raw records, original receipt times, dependencies and the data manifest so the sequence can be reconstructed.
 
-Both historical calibration studies finished on 4 December 2026. A candidate for the reserved period remains to be selected after a challenger improves both historical comparison scopes. The local shadow release uses the current two-day policy as the control.
+The cash-screened second-day alignment is the challenger for the reserved period. It passed the historical net-profit and worst-decile daily cash checks across both comparison windows. The [frozen selection](forward-horizon-selection.json) records the exact rule, dates, source fingerprints and measured outcomes. The local shadow release uses the current two-day policy as the control.
 
 ## Freeze before the first gate
 
@@ -16,7 +16,7 @@ Compare policies over identical dates with common opening and closing charge, as
 
 ## Review after the final close
 
-Use the full reserved window for the primary comparison. Show auction results and the combined portfolio using a single date-by-market availability ledger. State how many dates have verified auction, continuous and reserve evidence, which reserve cash uses modeled activation, and which live inputs remain missing. Report both aFRR activation orders separately. Interval counts and overlapping date counts accompany any partial-coverage result.
+Use the full reserved window for the primary comparison. Show auction results and the combined portfolio using a single date-by-market availability ledger. State how many dates have verified auction, continuous and reserve evidence, which reserve cash uses modeled activation, and which live inputs remain missing. Report both aFRR activation orders separately. Interval counts and overlapping date counts accompany any partial-coverage result. Report eligible and unavailable reserve dates separately. The historical screened variant improved combined cash overall and lost EUR 1,493.55 on the 24 aFRR-eligible dates, so the reserved portfolio review needs independent evidence on that subgroup.
 
 Report paired net profit and the euro and percentage gaps to matched hindsight, monthly gains and losses, downside by worst day and worst-decile daily average, execution costs, corrective energy, market cash contributions and runtime. Show how gains vary with day-ahead price spread and market availability. Keep forecast accuracy and quantile coverage distinct from profit capture.
 

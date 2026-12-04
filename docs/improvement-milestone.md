@@ -129,6 +129,19 @@ realized second-day input also reduced day-ahead profits with the original
 first-day forecast still in place. The evidence supports testing the forecast
 level relationship and its effect on cash before adding new predictor inputs.
 
+## Milestone 6: first-day forecast cash screen (complete)
+
+The [cash-screen follow-up](forward-cash-screen-results.md) accepts alignment
+when its lower-decile first-day forecast cash relative to the original schedule
+is within the existing EUR 500 budget. The screened policy added EUR 65,576.13
+across the annual auctions (4.32%) and EUR 5,251.76 in the summer portfolio
+(1.45%). Worst-decile daily cash improved EUR 218.91 and EUR 1,170.50 respectively.
+It improved 11 auction months and both summer months. It lost EUR 1,493.55 on
+aFRR-eligible summer dates. The [prospective selection](forward-horizon-selection.json)
+freezes the screened challenger for March–May 2027, with the original two-day
+policy as control. Default promotion requires the independent evaluation and
+owner approval.
+
 Rebuild the report from the saved verified blocks:
 
 ```powershell

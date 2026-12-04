@@ -58,7 +58,7 @@ After the [matched portfolio comparison](forecast-calibration-status.md) finishe
 
 ## Verification and site dependencies
 
-The local release passed 439 tests. The wheel was built from the release checkout and checked with a synthetic forecast-to-schedule and clearing workflow and a consecutive-date charge handoff. The [matched historical performance report](pilot-performance.md) records portfolio net profit, market cash, downside, runtime and gaps to hindsight. The calibrated policies are development cases. The benchmark uses transaction and reserve activation replays.
+The local release passed 441 tests. The wheel was built from the release checkout and checked with a synthetic forecast-to-schedule and clearing workflow and a consecutive-date charge handoff. The [matched historical performance report](pilot-performance.md) records portfolio net profit, market cash, downside, runtime and gaps to hindsight. The screened policy is frozen for the [prospective evaluation](pilot-validation-plan.md). The benchmark uses transaction and reserve activation replays.
 
 Run the end-to-end fixture from the same checkout. It exercises an asymmetric battery on the long October delivery day, an ignored late forecast revision, a stale input, cash reconstruction, schedule validation and dashboard rendering.
 

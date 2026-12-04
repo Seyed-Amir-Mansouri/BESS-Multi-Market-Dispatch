@@ -4,11 +4,12 @@ Updated: 4 December 2026.
 
 The [owner shadow pilot](owner-pilot.md) is available for local review. The
 [performance report](pilot-performance.md) compares the verified one-day and
-two-day policies, five registered calibration variants and the charge-matched
-follow-up against their matched hindsight references. Neither calibration
-study produced a challenger with higher net profit in both windows. The next
-forecast experiment should isolate the second-day forecast and carry decision.
-The [March–May 2027 evaluation](pilot-validation-plan.md) remains reserved.
+two-day policies and registered challengers against their matched hindsight
+references. Cash-screened second-day alignment increased net profit and the
+worst-decile daily cash average in both historical windows. The [frozen challenger](forward-horizon-selection.json)
+is reserved for the [March–May 2027 evaluation](pilot-validation-plan.md).
+Review aFRR-eligible dates separately and preserve the original two-day default
+pending the owner's decision after prospective validation.
 
 ## Goal
 
