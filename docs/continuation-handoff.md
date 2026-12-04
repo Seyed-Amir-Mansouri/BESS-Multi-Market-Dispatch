@@ -17,6 +17,8 @@ The [owner delivery audit](owner-pilot.md#audit-a-completed-delivery-day)
 checks actual site fill, meter and settlement files against the shadow plan.
 The [capacity evidence runbook](capacity-gate-evidence.md) covers pre-gate
 forecast capture and verified export for the prospective aFRR comparison.
+The [owner intraday workflow](owner-intraday.md) reviews IDA1–3 orders
+against confirmed commitments and battery limits.
 
 ## Goal
 

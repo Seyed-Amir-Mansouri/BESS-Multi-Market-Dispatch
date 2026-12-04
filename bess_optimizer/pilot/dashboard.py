@@ -1,7 +1,8 @@
 """Owner view of a verified day-ahead shadow plan."""
 
+import argparse
 import json
-import sys
+from hashlib import sha256
 from pathlib import Path
 
 import numpy as np
@@ -10,6 +11,7 @@ import streamlit as st
 
 from bess_optimizer.five_market_benchmark import MARKET_CASH_FIELDS
 from bess_optimizer.pilot.delivery import MARKETS, SOC_TOLERANCE_MWH, delivery_audit
+from bess_optimizer.pilot.intraday import intraday_status, read_preview
 from bess_optimizer.pilot.schedule import plan_status, read_schedule, settled_plan
 
 
@@ -161,21 +163,66 @@ def portfolio_review(path):
     st.download_button("Download this replay CSV", data.to_csv(index=False), "portfolio-replay.csv", "text/csv")
 
 
-def main(path, portfolio=None):
+def intraday_review(path, preview):
+    try:
+        report = json.loads(preview.read_bytes())
+        plan = path.read_bytes()
+        if report["input_sha256"]["plan"] != sha256(plan).hexdigest():
+            raise ValueError("The intraday preview belongs to a different day-ahead plan")
+        parent = json.loads(plan)
+        read_schedule(parent)
+        expected_battery = {**parent["battery"], "terminal_soc_mwh": parent["closing_soc_mwh"],
+                            "initial_soc_mwh": report["battery"]["initial_soc_mwh"]}
+        if report["delivery_date"] != parent["delivery_date"] or report["battery"] != expected_battery:
+            raise ValueError("The preview changed the day-ahead delivery day, battery limits or closing charge target")
+        rows = read_preview(report)
+        health = intraday_status(report, pd.Timestamp.now(tz="UTC"))
+    except (OSError, KeyError, TypeError, ValueError) as error:
+        st.error(f"Could not review intraday orders. {error}")
+        return
+    st.caption(f"{report['market']} · {report['delivery_date']} · Gate {report['expires_utc']}")
+    messages = {"auction_closed": "The auction gate is closed.",
+                "input_stale": "The input snapshot is stale.",
+                "future_snapshot": "The input snapshot is dated in the future.",
+                "historical_snapshot": "Historical order preview."}
+    if health["status"] in messages:
+        st.warning(messages[health["status"]])
+    orders, expected, downside = st.columns(3)
+    orders.metric("Order intervals", str(report["active_orders"]))
+    expected.metric("Modeled incremental cash", f"€{report['forecast_cash']['mean_increment_eur']:,.2f}")
+    downside.metric("Worst-decile scenario cash", f"€{report['forecast_cash']['worst_decile_increment_eur']:,.2f}")
+    st.line_chart(rows, x="delivery_utc", y=["confirmed_soc_mwh", "minimum_fill_soc_mwh", "maximum_fill_soc_mwh"])
+    st.subheader("Shadow order limits")
+    st.dataframe(rows, hide_index=True)
+    st.download_button("Download shadow order review CSV", rows.to_csv(index=False), "intraday-shadow-orders.csv", "text/csv")
+
+
+def main(path, portfolio=None, intraday=None):
     st.set_page_config(page_title="Battery dispatch review", layout="wide")
     st.title("Battery dispatch review")
-    if portfolio is None:
-        schedule, audit = st.tabs(["Shadow schedule", "Delivery audit"])
-    else:
-        schedule, replay, audit = st.tabs(["Shadow schedule", "Portfolio replay", "Delivery audit"])
-    with schedule:
+    labels = ["Shadow schedule"]
+    if portfolio is not None:
+        labels.append("Portfolio replay")
+    if intraday is not None:
+        labels.append("Intraday review")
+    labels.append("Delivery audit")
+    tabs = dict(zip(labels, st.tabs(labels), strict=True))
+    with tabs["Shadow schedule"]:
         schedule_review(path)
     if portfolio is not None:
-        with replay:
+        with tabs["Portfolio replay"]:
             portfolio_review(portfolio)
-    with audit:
+    if intraday is not None:
+        with tabs["Intraday review"]:
+            intraday_review(path, intraday)
+    with tabs["Delivery audit"]:
         delivery_review(path)
 
 
 if __name__ == "__main__":
-    main(Path(sys.argv[1]), Path(sys.argv[2]) if len(sys.argv) > 2 else None)
+    parser = argparse.ArgumentParser()
+    parser.add_argument("plan", type=Path)
+    parser.add_argument("portfolio", type=Path, nargs="?")
+    parser.add_argument("--intraday", type=Path)
+    arguments = parser.parse_args()
+    main(arguments.plan, arguments.portfolio, arguments.intraday)
