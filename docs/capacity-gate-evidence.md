@@ -14,7 +14,27 @@ Keep the [model evidence lock](capacity-gate-evidence-lock.json) with the model,
 
 ## Capture one delivery day
 
-Run after the relevant auction reports are received and before the capacity cutoff in the registered Spanish market calendar. Each source file should be a normalized copy of the publisher's evidence. Keep the upstream files and their publication or receipt times alongside the local archive.
+Run after the relevant auction reports are received and before the capacity cutoff in the registered Spanish market calendar. The operator adapter reads the verified [OMIE](omie-operator-receipts.md), [fundamental](fundamental-capture.md) and [aFRR](afrr-market-receipts.md) receipt archives directly.
+
+```powershell
+.\.venv\Scripts\python.exe -m experiments.pilot_capacity_forecast issue `
+  --model runs/capacity_gate_evidence/frozen-model.json --date 2027-03-01 `
+  --omie-receipts runs/omie_receipts --fundamental-receipts runs/fundamental_capture/receipts `
+  --afrr-receipts runs/afrr_market_receipts --archive runs/capacity_gate_evidence/receipts
+```
+
+The adapter selects a complete current-day DA clearing and any available
+IDA1 result. It uses up to 14 prior days of DA receipts, the current day's
+fundamental forecasts and capacity prices from the 3- and 7-day lags.
+Receipt times must precede the input cutoff. The normalized input
+fingerprints and raw receipt references are included in the standard ZIP.
+Run the same command with `verify` in place of `issue` to reproduce the
+archived quotes and input snapshots from those original receipts.
+
+### Capture from normalized source files
+
+The registered command also accepts normalized publisher files supplied by
+the operator. Preserve the upstream files and their original receipt times.
 
 - **Auctions** use the normalized OMIE format, including `market`, `delivery_utc`, `duration_minutes`, `status`, `price_eur_mwh` and `volume_report_issued_at`. Supply a complete published DA clearing for the delivery day. Supply available IDA1 results and up to 14 days of earlier DA reports for the registered lags. The capture uses only reports available strictly before its snapshot.
 - **Fundamentals** use the exact `fundamental_vintages.csv` format in the [replay runbook](forward-prospective-replay.md). Each delivery hour needs a pre-snapshot demand, wind, and solar value.
@@ -31,7 +51,12 @@ price history with observed receipts.
   --market runs/gate_inputs/reserve_price_vintages.csv --archive runs/capacity_gate_evidence/receipts
 ```
 
-Use the operator's synchronized clock. The archive records the actual inference and receipt times, input fingerprints, feature coverage, quotes and exact source snapshots. A completed date cannot be overwritten. A missed gate leaves no accepted receipt. Each successfully captured day also needs independently checked awards, curves and activation evidence before the reserved cash replay can include aFRR.
+Use the operator's synchronized clock. Both paths record the actual inference
+and receipt times, input fingerprints, feature coverage, quotes and exact
+source snapshots. The archive keeps one forecast per delivery date and
+requires publication before the capacity gate. Each captured day also needs
+independently checked awards, curves and activation evidence before the
+reserved cash replay can include aFRR.
 
 ## Export to the reserved replay
 

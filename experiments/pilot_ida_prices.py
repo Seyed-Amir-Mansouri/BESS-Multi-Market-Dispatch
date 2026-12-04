@@ -38,30 +38,35 @@ def relevant_markets(market, historic):
 
 
 def checked_reports(directory, first, market, snapshot, checked_at):
+    days_and_markets = ((timestamp.date(), earlier) for timestamp in pd.date_range(first - 31 * DAY, first)
+                        for earlier in relevant_markets(market, timestamp.date() < first))
+    rows, hashes = observed_auctions(directory, days_and_markets, snapshot, checked_at)
+    return rows[FIELDS], hashes
+
+
+def observed_auctions(directory, days_and_markets, snapshot, checked_at):
     reports, hashes = [], {}
-    for timestamp in pd.date_range(first - 31 * DAY, first):
-        day = timestamp.date()
-        for earlier in relevant_markets(market, day < first):
-            folder = directory / day.isoformat() / earlier.value
-            available, content = None, None
-            for path in sorted(folder.glob("*.zip")):
-                rows, proof = verify_capture(path, day, earlier, checked_at)
-                seen = pd.Timestamp(proof["available_utc"])
-                if seen >= snapshot:
-                    continue
-                hashes[path.relative_to(directory).as_posix()] = path.stem
-                if available == seen and rows != content:
-                    raise ValueError(f"{day} {earlier}: different OMIE results share the same receipt time")
-                if available is None or seen > available:
-                    available, content = seen, rows
-            if content is not None:
-                # The verified receipt is the conservative availability bound, including for suspect source headers.
-                for row in content:
-                    row["volume_report_issued_at"] = available.isoformat()
-                reports.extend(content)
+    for day, earlier in days_and_markets:
+        folder = directory / day.isoformat() / earlier.value
+        available, content = None, None
+        for path in sorted(folder.glob("*.zip")):
+            rows, proof = verify_capture(path, day, earlier, checked_at)
+            seen = pd.Timestamp(proof["available_utc"])
+            if seen >= snapshot:
+                continue
+            hashes[path.relative_to(directory).as_posix()] = path.stem
+            if available == seen and rows != content:
+                raise ValueError(f"{day} {earlier}: different OMIE results share the same receipt time")
+            if available is None or seen > available:
+                available, content = seen, rows
+        if content is not None:
+            # The verified receipt is the conservative availability bound, including for suspect source headers.
+            for row in content:
+                row["volume_report_issued_at"] = available.isoformat()
+            reports.extend(content)
     if not reports:
         raise ValueError("No verified earlier OMIE results are visible at the forecast snapshot")
-    frame = pd.DataFrame(reports, columns=FIELDS)
+    frame = pd.DataFrame(reports, columns=[*FIELDS, "duration_minutes"])
     frame["delivery_utc"] = report_times(frame["delivery_utc"])
     frame[["price_eur_mwh", "cleared_buy_mw", "cleared_sell_mw"]] = frame[
         ["price_eur_mwh", "cleared_buy_mw", "cleared_sell_mw"]].astype(float)

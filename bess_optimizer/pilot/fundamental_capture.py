@@ -222,7 +222,7 @@ def verify_series(path, day, now, series, *, started_at_or_after=None, received_
     return rows
 
 
-def archive_rows(directory, start, end, now):
+def archive_rows(directory, start, end, now, *, before=None):
     """Verify every selected archive and return the replay's normalized receipts."""
     if end < start:
         raise ValueError("Choose an ordered delivery-date window")
@@ -230,8 +230,11 @@ def archive_rows(directory, start, end, now):
     for timestamp in pd.date_range(start, end):
         day = timestamp.date()
         for path in sorted((directory / day.isoformat()).glob("*.zip")):
-            rows.extend(verify_capture(path, day, now))
-            hashes[str(path.relative_to(directory))] = path.stem
+            captured = verify_capture(path, day, now)
+            visible = captured if before is None else [row for row in captured if row[1] < before]
+            if visible:
+                rows.extend(visible)
+                hashes[str(path.relative_to(directory))] = path.stem
     frame = pd.DataFrame(rows, columns=ARCHIVE_FIELDS)
     for column in (DELIVERY_HOUR, RECEIVED):
         frame[column] = pd.to_datetime(frame[column], utc=True).astype("datetime64[ns, UTC]")

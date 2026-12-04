@@ -64,13 +64,14 @@ def capture(kind, day, directory, token, *, fetch=fetch_afrr, clock=now_utc):
     return capture_series(day, directory / kind, token, AFRR_SERIES[kind], started, fetch, clock)
 
 
-def archive_rows(directory, start, end, now, before):
+def archive_rows(directory, start, end, now, before, *, kinds=tuple(AFRR_SERIES)):
     if start > end:
         raise ValueError("Choose an ordered aFRR delivery-date range")
     evidence, rows = {}, []
     for timestamp in pd.date_range(start, end):
         day = timestamp.date()
-        for kind, series in AFRR_SERIES.items():
+        for kind in kinds:
+            series = AFRR_SERIES[kind]
             folder = directory / kind / day.isoformat()
             for path in sorted(folder.glob("*.zip")):
                 checked = verify_series(path, day, now, series, started_at_or_after=first_observation(kind, day))

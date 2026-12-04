@@ -41,6 +41,9 @@ The [imbalance price archive](imbalance-recovery-receipts.md) provides
 observed ESIOS receipt times for IDA recovery estimates.
 The [public aFRR archive](afrr-market-receipts.md) provides observed capacity
 price, assigned reserve and activation inputs for the owner and replay.
+The [capacity issuance adapter](capacity-gate-evidence.md#capture-one-delivery-day)
+uses the original OMIE, fundamental and aFRR receipts to produce and verify
+the frozen forecast ZIP for the owner preview.
 The [replay input package](pilot-replay-inputs.md) derives market eligibility,
 verifies auction and fundamental coverage, and snapshots the replay evidence
 after the reserved window closes.
