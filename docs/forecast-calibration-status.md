@@ -1,6 +1,6 @@
 # Forecast calibration milestone
 
-Status as of 4 December 2026. Preparation and control smoke checks are complete. The annual auction and combined-market batch is in progress.
+Status as of 4 December 2026. The five-variant comparison completed on all 365 annual auction dates and 62 combined-market dates.
 
 A fresh shell confirmed `POWERSHELL_TELEMETRY_OPTOUT=1` and disabled startup
 telemetry. The experiment uses the original Gurobi solver and rejects Python
@@ -24,9 +24,26 @@ audits are saved in `runs/forecast_calibration_study/prepared/`.
 | IDA2 | 8.5982 | 8.4610 | 78.61% | 78.84% |
 | IDA3 | 9.0810 | 9.0876 | 79.36% | 79.44% |
 
-Forecast error and coverage are statistical metrics; they do not establish
-combined-market profit. IDA3 median error was slightly worse. Evaluate every
-registered variant before drawing a trading conclusion.
+Forecast error and coverage are statistical metrics. IDA3 median error was slightly worse.
+
+## Historical decision
+
+All three corrections together added EUR 13,500.23 to annual auction profit
+(0.8894%). Six months improved and six weakened. October contributed EUR
+11,418.45. Both DA calibration variants lost EUR 86.51 in the combined window
+under each activation order. IDA2-only and IDA3-only calibration reduced
+annual auction profit and had zero combined-market gain.
+
+For recent DA alone, summer DA cash increased EUR 1,667.12 while aFRR capacity
+cash fell EUR 1,559.01 and activation cash fell EUR 237.65. The loss is
+concentrated on aFRR-eligible dates, and daily charge carry can move gross
+cash between adjacent dates. None of the five registered variants increased
+portfolio net profit in both windows. The [full results](forecast-calibration-results.md)
+show the risk, turnover, monthly effects and settled cash by market.
+
+The [charge-matched follow-up](forecast-coordination-plan.json) retains the
+original two-day overnight target and tests the within-day DA allocation
+effect separately.
 
 ## Replay checkpoints
 

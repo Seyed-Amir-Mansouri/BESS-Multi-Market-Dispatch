@@ -1,5 +1,6 @@
 """Report the one-day, two-day and calibrated policies against matched hindsight."""
 
+import argparse
 import json
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from bess_optimizer.five_market_benchmark import MARKET_CASH_FIELDS
 from bess_optimizer.omie import atomic_write
 from experiments.forecast_calibration_prepare import PLAN, ROOT
 from experiments.forecast_calibration_report import collect, monthly_and_market_cash
+from experiments.forecast_coordination_report import collect_candidate
 from experiments.lookahead_comparison import matched_sources
 from experiments.recovery_budget_report import tail_mean
 from experiments.two_day_results import ROOT as HISTORICAL
@@ -103,6 +105,9 @@ def comparison_rows(mode, dates, data):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--include-coordination", action="store_true", help="Include the verified charge-matched calibration")
+    args = parser.parse_args()
     plan = json.loads(PLAN.read_text(encoding="utf-8"))
     annual_dates, summer_dates = plan["annual_dates"], plan["joint_validation_dates"]
     _, saved_da, _, sources = matched_sources()
@@ -110,11 +115,18 @@ def main():
     combined = collect("all_markets", *summer_dates)
     annual = pd.concat([auctions, one_day_replay(auctions, sources, mode="auctions")], ignore_index=True)
     joint = pd.concat([combined, one_day_replay(combined, sources, mode="all_markets")], ignore_index=True)
+    coordinated = None
+    if args.include_coordination:
+        coordinated = collect_candidate("auctions", auctions)
+        annual = pd.concat([annual, coordinated], ignore_index=True)
+        joint = pd.concat([joint, collect_candidate("all_markets", combined)], ignore_index=True)
     da = [saved_da.groupby("date", as_index=False).net_eur.sum().assign(variant="one_day", export_first=False)]
     for name in ("current", "recent"):
         ledger = pd.read_csv(ROOT / "prepared" / f"da_{name}_annual.csv")
         da.append(ledger.groupby("date", as_index=False).net_eur.sum().assign(
             variant="da_recent" if name == "recent" else name, export_first=False))
+    if coordinated is not None:
+        da.append(coordinated[["date", "variant", "export_first", "day_ahead_only_eur"]].rename(columns={"day_ahead_only_eur": "net_eur"}))
     result = pd.DataFrame([*comparison_rows("day_ahead", annual_dates, pd.concat(da, ignore_index=True)),
                            *comparison_rows("auctions", annual_dates, annual),
                            *comparison_rows("all_markets", summer_dates, joint)])
@@ -142,6 +154,9 @@ def main():
               "[Market cash](pilot-performance-markets.csv) covers the registered auction and combined variants and both "
               "matched one-day baselines.", "",
               "The [prospective evaluation](pilot-validation-plan.md) remains the policy review gate.", ""]
+    if coordinated is not None:
+        lines += ["The [charge-matched calibration](forecast-coordination-results.md) uses the original quote and execution "
+                  "choices. The same linked reference covers the full set of its feasible trades and the window charge.", ""]
     atomic_write(output.with_suffix(".md"), "\n".join(lines).encode("utf-8"))
     print(result[["scope", "variant", "export_first", "net_eur", "capture_min_percent", "capture_max_percent"]].to_string(index=False))
 

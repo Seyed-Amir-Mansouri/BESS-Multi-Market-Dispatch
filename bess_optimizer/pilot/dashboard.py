@@ -82,7 +82,8 @@ def portfolio_review(path):
     mode = scope.selectbox("Market scope", sorted(data["mode"].unique()), format_func=lambda value: names.get(value, value))
     data = data.loc[data["mode"].eq(mode)]
     label = {"current": "Current two-day", "one_day": "One-day baseline", "da_recent": "Recent day-ahead calibration",
-             "ida2_recent": "Recent IDA2 calibration", "ida3_recent": "Recent IDA3 calibration", "all_recent": "All recent calibrations"}
+             "ida2_recent": "Recent IDA2 calibration", "ida3_recent": "Recent IDA3 calibration", "all_recent": "All recent calibrations",
+             "da_recent_fixed_overnight": "Recent day-ahead with matched charge"}
     variants = sorted(data.variant.unique(), key=lambda variant: (variant != "current", variant))
     strategy = policy.selectbox("Policy", variants, format_func=lambda value: label.get(value, value))
     data = data.loc[data.variant.eq(strategy)]

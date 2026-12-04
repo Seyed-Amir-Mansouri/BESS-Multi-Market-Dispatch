@@ -84,16 +84,29 @@ evaluate gains after recovery costs. A new perfect-foresight capture claim for
 the broader budget needs a matched reference; the former 2 MWh oracle is not
 automatically an upper bound on the new policy.
 
-## Milestone 3: forecast calibration (preparation complete)
+## Milestone 3: forecast calibration (complete)
 
 The earlier shell-startup blocker is resolved. The original Gurobi DA control
 reproduced; recent calibration added EUR 15,714.47 (1.0373%) to annual DA-only
 net profit and EUR 1,690.77 (0.4721%) in the matched summer DA-only window.
-These are development results, not combined-market gains. All frozen intraday controls matched and candidate preparation completed. The
-five-variant annual auction and combined-market replays remain pending. Seventeen focused tests passed. No default setting changed.
-See the [current status](forecast-calibration-status.md),
+The five-variant replay covered all 365 annual auction dates and 62 combined-market
+dates. All three corrections together added EUR 13,500.23 across the auctions
+and lost EUR 86.51 in the combined window under both activation orders. Neither
+single intraday correction improved the annual result. The annual gain came
+from six improving and six weakening months. October added EUR 11,418.45.
+See the [calibration results](forecast-calibration-results.md),
 [registered plan](forecast-calibration-plan.json) and
 [continuation goal](continuation-handoff.md).
+
+## Milestone 4: charge-matched calibration
+
+In the summer replay, recent DA calibration increased gross DA cash and
+reduced capacity and activation cash. DA overnight carry also moved net cash
+between adjoining delivery days. The [registered follow-up](forecast-coordination-plan.json)
+tests the recent DA median with a fixed two-day control charge commitment at
+each boundary. Intraday execution, costs and reserve protections use their
+original models. The [prospective window](pilot-validation-plan.md) stays sealed
+for policy evaluation.
 
 Rebuild the report from the saved verified blocks:
 
