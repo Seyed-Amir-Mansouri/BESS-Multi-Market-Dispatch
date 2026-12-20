@@ -27,6 +27,20 @@ class CalendarTests(TestCase):
         with self.assertRaises(ValueError):
             self.checked()
 
+    def test_inventory_distinguishes_signed_and_control_programs(self):
+        frame = pd.read_csv(evidence.DOCS / "multistage-coverage.csv")
+        self.assertEqual(frame.date.tolist(), list(self.checked()))
+        confirmed = frame[frame.capacity_position_confirmed]
+        self.assertEqual(len(confirmed), 206)
+        self.assertEqual(confirmed.up_one_mw_slots.eq(0).sum(), 119)
+        self.assertEqual(confirmed.c_up_one_mw_slots.eq(0).sum(), 110)
+        self.assertEqual(confirmed.c_up_one_mw_slots.sum(), 3423)
+        for prefix in ("", "c_"):
+            for side in ("up", "down"):
+                base = prefix + side
+                self.assertTrue(frame[base+"_one_mw_slots"].le(frame[base+"_power_slots"]).all())
+        self.assertTrue(frame.loc[frame.september_event_check, "paired_event_archives"].all())
+
     def test_no_date_substitution_or_segment_changes(self):
         self.rows.loc[0, "period"] = "rolling"
         with self.assertRaises(ValueError):

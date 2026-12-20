@@ -115,6 +115,26 @@ def check_daily(frame, days):
     close(frame[CASH].sum(axis=1), frame.net_eur)
 
 
+def control_programs(root, base, days):
+    """C includes a pre-auction reserve adjustment after the signed wholesale plan."""
+    digest = recovery_cohort.protocol()["development"]["receipts"]["flexibility-v3"]
+    path = root / "runs/balancing-opportunity/flexibility-v3"
+    outputs = json.loads(verified(path / "audit.json", digest).read_bytes())["outputs"]
+    cols = ["date", "delivery_utc", "da_mwh", "price_eur_mwh", "cash_DA"]
+    frame = pd.read_csv(verified(path / "quarters.csv", outputs["quarters.csv"]), usecols=cols)
+    frame = frame[frame.date.isin(days)]
+    index = pd.to_datetime(frame.delivery_utc, utc=True)
+    expected = pd.DatetimeIndex([stamp for d in days for stamp in recovery_cohort.local_day(date.fromisoformat(d))])
+    if not expected.equals(pd.DatetimeIndex(index)) or not frame.date.tolist() == [d for d in days for _ in range(96)]:
+        raise ValueError("Invalid control timeline")
+    close(frame.da_mwh * frame.price_eur_mwh, frame.cash_DA, 1.e-6)
+    groups = frame.groupby("date")
+    control = base.loc["C"].loc[list(days)]
+    close(groups.cash_DA.sum(), control.da_cash, 1.e-5)
+    close(frame.da_mwh.abs().groupby(frame.date).sum(), control.da_mwh, 1.e-5)
+    return {day: rows.da_mwh.to_numpy() for day, rows in groups}
+
+
 def controls(root, rules, days):
     """Rebuild published totals from daily data including signed costs."""
     folder = root / "runs/recovery-study"

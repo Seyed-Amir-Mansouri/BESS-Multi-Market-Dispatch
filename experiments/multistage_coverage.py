@@ -110,6 +110,7 @@ def independent_room(tape):
 def audit(root):
     rules, days, receipts = evidence.checked_study(root)
     base, ref = evidence.controls(root, rules, days)
+    programs = evidence.control_programs(root, base, days)
     sessions, comparison = event_sets(root, rules)
     omie = pd.read_csv(root / "runs/two_day_results/inputs/omie.csv", low_memory=False)
     auctions = omie[(omie.market == "IDA1") & omie.delivery_date.isin(days)].groupby("delivery_date")
@@ -123,10 +124,13 @@ def audit(root):
         paired_archive = paired(day, sessions)
         if label in comparison and not paired_archive:
             raise ValueError("Missing prior or delivery-day archive")
+        control = independent_room(dict(signed=programs[label], endpoints=tape["endpoints"]))
+        c_room = {"c_"+key: value for key, value in control.items() if key != "empty_close"}
         rows.append(dict(date=label, period=period, capacity_position_confirmed=eligible,
                          ida2_forecast=tape["ida2_enabled"], ida3_forecast=tape["ida3_enabled"],
                          paired_event_archives=paired_archive, september_event_check=label in comparison,
-                         **ida1(day, auctions.get_group(label), tape["da_known"]), **independent_room(tape)))
+                         **ida1(day, auctions.get_group(label), tape["da_known"]), **independent_room(tape),
+                         **c_room))
     dates = pd.DataFrame(rows)
     both = dates.ida1_cleared_quarters.eq(96) & dates.da_before_ida1 & dates.ida1_report_before_capacity
     summary = dict(days=len(days), design=dates.period.eq("design").sum(), rolling=dates.period.eq("rolling").sum(),
@@ -140,8 +144,13 @@ def audit(root):
     for direction in ("up", "down"):
         power = dates[direction+"_power_slots"]
         slots = dates[direction+"_one_mw_slots"]
+        eligible = dates.loc[dates.capacity_position_confirmed]
+        c_slots = eligible["c_"+direction+"_one_mw_slots"]
         summary.update({direction+"_power_only_quarters": power.sum(),
                         direction+"_individually_feasible_quarters": slots.sum(),
+                        "c_"+direction+"_confirmed_power_slots": eligible["c_"+direction+"_power_slots"].sum(),
+                        "c_"+direction+"_confirmed_feasible_slots": c_slots.sum(),
+                        "c_"+direction+"_confirmed_days_without_room": c_slots.eq(0).sum(),
                         direction+"_confirmed_days_without_room":
                             (dates.capacity_position_confirmed & slots.eq(0)).sum()})
     prior = base.loc["coord-original"]
