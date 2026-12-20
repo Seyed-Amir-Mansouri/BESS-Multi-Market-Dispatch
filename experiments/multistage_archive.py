@@ -115,12 +115,13 @@ def check_daily(frame, days):
     close(frame[CASH].sum(axis=1), frame.net_eur)
 
 
-def control_programs(root, base, days):
+def control_trace(root, base, days):
     """C includes a pre-auction reserve adjustment after the signed wholesale plan."""
     digest = recovery_cohort.protocol()["development"]["receipts"]["flexibility-v3"]
     path = root / "runs/balancing-opportunity/flexibility-v3"
     outputs = json.loads(verified(path / "audit.json", digest).read_bytes())["outputs"]
-    cols = ["date", "delivery_utc", "da_mwh", "price_eur_mwh", "cash_DA"]
+    cols = ["date", "delivery_utc", "da_mwh", "price_eur_mwh", "cash_DA", "bid_up_mw", "bid_down_mw",
+            "award_up_mw", "award_down_mw", "capacity_up_eur", "capacity_down_eur"]
     frame = pd.read_csv(verified(path / "quarters.csv", outputs["quarters.csv"]), usecols=cols)
     frame = frame[frame.date.isin(days)]
     index = pd.to_datetime(frame.delivery_utc, utc=True)
@@ -132,7 +133,18 @@ def control_programs(root, base, days):
     control = base.loc["C"].loc[list(days)]
     close(groups.cash_DA.sum(), control.da_cash, 1.e-5)
     close(frame.da_mwh.abs().groupby(frame.date).sum(), control.da_mwh, 1.e-5)
-    return {day: rows.da_mwh.to_numpy() for day, rows in groups}
+    close(groups.capacity_up_eur.sum()+groups.capacity_down_eur.sum(), control.capacity, 1.e-5)
+    for side in ("up", "down"):
+        offered = frame[f"bid_{side}_mw"]
+        won = frame[f"award_{side}_mw"]
+        if not (offered.between(0, 20) & offered.eq(offered.round()) & won.between(0, offered)).all():
+            raise ValueError("Invalid control service quantity")
+        close(groups[f"award_{side}_mw"].sum(), control[f"cap_{side}_mw_quarters"], 1.e-5)
+    return {day: rows.reset_index(drop=True) for day, rows in groups}
+
+
+def control_programs(root, base, days):
+    return {day: rows.da_mwh.to_numpy() for day, rows in control_trace(root, base, days).items()}
 
 
 def controls(root, rules, days):
