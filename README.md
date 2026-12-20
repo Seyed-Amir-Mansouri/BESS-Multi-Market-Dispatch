@@ -28,19 +28,26 @@ The backtests use OMIE auction prices and trade records, Red Eléctrica’s ESIO
 
 ### Coordinating energy and reserves
 
-A separate backtest measured the value of preserving battery flexibility for balancing services. It covered **254 nonconsecutive delivery dates from 1 November 2025 to 21 September 2026**, with day-ahead, IDA2, IDA3, aFRR and scheduled mFRR. IDA1 and continuous intraday were excluded.
+Before committing to day-ahead trades, the optimizer estimates how much power and stored energy to keep available for balancing services. It updates bids as market results arrive. In a separate backtest, this approach more than doubled aFRR cash and increased total net profit by **4.84%** against the original baseline.
 
-| Coordinated strategy | Backtest result |
+The backtest covered **254 nonconsecutive delivery dates from 1 November 2025 to 21 September 2026** for a **20 MW / 40 MWh** battery in mainland Spain. It included day-ahead, IDA2, IDA3, aFRR capacity and balancing energy, and scheduled mFRR. Day-ahead results arrived in time for capacity bidding on 206 dates. [IDA1 and continuous intraday](docs/multistage-events.md) were tested separately on a 25-day subset.
+
+| Portfolio metric | Simulated result |
 |---|---:|
-| Net profit after modeled costs | **€1,075,384** |
-| aFRR capacity / mandatory energy cash | €123,534 / €14,182 |
-| Scheduled mFRR energy cash | €6,017 |
-| Matched perfect-foresight profit | €1,341,256–1,417,462 |
-| Profit captured | **75.87–80.18%** |
+| Net profit after modeled costs | **€1,082,917.50** |
+| Net profit gain over the original baseline | **+€50,017.55 (+4.84%)** |
+| aFRR capacity payments | €134,222.08 |
+| aFRR balancing energy cash | €11,507.47 |
+| **Combined aFRR cash** | **€145,729.55 (+128.5%)** |
+| Scheduled mFRR energy cash | €2,723.98 |
+| Matched perfect-foresight net profit | €1,341,804–€1,417,462 |
+| Share of perfect-foresight profit captured | **76.40–80.71%** |
 
-Before the day-ahead auction, the optimizer estimates the value of holding power and energy in reserve. It then sizes bids as later markets open. Over the weakest 10% of day-ahead scenarios, the average modeled loss against the original schedule is limited to €500 per day. Actual daily losses can exceed that limit.
+The original baseline earned €1,032,899.94 in simulated net profit, including €63,771.70 in aFRR cash, on the same dates and markets. The strategies use different reserve bidding rules. The perfect-foresight range uses the coordinated strategy’s constraints.
 
-This configuration runs separately from the dashboard. Daily net profit averaged **€427 on the weakest 26 dates**, below the €537 average for the reference strategy on its weakest 26 dates. Independent evaluation is pending. [Market cash and risk](docs/recovery-portfolio.md) · [Matched benchmarks](docs/recovery-reference.md) · [Delivery checks](docs/recovery-review.md)
+**Risk and validation.** The strategy outperformed the baseline in 7 of 11 months. On each strategy’s weakest 26 days, daily net profit averaged €484 for the coordinated strategy and €539 for the baseline. This configuration missed its downside target and remains separate from the dashboard defaults. Independent evaluation is pending.
+
+[Market cash and risk](docs/multistage-core.md) · [Delivery dates](docs/multistage-coverage.csv) · [Strategy and validation](docs/multistage-decision.md)
 
 ## Market coverage
 
@@ -49,7 +56,7 @@ This configuration runs separately from the dashboard. Daily net profit averaged
 | **Dashboard** | Run any of the five market combinations in the first table. Inspect market cash, traded MWh, daily and cumulative profit, downside, charging power and state of charge. Export schedules and cash ledgers. |
 | **Continuous intraday** | Model fills using historical transactions, price limits, available volume and slippage. Public trade records cannot establish queue position or guarantee execution. |
 | **aFRR** | Simulate automatic frequency restoration reserve capacity awards, mandatory balancing energy and the cost of restoring charge. |
-| **Scheduled mFRR** | Use the separate [portfolio backtest](docs/recovery-coordination.md) for scheduled manual frequency restoration reserve. It models bid timing, ramp delivery and pending awards. This workflow requires Gurobi and archived inputs and runs outside the dashboard. |
+| **Scheduled mFRR** | Use the separate [portfolio backtest](docs/multistage-core.md) for scheduled manual frequency restoration reserve. It models bid timing, ramp delivery and pending awards. This workflow requires Gurobi and archived inputs and runs outside the dashboard. |
 
 ## How the optimizer works
 
