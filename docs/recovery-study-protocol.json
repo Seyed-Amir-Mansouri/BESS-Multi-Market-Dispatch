@@ -1,0 +1,48 @@
+{
+  "study": "mainland-spain-recovery-1",
+  "registered_utc": "2026-12-20",
+  "time_zone": "Europe/Madrid",
+  "reference_commit": "05060db",
+  "mode": "offline research and operator review",
+  "battery": {"usable_mwh": 40, "import_mw": 20, "export_mw": 20, "charge_efficiency": 0.95, "discharge_efficiency": 0.95},
+  "control": {"strategy": "A", "lookahead_days": 2, "wear_eur_per_discharged_mwh": 5, "ida_eur_per_mwh": 0.10, "final_import_eur_per_mwh": 0.0407},
+  "development": {
+    "dates": ["2025-11-01", "2026-09-21"],
+    "days": 254,
+    "quarters": 24384,
+    "sorted_dates_sha256_lf_without_trailing_lf": "8007351d2406c2842524440d6d38c5609e5579b7b9fb5202291ad609767ab125",
+    "initial_design": ["2025-11-01", "2026-04-30"],
+    "rolling_checks": ["2026-05", "2026-06", "2026-07", "2026-08", "2026-09"],
+    "selection": "All development dates have prior exposure. Lock rules before rolling checks. Use only historically available inputs before each gate. Fit through prior confirmed history only. No claim of independent accuracy.",
+    "receipts": {
+      "flexibility-v3": "6cfd55add3b85265eea784e66777171b0c4eb3ca8b357218f207ce95b7efdf8c",
+      "case-comparison-v1": "c9e8a7e05511c14f38330d6717c3eedcd37bdc020bce45bd9b9889225b3b39d2",
+      "portfolio-report-v1": "51988f8558849312ae59147477b7a7a659f6453b7263dc652ee36bc192cd9b99",
+      "mfrr-replay-v2": "74a65562b39c4bf54e7106934040655bf6db29351b98aabf65022543fbed2ad2"
+    }
+  },
+  "protected_earlier_studies": ["2026-11-01", "2027-11-30"],
+  "prospective": {
+    "dates": ["2027-12-01", "2028-02-29"],
+    "first_delivery_da_gate_utc": "2027-11-30T11:00:00Z",
+    "minimum_complete_days": 60,
+    "minimum_observed_months": 3,
+    "candidate_limit": 1,
+    "rules": [
+      "Reserve all 91 delivery dates. Never use them for development, model selection or retrospective threshold selection.",
+      "Before the first DA gate record the dated clock rules, inputs, receipts, hashes of the control and challenger, logging and fallback policy. Recheck rule changes before opening.",
+      "Record every date including outages, no award and failed runs. No substitution of later dates. Report coverage exclusions and stress their effect.",
+      "Score only after an immutable decision log and complete outcome evidence are available. If absent or insufficient, report unvalidated."
+    ]
+  },
+  "primary_comparison": "Paired total after-cost profit against A on identical delivery dates, original opening and closing commitments, battery, market eligibility, charges and execution. Also isolate decision changes at equal access, including C for mFRR. Recalculate hindsight for changed feasible actions.",
+  "decision_gates": [
+    "Positive after-cost gain, also after a surcharge of EUR 10 per MWh of incremental absolute balancing activation turnover. Recheck with reduced executable depth and adverse receipt delays.",
+    "Gain in a strict majority of months and positive cumulative gain excluding the strongest month.",
+    "Mean net of the lowest ceil(10% of days) no lower than control. Report worst day, paired losses and paired uncertainty.",
+    "Zero missed modeled obligations, invalid energy or power, infeasible independent fills, leakage or unconfirmed recovery dependence. Maximum terminal error 0.000001 MWh. Reconcile daily net to EUR 0.02.",
+    "Log the end-to-end decision latency and require a timely verified action or safe fallback at each gate. Count failures and fallback costs.",
+    "Apply all gates on rolling checks and independent evaluation separately. An inconclusive result does not authorize promotion."
+  ],
+  "stopping": "Assess a recovery-only baseline and coordinated scheduling. Allow one further evidence-driven refinement on the design window before locking rolling tests. If no candidate passes, stop with the measured constraint and a recommendation. No live execution or change of settings without owner approval."
+}
