@@ -10,12 +10,17 @@ import pandas as pd
 
 from bess_optimizer.market import Market
 from experiments import multistage_archive as evidence
+from experiments import multistage_refinement as refinement
 from experiments import multistage_replay as runner
 from experiments import recovery_reference_market as domain
 from experiments.recovery_results import uncertainty
 
 PHYSICAL = ["da_mwh", "ida2_mwh", "ida3_mwh", "cap_up_mw_quarters", "cap_down_mw_quarters",
             "activated_mwh", "manual_mwh", "recovery_mwh"]
+
+# The first run predates the optional refinement callbacks. Preserve its
+# immutable receipt, then check every daily hash and replay each base witness.
+FIRST_RUN = "3edf94c2c17b07cc53ed17284c863ce3383ce46382894e6809b69e581615d09f"
 
 
 def match_domain(tape, led, row):
@@ -54,8 +59,13 @@ def load_verified(root, source):
     rules, days, receipts = evidence.checked_study(root)
     base, ref = evidence.controls(root, rules, days)
     labels = [day for day, period in days.items() if period == "design"]
+    expected_sources = refinement.source_lock() if audit.get("refinement") else runner.source_lock()
+    if runner.fingerprint(source/"audit.json") == FIRST_RUN:
+        expected_sources.update({
+            "multistage_link.py": "b678d697424302b0f20179b2cc5188f1372e54135aabaf87aa9860d5a1664f59",
+            "multistage_replay.py": "9465704d7a6983fe9c3b5cf2da1f54529e4b201860212984e45d909a7e2ce510"})
     if (audit["study"] != rules["study"] or audit["split"] != "design" or audit["days"] != labels
-            or audit["sources"] != runner.source_lock()):
+            or audit["sources"] != expected_sources):
         raise ValueError("Study definition or implementation changed")
     df = pd.read_csv(evidence.verified(source/"daily.csv", audit["outputs"]["daily.csv"]))
     expected = {(b, s) for b in runner.BRANCHES for s in runner.decisions.TESTS if b != "fixed-DA" or s == "base"}

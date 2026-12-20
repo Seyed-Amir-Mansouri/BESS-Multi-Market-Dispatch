@@ -72,7 +72,7 @@ def recourse(model, p, closing, values, rate):
     return credit
 
 
-def optimize(x, branches, rate, env):
+def optimize(x, branches, rate, env, *, risk_charge=None):
     """One DA bid vector for both price regimes, under the original cash budget."""
     if not 0 <= rate <= 1 or len(branches) != 2:
         raise ValueError("Expected two conditional price branches and a probability")
@@ -102,6 +102,8 @@ def optimize(x, branches, rate, env):
         wholesale = SUM(float(px)*p.net(t) for t, px in enumerate(x.median))-cost
         credit = [recourse(model, p, x.endpoints[1], node, rate) for node in branches]
         objective = (1.-DOWNSIDE_WEIGHT)*(wholesale+.5*SUM(credit))+DOWNSIDE_WEIGHT*tail
+        if risk_charge is not None:
+            objective -= risk_charge(model, p, x.scenarios, cost)
         model.setObjective(objective, gp.GRB.MAXIMIZE)
         model.optimize()
         if not model.SolCount or model.Status not in (gp.GRB.OPTIMAL, gp.GRB.TIME_LIMIT):
@@ -113,12 +115,17 @@ def optimize(x, branches, rate, env):
                           solver_seconds=model.Runtime, mip_gap=model.MIPGap)
 
 
-def decide(day, x, observations, rate, env, *, budget=DA_DEADLINE):
+def decide(day, x, observations, rate, env, *, budget=DA_DEADLINE, refinement=None):
     start = perf_counter()
     empty = np.zeros((N, 2))
     policy.verify_da(x, x.baseline, empty)
     try:
-        plan, info = optimize(x, nodes(x, day, observations), rate, env)
+        branches = nodes(x, day, observations)
+        if refinement is None:
+            plan, info = optimize(x, branches, rate, env)
+        else:
+            plan, info = optimize(x, [refinement.discount(v) for v in branches], rate, env,
+                                  risk_charge=refinement.risk_charge)
         tail = policy.verify_da(x, plan, empty)
         if perf_counter()-start < budget:
             return plan, dict(**info, tail_eur=tail, da_seconds=perf_counter()-start)

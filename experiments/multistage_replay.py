@@ -28,7 +28,7 @@ BRANCHES = ("protected-C", "fixed-DA", "linked")
 DIRECTIONS = (policy.N, 2)
 
 
-def capacity(day, tape, observed, plan, template, received, branch):
+def capacity(day, tape, observed, plan, template, received, branch, *, gate=linked.gate):
     """No contingent order without the public proxy for a confirmed DA position."""
     bids = np.zeros(DIRECTIONS, dtype=int)
     quote = np.zeros(DIRECTIONS)
@@ -44,8 +44,8 @@ def capacity(day, tape, observed, plan, template, received, branch):
             px = np.maximum(.01, np.round(cap[:, :, 3], 2))
             info = dict(capacity_choice="projected")
         else:
-            bid, px, info = linked.gate(day, plan, tape["endpoints"], observed, tape["da_price"],
-                                        tape["pre_capacity"], cap, tape["close_mark"], template)
+            bid, px, info = gate(day, plan, tape["endpoints"], observed, tape["da_price"],
+                                 tape["pre_capacity"], cap, tape["close_mark"], template)
         policy.free(plan, tape["endpoints"], bid)
         if not np.isfinite(px).all() or (px <= 0.).any():
             raise ValueError("Invalid capacity offer")
@@ -77,7 +77,7 @@ def mandatory(tape, timeline, plan, awards, received, published):
     return levels
 
 
-def execute(tape, observed, prepared, template, scenario, branch):
+def execute(tape, observed, prepared, template, scenario, branch, *, gate=linked.gate):
     if scenario not in decisions.TESTS or branch not in BRANCHES:
         raise ValueError("Unregistered comparison")
     start = perf_counter()
@@ -89,7 +89,7 @@ def execute(tape, observed, prepared, template, scenario, branch):
     received = stamp+delay if scenario == "delay" else stamp
     cutoff, award_time = afrr_capacity_times(day)
     ready = bool(pd.notna(received) and received < cutoff)
-    bid, px, info = capacity(day, tape, observed, plan, template, received, branch)
+    bid, px, info = capacity(day, tape, observed, plan, template, received, branch, gate=gate)
     awards, paid = decisions.auction(tape, bid, px)
     policy.free(plan, tape["endpoints"], awards)
     now = perf_counter()
@@ -165,11 +165,12 @@ def source_lock():
     return {p.name: fingerprint(p) for p in paths}
 
 
-def design(root, target):
+def design(root, target, *, refinement=None):
     started = perf_counter()
     if target.exists():
         raise ValueError("Use a new local study directory")
-    sources = source_lock()
+    capture = source_lock if refinement is None else refinement.source_lock
+    sources = capture()
     rules, days, receipts = evidence.checked_study(root)
     base, _ = evidence.controls(root, rules, days)
     trace = evidence.control_trace(root, base, days)
@@ -192,7 +193,7 @@ def design(root, target):
             rate = first.timely_rate(day, confirmations)
             feature_seconds = perf_counter()-t0
             x = first.pre_auction(tape)
-            candidate = linked.decide(day, x, obs, rate, env)
+            candidate = linked.decide(day, x, obs, rate, env, refinement=refinement)
             old_da = control.da_mwh.to_numpy()
             tail = policy.verify_da(x, old_da, np.zeros(DIRECTIONS))
             fixed = (old_da, dict(da_status="archived C", tail_eur=tail, da_seconds=0.))
@@ -201,7 +202,8 @@ def design(root, target):
             for branch in BRANCHES:
                 selected = candidate if branch == "linked" else fixed
                 for scenario in (("base",) if branch == "fixed-DA" else decisions.TESTS):
-                    row, led = execute(tape, obs, selected, template, scenario, branch)
+                    gate = linked.gate if refinement is None else refinement.gate
+                    row, led = execute(tape, obs, selected, template, scenario, branch, gate=gate)
                     daily.append(dict(**row, latest_history=str(obs.dates[-1]), historical_days=len(obs.dates),
                                       confirmation_rate=rate, feature_seconds=feature_seconds))
                     arrays.update({branch+"_"+scenario+"_"+k: v for k, v in led.items()})
@@ -212,12 +214,13 @@ def design(root, target):
             hashes[file.name] = fingerprint(file)
             if i % 30 == 0:
                 print(f"{i} design days verified", flush=True)
-    if source_lock() != sources:
+    if capture() != sources:
         raise ValueError("Source changed during replay")
     df = pd.DataFrame(daily)
     df.to_csv(target/"daily.csv", index=False, mode="x")
     hashes["daily.csv"] = fingerprint(target/"daily.csv")
-    audit = dict(study=rules["study"], split="design", sources=sources, outputs=hashes, days=labels,
+    audit = dict(study=rules["study"], split="design", refinement=refinement is not None,
+                 sources=sources, outputs=hashes, days=labels,
                  setup_seconds=setup, elapsed_seconds=perf_counter()-started)
     (target/"audit.json").write_text(json.dumps(audit, indent=2))
     print(df.groupby(["branch", "scenario"]).net_eur.agg(["size", "sum"]).round(2).to_string())
