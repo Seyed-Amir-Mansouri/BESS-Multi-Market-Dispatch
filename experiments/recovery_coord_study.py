@@ -19,7 +19,7 @@ from experiments import recovery_coord_replay as replay
 from experiments import recovery_cohort as cohort
 
 
-OUT = cohort.OUT / "coord-design-v1"
+OUT = cohort.OUT / "coord-original-v2"
 
 
 def sources(segment):
@@ -29,7 +29,7 @@ def sources(segment):
     return {str(p): fingerprint(p) for p in paths}
 
 
-def run(folder):
+def run(folder, *, revised=False):
     cohort.require_local_execution()
     started = perf_counter()
     if folder.exists():
@@ -41,10 +41,10 @@ def run(folder):
         env.setParam("OutputFlag", 0)
         env.start()
         for i, (day, tape) in enumerate(inputs.load_all("design"), 1):
-            plan = replay.day_ahead(tape, env)
+            plan = replay.day_ahead(tape, env, revised=revised)
             data = {}
             for case in replay.TESTS:
-                row, ledger = replay.replay(tape, plan, case)
+                row, ledger = replay.replay(tape, plan, case, revised=revised)
                 data.update({case+"_"+k: v for k, v in ledger.items()})
                 records.append(row)
             target = folder/f"{day}.npz"
@@ -59,6 +59,7 @@ def run(folder):
     table = pd.DataFrame(records)
     table.to_csv(folder/"daily.csv", index=False)
     write_json(folder/"audit.json", dict(sources=locked, daily=fingerprint(folder/"daily.csv"), witnesses=hashes,
+                                         revised=revised, segment="design",
                                          seconds=perf_counter()-started, solver=list(gp.gurobi.version())))
 
 
@@ -77,4 +78,6 @@ def read(folder):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=OUT)
-    run(parser.parse_args().output)
+    parser.add_argument("--revised", action="store_true")
+    args = parser.parse_args()
+    run(args.output, revised=args.revised)

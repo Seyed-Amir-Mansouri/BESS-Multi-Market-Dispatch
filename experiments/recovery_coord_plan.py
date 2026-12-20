@@ -22,6 +22,9 @@ STOP = N-CLOSE
 TRANCHE = 10
 IDA_MWH = 2.
 CASH_LIMIT = 500.
+REVISED_LIMIT = 100.
+FIRST_BLOCK = 5.
+REMAINDER = .25
 
 
 @dataclass(frozen=True)
@@ -94,20 +97,21 @@ def options(paths):
     return Q*.10*np.maximum(0., np.stack((sell, buy), axis=2)).mean(axis=0)
 
 
-def verify_da(forecast, plan, desired):
+def verify_da(forecast, plan, desired, *, budget=CASH_LIMIT):
     soc = trajectory(plan, forecast.endpoints)
     free(plan, forecast.endpoints, desired)
     tail = downside(forecast.scenarios, plan, forecast.baseline)
     if (np.max(soc) > 40.+TOL or np.min(soc) < -TOL or abs(soc[-1]-forecast.endpoints[1]) > TOL
-            or not np.isfinite(tail) or tail < -CASH_LIMIT-.01):
+            or not np.isfinite(tail) or tail < -budget-.01):
         raise ValueError("Wholesale plan violates the signed cash budget or handoff")
     return tail
 
 
-def plan(forecast, env, seconds=2.):
+def plan(forecast, env, seconds=2., *, revised=False):
     """Plan a two-day control adjustment with a downside budget on the signed first day."""
     start = perf_counter()
     x = forecast
+    budget = REVISED_LIMIT if revised else CASH_LIMIT
     empty = np.zeros((N, 2))
     verify_da(x, x.baseline, empty)
     if (x.scenarios.shape != (32, N) or x.median.shape != (N,) or x.duty.shape != (N, 2)
@@ -134,6 +138,7 @@ def plan(forecast, env, seconds=2.):
         soc = model.addVars(N, ub=40.)
         reserve = model.addVars(STOP, 2, ub=LIMIT)
         manual = model.addVars(STOP, 2, ub=TRANCHE)
+        first = model.addVars(STOP, 2, ub=FIRST_BLOCK) if revised else None
         total = [gp.LinExpr(), gp.LinExpr()]
         credit = gp.LinExpr()
         price = [sell[t]-buy[t] for t in range(N)]
@@ -153,8 +158,16 @@ def plan(forecast, env, seconds=2.):
             model.addConstr(reserve[t, 1] <= LIMIT*(1.-discharging[t])+4*price[t])
             for side in (0, 1):
                 model.addConstr(manual[t, side] <= reserve[t, side])
-                credit += (cap[t, side]*reserve[t, side] +
-                           max(mf[t, side]-cap[t, side], 0.)*manual[t, side])
+                if revised:
+                    # Credit a MW once, either as scheduled service, the first
+                    # high-priority capacity tranche, or discounted extra MW.
+                    model.addConstr(first[t, side]+manual[t, side] <= reserve[t, side])
+                    first[t, side].Start = 0.
+                    credit += (cap[t, side]*(REMAINDER*reserve[t, side]+(1.-REMAINDER)*first[t, side])
+                               + (mf[t, side]-REMAINDER*cap[t, side])*manual[t, side])
+                else:
+                    credit += (cap[t, side]*reserve[t, side] +
+                               max(mf[t, side]-cap[t, side], 0.)*manual[t, side])
                 total[side] += STRESS*reserve[t, side]
                 reserve[t, side].Start = manual[t, side].Start = 0.
             minimum, maximum = 0., 40.
@@ -171,7 +184,7 @@ def plan(forecast, env, seconds=2.):
         for k, row in enumerate(x.scenarios):
             delta = gp.quicksum(row[t]*price[t] for t in range(N))-cost-baseline[k]
             model.addConstr(residual[k] >= theta-delta)
-        model.addConstr(theta-residual.sum()/(.1*len(x.scenarios)) >= -CASH_LIMIT)
+        model.addConstr(theta-residual.sum()/(.1*len(x.scenarios)) >= -budget)
         objective = gp.quicksum(x.median[t]*price[t] for t in range(N))-cost+credit
         model.setObjective(objective, gp.GRB.MAXIMIZE)
         model.optimize()
@@ -185,28 +198,37 @@ def plan(forecast, env, seconds=2.):
         else:
             status = "signed fallback"
             selected = x.baseline.copy()
-        tail = verify_da(x, selected, desired)
+        tail = verify_da(x, selected, desired, budget=budget)
         return selected, desired, dict(da_status=status, da_seconds=perf_counter()-start, tail_eur=tail)
 
 
 
-def capacity(position, endpoints, forecast, duty, known_da):
+def capacity(position, endpoints, forecast, duty, known_da, *, earlier=None):
     """Value each MW after expected call exposure and foregone mFRR opportunities."""
     if (forecast.shape != (N, 2, 9) or not np.isfinite(forecast).all() or duty.shape != (N, 2)
             or not np.isfinite(duty).all() or not np.isfinite(known_da).all()):
         raise ValueError("Invalid bid-stage price or duty inputs")
     quote = np.maximum(.01, np.round(forecast[:, :, 3], 2))
-    value = .75*forecast[:, :, 4]-10.*Q*duty-options(known_da[None, :])
+    median = forecast[:, :, 4]
+    if earlier is not None:
+        if earlier.shape != median.shape or not np.isfinite(earlier).all():
+            raise ValueError("Invalid pre-auction reserve signal")
+        median = .5*(median+earlier)
+    cost = 10.*Q*duty+options(known_da[None, :])
+    tiers = ((LIMIT, 1.),) if earlier is None else ((FIRST_BLOCK, 1.), (LIMIT-FIRST_BLOCK, REMAINDER))
+    values = np.stack([.75*weight*median[:STOP]-cost[:STOP] for _, weight in tiers])
     slack = margin(position, endpoints)
     power = power_room(position)
     bids = np.zeros((N, 2), dtype=int)
-    for k in np.argsort(-value[:STOP].ravel(), kind="stable"):
-        t, j = divmod(int(k), 2)
-        if value[t, j] <= 0.:
+    for k in np.argsort(-values.ravel(), kind="stable"):
+        tier, rem = divmod(int(k), 2*STOP)
+        t, j = divmod(rem, 2)
+        if values[tier, t, j] <= 0.:
             break
-        room = min(power[t, j], LIMIT-bids[t].sum(), slack[t:, j].min()/STRESS)
-        bids[t, j] = max(0, int(np.floor(room+TOL)))
-        slack[t:, j] -= STRESS*bids[t, j]
+        room = min(tiers[tier][0], power[t, j]-bids[t, j], LIMIT-bids[t].sum(), slack[t:, j].min()/STRESS)
+        amount = max(0, int(np.floor(room+TOL)))
+        bids[t, j] += amount
+        slack[t:, j] -= STRESS*amount
     free(position, endpoints, bids)
     return bids, quote
 

@@ -46,11 +46,31 @@ Among the eligible dates the weekend downward reserve score on the proposed MW w
 
 Use the protocol's **single refinement** to carry the pre-DA capacity signal into later bid ranking, diversify the directional exposure across periods with decreasing marginal priority and tighten the scenario downside limit to €100 against the signed plan. Keep public allocation, activation, mandatory delivery guards, eligible markets, battery and costs fixed. Evaluate that change on the same design cohort before freezing rolling checks. Do not select any parameter using the rolling outcomes.
 
+## Design trial 2 and rolling decision
+
+The [rolling lock](recovery-rolling-lock.json) records the source hashes and exclusions before opening the later segment for these decisions. The revision reduced the DA downside budget from €500 to €100, gave full priority to the first 5 MW and one-quarter priority to additional capacity, and averaged the before-DA score with the later capacity median at bid ranking. Prices remained at the same gate quantile. The design decision follows the combined change. These figures cannot identify the separate causal effect of each adjustment.
+
+| 145 dates | A | Original coordinated trial | Revised coordinated trial |
+|---|---:|---:|---:|
+| DA cash | €456,966 | €453,217 | €463,440 |
+| aFRR capacity | €34,059 | €34,741 | €20,754 |
+| Net after all markets and costs | €442,286 | €439,611 | €434,761 |
+| Net change from A | — | −€2,675 | −€7,524 |
+| Revised execution with lower depth | — | €439,439 | €434,762 |
+| Delayed receipt stress | — | €439,193 | €434,338 |
+| Mean of worst 15 days | €440 | €268 | €343 |
+
+Both coordinated versions fail the design criteria. Preserve both solely for the fixed chronological comparison. Only the [recovery timing change](recovery-dispatch-design.md) remains eligible for consideration. No further tuning on either segment. Changes to DA and capacity exposure initially recovered €681 more gross capacity than A but had poor downside. A tighter DA constraint and a less concentrated reserve schedule then lost €13,306 in capacity relative to A. This is a material trade-off even before charging for more demanding execution assumptions.
+
+Both design runs reached the optimizer tolerance on all 145 days. After adding input-failure fallback checks, all 580 original schedules reproduced their original net profit to the saved precision. Independent cash and delivery checks passed on all 1,160 schedules across the two versions.
+
 ## Reproduction from the archived local inputs
 
     .\.venv\Scripts\python.exe -B -m experiments.recovery_coord_inputs
     .\.venv\Scripts\python.exe -B -m experiments.recovery_coord_study
     .\.venv\Scripts\python.exe -B -m experiments.recovery_coord_verify
+    .\.venv\Scripts\python.exe -B -m experiments.recovery_coord_study --revised --output runs/recovery-study/coord-revised-v2
+    .\.venv\Scripts\python.exe -B -m experiments.recovery_coord_verify --folder runs/recovery-study/coord-revised-v2
     .\.venv\Scripts\python.exe -B -m unittest -q tests.test_recovery_coord
 
-The input builder uses the existing replay environment including its local study modules and nonpublic archives. It saves dated arrays under runs/recovery-study/decision-inputs-v1/design. The first study outputs are in runs/recovery-study/coord-design-v1. The checks compare source and artifact hashes before opening the attributed decisions. Use a fresh output directory for another run.
+The input builder uses the existing replay environment including its local study modules and nonpublic archives. It saves dated arrays under runs/recovery-study/decision-inputs-v1/design. The first study outputs are in runs/recovery-study/coord-design-v1. The verified repeat and revision are in coord-original-v2 and coord-revised-v2. The checks compare source and artifact hashes before opening the attributed decisions. Use a fresh output directory for another run.

@@ -5,6 +5,7 @@ from time import perf_counter
 
 import numpy as np
 import pandas as pd
+import gurobipy as gp
 
 from bess_optimizer.afrr_energy import EnergyPriceLimits, backup_offers, effective_price_profile
 from bess_optimizer.afrr_public import merit_order, whole_capacity_award
@@ -43,8 +44,11 @@ def intraday(tape, market, position, awards, known, delay, *, reduce):
     now = perf_counter()
     if pd.isna(known) or not known < cutoff or not tape[name+"enabled"]:
         return (np.zeros(N),)*4 + (known, "no position", perf_counter()-now)
-    offered, limits = policy.order(position, tape["endpoints"], awards, tape["da_price"],
-                                   *(tape[name+k] for k in ("quantiles", "paths", "liquidity", "premium")), start=start)
+    try:
+        offered, limits = policy.order(position, tape["endpoints"], awards, tape["da_price"],
+                                       *(tape[name+k] for k in ("quantiles", "paths", "liquidity", "premium")), start=start)
+    except (ValueError, KeyError, ArithmeticError):
+        return (np.zeros(N),)*4 + (known, "invalid, held", perf_counter()-now)
     latency = perf_counter()-now
     if latency > 1.:
         return (np.zeros(N),)*4 + (known, "expired", latency)
@@ -178,12 +182,27 @@ def meter(tape, position, awards, prices, assigned, *, fallback=False):
 
 
 
-def day_ahead(tape, env):
-    return policy.plan(policy.Forecast(tape["endpoints"], tape["signed"], tape["da_median"], tape["da_paths"],
-                                       tape["pre_capacity"], tape["duty"]), env)
+def day_ahead(tape, env, *, revised=False):
+    start = perf_counter()
+    # Verify an already signed plan independently before trying any new
+    # solve. An invalid physical fallback must stop the replay.
+    baseline = tape["signed"].copy()
+    path = policy.trajectory(baseline, tape["endpoints"])
+    if path.min() < -TOL or path.max() > 40.+TOL or abs(path[-1]-tape["endpoints"][1]) > TOL:
+        raise ValueError("Invalid signed plan. Operator review required.")
+    try:
+        plan = policy.plan(policy.Forecast(tape["endpoints"], baseline, tape["da_median"], tape["da_paths"],
+                                           tape["pre_capacity"], tape["duty"]), env, revised=revised)
+        if perf_counter()-start <= 3.:
+            return plan
+        reason = "deadline"
+    except (gp.GurobiError, ValueError, ArithmeticError, KeyError) as error:
+        reason = type(error).__name__
+    return baseline, np.zeros((N, 2)), dict(da_status="signed fallback "+reason,
+                                           da_seconds=perf_counter()-start, tail_eur=0.)
 
 
-def replay(tape, prepared, scenario):
+def replay(tape, prepared, scenario, *, revised=False):
     if scenario not in TESTS:
         raise ValueError("Invalid execution scenario")
     started = perf_counter()
@@ -198,10 +217,20 @@ def replay(tape, prepared, scenario):
     if scenario != "delay" and ready != (tape["status"] != "position unconfirmed"):
         raise ValueError("Changed capacity eligibility")
     cap_start = perf_counter()
+    bids, quote = np.zeros((N, 2), dtype=int), np.zeros((N, 2))
+    cap_status = "unconfirmed"
     if ready:
-        bids, quote = policy.capacity(da, tape["endpoints"], tape["cap_forecast"], tape["duty"], tape["da_price"])
-    else:
-        bids, quote = np.zeros((N, 2), dtype=int), np.zeros((N, 2))
+        try:
+            if not np.isfinite(tape["close_mark"]).all() or tape["close_mark"].shape != (5, 2):
+                raise ValueError("Missing recovery inputs")
+            proposal = policy.capacity(da, tape["endpoints"], tape["cap_forecast"], tape["duty"], tape["da_price"],
+                                       earlier=tape["pre_capacity"] if revised else None)
+            cap_status = "deadline"
+            if perf_counter()-cap_start <= 1.:
+                bids, quote = proposal
+                cap_status = "submitted" if bids.any() else "no order"
+        except (ValueError, ArithmeticError, KeyError):
+            cap_status = "invalid, held"
     cap_seconds = perf_counter()-cap_start
     awards, paid = auction(tape, bids, quote)
     policy.free(da, tape["endpoints"], awards)
@@ -242,7 +271,8 @@ def replay(tape, prepared, scenario):
     net = sum(cash.values())
     if not np.isfinite(net):
         raise ValueError("Nonfinite service revenue")
-    metrics = dict(date=tape["date"], scenario=scenario, eligible=ready, **cash, net_eur=net, **meta, **clocks, **delivery,
+    metrics = dict(date=tape["date"], scenario=scenario, eligible=ready, capacity_status=cap_status,
+                   **cash, net_eur=net, **meta, **clocks, **delivery,
                    capacity_seconds=cap_seconds, backup_seconds=backup_seconds, ida2_seconds=time2, ida3_seconds=time3,
                    ida2_status=state2, ida3_status=state3, da_mwh=abs(da).sum(), ida2_mwh=abs(f2).sum(),
                    ida3_mwh=abs(f3).sum(), cap_up_mw_quarters=awards[:, 0].sum(), cap_down_mw_quarters=awards[:, 1].sum(),

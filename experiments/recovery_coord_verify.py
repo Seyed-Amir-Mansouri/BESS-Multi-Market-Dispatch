@@ -224,6 +224,8 @@ def verify(folder):
                 prefix = row.scenario+"_"
                 led = {key[len(prefix):]: archive[key] for key in archive.files if key.startswith(prefix)}
                 check_day(tape, led, row)
+                if audit["revised"] and row.tail_eur < -100.01:
+                    raise ValueError("Revised downside limit exceeded")
     write_json(folder/"verified.json", dict(report=fingerprint(folder/"audit.json"), code=fingerprint(Path(__file__)),
                                             schedules=len(table), days=table.date.nunique()))
 

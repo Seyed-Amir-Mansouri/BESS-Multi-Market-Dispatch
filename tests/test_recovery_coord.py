@@ -36,6 +36,38 @@ def simulate(tape, scenario="base"):
 
 
 class CoordinationChecks(TestCase):
+    def test_signed_fallback_and_invalid_telemetry(self):
+        tape = example()
+        selected, offers, data = engine.day_ahead(tape, None, revised=True)
+        self.assertIn("signed fallback", data["da_status"])
+        np.testing.assert_array_equal(selected, tape["signed"])
+        self.assertFalse(offers.any())
+        tape["signed"][2] = 7.
+        with self.assertRaises(ValueError):
+            engine.day_ahead(tape, None)
+
+    def test_auction_input_failure_freezes_new_commitments(self):
+        tape = example()
+        tape["close_mark"][1, 0] = np.nan
+        tape["ida2_paths"][0, 0] = np.nan
+        row, x = simulate(tape)
+        self.assertEqual(row.capacity_status, "invalid, held")
+        self.assertFalse(x["cap_bid"].any())
+        self.assertEqual(row.ida2_status, "invalid, held")
+        self.assertFalse(x["ida2_bid"].any())
+
+    def test_revised_priority_uses_preauction_signal_and_distributes_mw(self):
+        tape = example()
+        parameters = (tape["signed"], tape["endpoints"], tape["cap_forecast"], tape["duty"], tape["da_price"])
+        base, prices = policy.capacity(*parameters)
+        earlier = np.full((96, 2), 5.)
+        earlier[40, 0] = 12.
+        revised, quotes = policy.capacity(*parameters, earlier=earlier)
+        np.testing.assert_array_equal(prices, quotes)
+        self.assertFalse(base[40].any())
+        self.assertEqual(revised[40, 0], 5)
+        self.assertGreater((revised > 0).sum(), (base > 0).sum())
+
     def test_all_calls_safe_while_independent_cap_bids_are_pending(self):
         tape = example()
         _, led = simulate(tape)
