@@ -1,0 +1,50 @@
+{
+  "study": "mainland-spain-recovery-1",
+  "segment": "rolling",
+  "design_days": 145,
+  "rolling_days": 109,
+  "months": [
+    "2026-05",
+    "2026-06",
+    "2026-07",
+    "2026-08",
+    "2026-09"
+  ],
+  "eligibility": "Prior exposure. Diagnostics only. No selection using rolling results or substitution of dates.",
+  "unchanged_control": "A",
+  "equal_access_control": "C",
+  "candidate_for_checks": "distributed recovery on A",
+  "rejected_design_policies": [
+    "coord-original",
+    "coord-revised"
+  ],
+  "scenarios": [
+    "base",
+    "half_depth",
+    "delay",
+    "no_manual"
+  ],
+  "decisions": [
+    "Do not tune or replace either coordinated version. Both failed design profit and downside.",
+    "Evaluate the recovery change on every original A commitment, with original receipts and timelines. A's unrevised settlement is the forced fallback.",
+    "Apply the registered gates separately to rolling and prospective periods. No qualified independent candidate unless every rolling gate passes.",
+    "If gains fail or timing or execution evidence is insufficient, report the limitation and a reproducible prospective procedure without promotion."
+  ],
+  "sha256_utf8_lf": {
+    "docs/recovery-study-protocol.json": "8a4575a0511b937cc8eac995a6f0b580759dccb7085898846a2da34da4b1eb2c",
+    "experiments/recovery_cohort.py": "2beff34f9c94d7806012365d7ed7eadc7f306392d7d2474775a3b3b69faf554f",
+    "experiments/recovery_dispatch.py": "d322fbd89411509e0900d08056361c566e79696ae4ea16aa2e8a51bf7630cdcd",
+    "experiments/recovery_dispatch_study.py": "5bfee95ff514272d5084a27e1f8534402d3e66fd2ad1d947d6171ed854881595",
+    "experiments/recovery_coord_inputs.py": "5c1187514cd6495e16fb87beca4d954c18913f4a151f53836d8dc75f02480f46",
+    "experiments/recovery_coord_plan.py": "d6cca570b11fd87d7c3dbacd08e45cd72f92cc017e126a88bceebbf31131f7d6",
+    "experiments/recovery_coord_replay.py": "4a5369b31a71ae7af4df968ef3bd5b7b16f6fecc819127c41ffa08dcac44bce4",
+    "experiments/recovery_coord_study.py": "01117c14b36e5e1f5b3d933c110a0ca932d0ed00385b83f53596234e1685f301",
+    "experiments/recovery_coord_verify.py": "7a726f875938274f20162b4000533eac8595f5870594ea1ec5b16eeaac400e5f",
+    "experiments/mfrr_scheduled_replay.py": "66921e6aa4db291d708141ebc3926f426eb5ad8d85c65f1d4a5404d8b41d3c5b",
+    "bess_optimizer/ida1.py": "df804da46fdff0865049678f82b5637f43fe1234488cc27f40c0a80375142ead",
+    "bess_optimizer/afrr_energy.py": "d79df39d84984f4caadb092a92074e41d27f9d34d3917e4f851f1228676bc741",
+    "bess_optimizer/afrr_public.py": "36b8028de308024bb47dabd9cc062e5c4c72cf27ed66cc991fd85748828d3a0d",
+    "bess_optimizer/dispatch.py": "6c15b62c133ce4473a647a29137fa37c5fe8e8d7a818c8d5811e7ffc13d996f9",
+    "bess_optimizer/market.py": "bb249a5d0287d104331d8220067f67f1235008305f8794ff443d50f4f03cb231"
+  }
+}
