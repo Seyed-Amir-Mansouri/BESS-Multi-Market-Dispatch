@@ -1,0 +1,82 @@
+{
+  "study": "mainland-spain-multistage-1",
+  "registered": "2026-12-20",
+  "base_commit": "8fa028ee36d7f1ebdbaf0d880747d057fb812564",
+  "mode": "offline backtest and operator review",
+  "zone": "Europe/Madrid",
+  "control_protocol": "recovery-study-protocol.json",
+  "date_manifest": "recovery-portfolio-dates.csv",
+  "development": {
+    "exposure": "All dates have been seen. No independent claims.",
+    "dates_sha256": "8007351d2406c2842524440d6d38c5609e5579b7b9fb5202291ad609767ab125",
+    "design": [
+      "2025-11-01",
+      "2026-04-30"
+    ],
+    "rolling": [
+      "2026-05-01",
+      "2026-09-21"
+    ],
+    "days": [
+      145,
+      109
+    ],
+    "previous_reservations_excluded": [
+      "2026-11-01",
+      "2028-02-29"
+    ]
+  },
+  "prospective": {
+    "dates": [
+      "2028-03-01",
+      "2028-05-31"
+    ],
+    "reserved_days": 92,
+    "minimum_complete_days": 60,
+    "minimum_months": 3,
+    "candidate_limit": 1,
+    "policy": "Exclude every date from development. Freeze candidate, comparator, gate rules, inputs, clocks, hashes and fallbacks before the first day-ahead gate. Log every date including outages and no orders. No replacements. Without prior timestamped decisions and complete evidence report unvalidated."
+  },
+  "controls": [
+    "A",
+    "C",
+    "restore",
+    "coord-original",
+    "coord-revised"
+  ],
+  "trials": [
+    "Benchmark a causal selector of signed and reserve-preserving day-ahead plans using trailing outcomes available at the gate and after-cost estimates with paid restoration. Use a no-adjustment fallback for inadequate support.",
+    "Test one linked policy with shared day-ahead bids, conditional service and auction value, downside and explicit inventory recourse. Replan only on confirmed information.",
+    "At most one refinement justified on design dates only. Freeze code, settings, features, history cutoff and fallbacks before rolling replay. No reselection from rolling outcomes. No retuning prior rejected rules."
+  ],
+  "comparisons": [
+    "Matched core on all pinned dates with A, scheduled mFRR control C and frozen policies. C is the primary equal-access economic comparator.",
+    "Compare core, added IDA1, added continuous, and both on the same event intersection. Match control permissions, recompute hindsight for each action set and report gaps as bounds. Exclude proxy fills from primary results."
+  ],
+  "stress": [
+    "half executable depth",
+    "delayed confirmations",
+    "EUR 10 per MWh of additional activation",
+    "no scheduled mFRR ablation",
+    "continuous latency and lower share if enabled"
+  ],
+  "gates": [
+    "Positive net gain over C on base, depth, delay and adverse additional activation cost. Match access under each scenario.",
+    "Positive in a strict majority of months and excluding the best month. No lower mean of the worst ceil(10% of days) than C. Report worst day, paired losses and uncertainty.",
+    "Reduce the gap under common feasible actions. Recompute bounds if permissions, budgets or controls differ. Disclose inconclusive comparisons.",
+    "Zero leakage, invalid or missed modeled obligations and unconfirmed corrective trades. Reconcile net within EUR 0.02 and endpoints within 0.000001 MWh. Verify all gate deadlines or safe fallback.",
+    "Pass gates separately on design, rolling and independent evaluation. Diagnostic checks may continue after rejection but cannot qualify a rejected policy. No promotion without approval."
+  ],
+  "receipts_sha256": {
+    "decision-inputs-v1/design/audit.json": "158076db62d62a01a4d3ceab9010a71e5385503e100047f245ca0e44addf7f9d",
+    "decision-inputs-v1/rolling/audit.json": "6d06cbd9c70766b9587861a317536ca73b2473774dc598a64c7da555fffe8855",
+    "results-v2/audit.json": "2f08152c5f9abe2b91954f0b366d9af91b40af45268032f22e2c9b1b119e6f92",
+    "reference-coord-report-v1/verified.json": "f949b66447753bba6cc85a4a0c198cdc2329b598788c4934cfd6c75e9ac3efcd"
+  },
+  "event_study": "event-comparison-common-execution-verified-2026-09-01-to-11",
+  "event_sha256": {
+    "event-audit/inputs.json": "ab3ca354e497bfd4c89780957e51228f0edc32486982603f7ef6b77ba543ada5",
+    "event-audit/coverage.csv": "c38997f176fdda81647227bd72ec1880da3d555054a3e1056c8c5aa7dafb283a",
+    "verified-price-overlap.csv": "20743bb9dc19224395b2ba9f2fd557d8f9863683bb346e4facd62e172f3432fc"
+  }
+}
