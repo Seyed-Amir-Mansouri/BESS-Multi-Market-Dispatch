@@ -2,3 +2,7 @@
 bess_optimizer/dispatch.py text eol=crlf
 # Preserve CRLF in Windows launchers, including GitHub source ZIPs.
 *.bat -text
+# Byte-level receipts for the hourly event study.
+experiments/multistage_event*.py text eol=lf
+docs/multistage-event-design.md text eol=lf
+docs/multistage-event-sources.json text eol=crlf

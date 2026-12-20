@@ -1,0 +1,69 @@
+{
+  "study": "mainland-spain-multistage-1",
+  "cases": {
+    "selector": [
+      "base"
+    ],
+    "protected-C": [
+      "base",
+      "half_depth",
+      "delay",
+      "no_manual"
+    ],
+    "fixed-DA": [
+      "base"
+    ],
+    "refined-fixed-DA": [
+      "base"
+    ],
+    "linked": [
+      "base",
+      "half_depth",
+      "delay",
+      "no_manual"
+    ],
+    "refined": [
+      "base",
+      "half_depth",
+      "delay",
+      "no_manual"
+    ]
+  },
+  "rolling": [
+    "2026-05-01",
+    "2026-09-21"
+  ],
+  "days": 109,
+  "allow_selection": false,
+  "eligibility": "Prior exposure. Diagnostic only. Do not select or tune on these results.",
+  "policy": "Both proposals use the same published quote, initial and closing charge, independent full-call and daily EUR 500 constraints. All three design policies frozen. No further refinement.",
+  "history": "Earlier 42-day public service window ending D-7. Past OMIE file receipts required before DA. Position proxy uses prior 28 calendar days through D-2.",
+  "fallback": "Verified signed wholesale plan for invalid or late DA. Withhold unconfirmed elective bids. Mandatory energy or physical failure stops replay. Independent per-day checks.",
+  "comparison": "C economic hurdle. Prior coordination at EUR 500 and projected C under matching base, half depth, delay and no scheduled scenarios. Never infer a live fill.",
+  "design_sha256": {
+    "selector-design-controls.csv": "fc8cd07031a5ad61754b81eefd28e48df2bb27f19068d69c248fc09ebe97e39a",
+    "linked-design-v1/audit.json": "3edf94c2c17b07cc53ed17284c863ce3383ce46382894e6809b69e581615d09f",
+    "refined-design-v1/audit.json": "93e28204d11cea4fd94dd3cca815cbf5527aaf17ee98caba0d8e019e0250e71a"
+  },
+  "sha256_lf": {
+    "experiments/multistage_archive.py": "1d55416ff80772c785ea8527287c9da1dd6b4fc19b182c0c176b2f384bf3d07b",
+    "experiments/multistage_history.py": "108e27dacd86703b0d8e97277e22ec82cc5e2dc91ccc63f67c7b33e68a78a403",
+    "experiments/multistage_link.py": "965f5a9ad9397b9517daff96c8412308c3612c256d01a149fe1072c22929332c",
+    "experiments/multistage_selector.py": "a9e77e19244b8bbf22abafd0576dc581429657722053db0846313b9ad5f9171c",
+    "experiments/multistage_capacity.py": "e7914002a3142f5597549a0f928eeaac78f4d8d0aba02ab08d57a174e2d90e8f",
+    "experiments/recovery_coord_plan.py": "d6cca570b11fd87d7c3dbacd08e45cd72f92cc017e126a88bceebbf31131f7d6",
+    "experiments/recovery_coord_replay.py": "4a5369b31a71ae7af4df968ef3bd5b7b16f6fecc819127c41ffa08dcac44bce4",
+    "experiments/recovery_coord_verify.py": "7a726f875938274f20162b4000533eac8595f5870594ea1ec5b16eeaac400e5f",
+    "experiments/multistage_replay.py": "7e08e0a3db605287a5d733bc8b01cfa241c4ebf510463a045d602deefb81581a",
+    "experiments/multistage_refinement.py": "64f6611918a4871d9a291607c2e4eaeb1f5e655952e11ad31b464c82f0798934",
+    "experiments/multistage_rolling.py": "da30c5979da068c7305cbb2080bf75e882d7385c942d382e0d535cfcb22cdd0e",
+    "experiments/multistage_results.py": "36b7829bbec294ada6ee27752c3bf8c06daf4186000e85469bdedd6ecdba60f8",
+    "docs/multistage-protocol.json": "08dc6466f067fe2d809136a8f5cc591acbb5b3726e61244d02f5780d883fb212",
+    "docs/recovery-rolling-lock.json": "07ccdd2af94e5a718a5d903b51c72e42b354f4ee2e8a6f7847d251e8d4f0d46f",
+    "docs/recovery-portfolio-dates.csv": "1b7b58ac07433c7b42a658f6f1e2badacd6bc404548505f9a6539b247a4f59a5",
+    "docs/multistage-refinement.md": "0d712820aeac3ad75afa3ea68715cc9c96357a92edde2644e236e2a7a2e8daa2",
+    "experiments/recovery_reference_market.py": "67a5ba657b0b4caf09eefbe72b8afd9ddf2b4b5764201b071d7a0023f4b326b7",
+    "experiments/recovery_reference_model.py": "636923b4fa0cb027d1a21a573828bebec933d84c274e4142bf62259e7d5d3dbd",
+    "bess_optimizer/auction_history.py": "986e395c3d558b74d5874ba3b8a3fb78315779487ebd05758ee69ce7f7b8012a"
+  }
+}
